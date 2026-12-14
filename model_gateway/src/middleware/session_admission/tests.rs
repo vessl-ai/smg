@@ -1,6 +1,11 @@
 //! The gate as a layer under the server's edge (the metrics layer, whose one
 //! body wrapper carries the turn): what a client sees.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test infrastructure: every spawned task is awaited or dropped before the test ends"
+)]
+
 use std::sync::Mutex as StdMutex;
 
 use axum::{routing::post, Router};
