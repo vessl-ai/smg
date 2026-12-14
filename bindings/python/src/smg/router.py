@@ -460,6 +460,23 @@ class Router:
         rate_limit_tokens_per_second: Sustained admission rate (requests per
             second), bursting up to max_concurrent_requests, which keeps bounding
             standing concurrency. Unset or 0 = no rate limit. Default: None
+        session_admission_max_active: Most conversation groups in progress at once
+            (a root conversation with its subagents); 0 switches the gate off.
+            Default: 0
+        session_admission_key_header: Request header naming the conversation.
+            Default: 'x-session-id'
+        session_admission_parent_header: Request header naming the parent
+            conversation. Default: 'x-parent-session-id'
+        session_admission_idle_timeout_secs: Seconds an idle conversation group stays
+            active after its last response. Default: 330
+        session_admission_queue_timeout_secs: Longest a new conversation waits for a
+            slot before a 429. Default: 600
+        session_admission_queue_size: Most new conversations waiting at once.
+            Default: 4096
+        session_admission_overload_hold: Hold the new requests of the groups ranked
+            past the bound while more groups than it are active. Default: False
+        session_admission_retry_after_secs: Retry-After seconds on the gate's 429s.
+            Default: 2
         cors_allowed_origins: Exact origins a browser may call the gateway from, or
             ['*'] alone for any origin. An empty list sends no CORS headers (no
             cross-origin allowance). Default: []

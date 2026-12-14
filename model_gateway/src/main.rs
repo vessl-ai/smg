@@ -1293,6 +1293,61 @@ struct ServingArgs {
     #[arg(long, default_value_t = 1024, help_heading = "Rate Limiting")]
     max_background_responses: usize,
 
+    // ==================== Session Admission ====================
+    /// Most conversation groups in progress at once (a root conversation and
+    /// the subagents that name it as parent count as one). A new
+    /// conversation past the bound waits in a FIFO queue; the next turn of an
+    /// admitted conversation never waits. 0 (default) switches the gate off
+    #[arg(long, default_value_t = 0, help_heading = "Session Admission")]
+    session_admission_max_active: usize,
+
+    /// Request header naming the conversation; a request without it passes
+    /// the gate untouched
+    #[arg(
+        long,
+        default_value = "x-session-id",
+        help_heading = "Session Admission"
+    )]
+    session_admission_key_header: String,
+
+    /// Request header naming the parent conversation: a conversation whose
+    /// parent (or an ancestor) is active joins that group instead of taking a
+    /// slot
+    #[arg(
+        long,
+        default_value = "x-parent-session-id",
+        help_heading = "Session Admission"
+    )]
+    session_admission_parent_header: String,
+
+    /// Seconds a conversation group with no request in flight stays active
+    /// after its last response ended; a conversation that comes back after
+    /// that is active again at once
+    #[arg(long, default_value_t = 330, help_heading = "Session Admission")]
+    session_admission_idle_timeout_secs: u64,
+
+    /// Longest a new conversation's first request waits for a slot before a
+    /// 429 with Retry-After
+    #[arg(long, default_value_t = 600, help_heading = "Session Admission")]
+    session_admission_queue_timeout_secs: u64,
+
+    /// Most new conversations waiting for a slot at once; one more gets a 429
+    /// with Retry-After at once
+    #[arg(long, default_value_t = 4096, help_heading = "Session Admission")]
+    session_admission_queue_size: usize,
+
+    /// Overload mode: while more groups than the bound are active, hold the
+    /// new requests of the groups admitted after the first
+    /// --session-admission-max-active until their rank falls within the
+    /// bound (running requests are untouched; a hold waits at most
+    /// --request-timeout-secs)
+    #[arg(long, help_heading = "Session Admission")]
+    session_admission_overload_hold: bool,
+
+    /// Retry-After seconds on the gate's 429 responses
+    #[arg(long, default_value_t = 2, help_heading = "Session Admission")]
+    session_admission_retry_after_secs: u64,
+
     // ==================== Priority Scheduler ====================
     /// Enable the priority-aware admission scheduler. When unset (default),
     /// the legacy concurrency-limit middleware stays wired.

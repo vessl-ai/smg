@@ -71,6 +71,10 @@ pub(crate) trait Permit: Send {
 pub(crate) struct BodyDuties {
     /// The admission permit: the token bucket's or the priority scheduler's.
     pub(crate) permit: Option<Box<dyn Permit>>,
+    /// The conversation gate's running turn (`session_admission`): released
+    /// with the body, as the permit is; told of the handler's first data
+    /// frame (a keep-alive frame does not count) and never refuses it.
+    pub(crate) session: Option<Box<dyn Permit>>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
     /// When the response head left the handler: the access-log layer's
@@ -140,6 +144,7 @@ pub(crate) struct EdgeBody {
     progress: BodyProgress,
     span: Option<SpanDuty>,
     permit: Option<Box<dyn Permit>>,
+    session: Option<Box<dyn Permit>>,
     keep_alive: Option<KeepAlive>,
     /// Whether a frame was ever asked for. A body dropped before any poll is
     /// one the server never meant to send (the answer to a HEAD request), not
@@ -169,6 +174,7 @@ impl EdgeBody {
             progress,
             span: duties.span.take(),
             permit: duties.permit.take(),
+            session: duties.session.take(),
             keep_alive: duties.keep_alive.take(),
             polled: false,
             first_data_out: false,
@@ -199,6 +205,7 @@ impl EdgeBody {
             span.ended(self.progress.sent());
         }
         self.permit = None;
+        self.session = None;
         self.keep_alive = None;
     }
 
@@ -211,6 +218,7 @@ impl EdgeBody {
             span.unpolled();
         }
         self.permit = None;
+        self.session = None;
         self.keep_alive = None;
     }
 
@@ -223,6 +231,7 @@ impl EdgeBody {
             span.failed(error, self.progress.sent());
         }
         self.permit = None;
+        self.session = None;
         self.keep_alive = None;
     }
 
@@ -265,6 +274,12 @@ impl HttpBody for EdgeBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    // The first byte of the handler's own body: the gate's
+                    // pre-first-byte count leaves here (a keep-alive frame,
+                    // written by this wrapper, is no answer yet).
+                    if let Some(session) = &mut this.session {
+                        session.first_data_frame();
+                    }
                     if !this.data_frame_allowed() {
                         return this.end_before_first_byte();
                     }

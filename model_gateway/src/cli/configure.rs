@@ -16,8 +16,9 @@ use smg::{
         HistoryBackend, KubernetesDiscoveryConfig, ManualAssignmentMode, MemoryConfig,
         MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig, PolicyConfig,
         PostgresConfig, ReadinessRoleConfig, RedisConfig, RetryConfig, RouterConfig,
-        RoutingKeyOverrideConfig, RoutingMode, SchemaConfig, SlurmDiscoveryConfig,
-        TokenizerCacheConfig, TraceConfig, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+        RoutingKeyOverrideConfig, RoutingMode, SchemaConfig, SessionAdmissionConfig,
+        SlurmDiscoveryConfig, TokenizerCacheConfig, TraceConfig,
+        DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
     },
     mesh::discovery::MeshDiscoveryConfig,
     observability::metrics::PrometheusConfig,
@@ -1206,6 +1207,16 @@ impl CliArgs {
             )
             .prefill_queue_size(self.workers.prefill_queue_size)
             .prefill_queue_timeout_secs(self.workers.prefill_queue_timeout_secs)
+            .session_admission(SessionAdmissionConfig {
+                max_active: self.serving.session_admission_max_active,
+                key_header: self.serving.session_admission_key_header.clone(),
+                parent_header: self.serving.session_admission_parent_header.clone(),
+                idle_timeout_secs: self.serving.session_admission_idle_timeout_secs,
+                queue_timeout_secs: self.serving.session_admission_queue_timeout_secs,
+                queue_size: self.serving.session_admission_queue_size,
+                overload_hold: self.serving.session_admission_overload_hold,
+                retry_after_secs: self.serving.session_admission_retry_after_secs,
+            })
             .priority_scheduler_enabled(self.serving.priority_scheduler_enabled)
             .priority_scheduler_default_max_class(
                 self.serving.priority_scheduler_default_max_class.clone(),

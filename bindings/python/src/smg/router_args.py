@@ -637,6 +637,18 @@ class RouterArgs:
     service_discovery: bool = False
     service_discovery_namespace: str | None = None
     service_discovery_port: int = 80
+    # Conversation-level admission: at most session_admission_max_active
+    # conversation groups (a root and its subagents) in progress; 0 = off.
+    # A new conversation past the bound waits (429 past the queue timeout or
+    # a full queue); the next turn of an admitted one never waits.
+    session_admission_idle_timeout_secs: int = 330
+    session_admission_key_header: str = "x-session-id"
+    session_admission_max_active: int = 0
+    session_admission_overload_hold: bool = False
+    session_admission_parent_header: str = "x-parent-session-id"
+    session_admission_queue_size: int = 4096
+    session_admission_queue_timeout_secs: int = 600
+    session_admission_retry_after_secs: int = 2
     # Grace period in seconds to wait for in-flight requests during shutdown
     shutdown_grace_period_secs: int = 180
     shutdown_settle_secs: int | None = None
@@ -2317,6 +2329,83 @@ class RouterArgs:
                 " at once; one beyond answers 429. 0 switches background mode"
                 " off: such requests then run in the foreground."
             ),
+        )
+
+        # Session admission configuration
+        session_admission_group = parser.add_argument_group(
+            "Session Admission", "Conversation-level admission control"
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-max-active",
+            type=int,
+            default=RouterArgs.session_admission_max_active,
+            help=(
+                "Most conversation groups in progress at once (a root conversation and"
+                " the subagents that name it as parent count as one). A new conversation"
+                " past the bound waits in a FIFO queue; the next turn of an admitted"
+                " conversation never waits. 0 (default) switches the gate off."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-key-header",
+            type=str,
+            default=RouterArgs.session_admission_key_header,
+            help="Request header naming the conversation; a request without it passes untouched.",
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-parent-header",
+            type=str,
+            default=RouterArgs.session_admission_parent_header,
+            help=(
+                "Request header naming the parent conversation: a conversation whose"
+                " parent (or an ancestor) is active joins that group instead of taking a slot."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-idle-timeout-secs",
+            type=int,
+            default=RouterArgs.session_admission_idle_timeout_secs,
+            help=(
+                "Seconds a conversation group with no request in flight stays active after"
+                " its last response ended; a conversation that comes back after that is"
+                " active again at once."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-queue-timeout-secs",
+            type=int,
+            default=RouterArgs.session_admission_queue_timeout_secs,
+            help=(
+                "Longest a new conversation's first request waits for a slot before a 429"
+                " with Retry-After."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-queue-size",
+            type=int,
+            default=RouterArgs.session_admission_queue_size,
+            help=(
+                "Most new conversations waiting for a slot at once; one more gets a 429"
+                " with Retry-After at once."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-overload-hold",
+            action="store_true",
+            default=False,
+            help=(
+                "Overload mode: while more groups than the bound are active, hold the new"
+                " requests of the groups admitted after the first"
+                " --session-admission-max-active until their rank falls within the bound"
+                " (running requests are untouched; a hold waits at most"
+                " --request-timeout-secs)."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-retry-after-secs",
+            type=int,
+            default=RouterArgs.session_admission_retry_after_secs,
+            help="Retry-After seconds on the gate's 429 responses.",
         )
 
         # Priority scheduler configuration

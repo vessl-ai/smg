@@ -415,6 +415,7 @@ impl ConfigValidator {
         Self::validate_model_aliases(config)?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
+        Self::validate_session_admission(config)?;
         Self::validate_priority_scheduler(config)?;
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
@@ -472,6 +473,53 @@ impl ConfigValidator {
         Self::validate_tokenizer_cache(&config.tokenizer_cache)?;
         Self::validate_tokenizer_sources(config)?;
 
+        Ok(())
+    }
+
+    /// Conversation-level admission, when on: two valid, distinct header
+    /// names, a queue with a timeout, and a positive idle timeout.
+    fn validate_session_admission(config: &RouterConfig) -> ConfigResult<()> {
+        let session = &config.session_admission;
+        if !session.enabled() {
+            return Ok(());
+        }
+        for (field, name) in [
+            ("session_admission.key_header", &session.key_header),
+            ("session_admission.parent_header", &session.parent_header),
+        ] {
+            HeaderName::try_from(name.trim()).map_err(|e| {
+                ConfigError::invalid_value(
+                    field,
+                    name,
+                    format!("not a valid HTTP header name: {e}"),
+                )
+            })?;
+        }
+        if session
+            .key_header
+            .trim()
+            .eq_ignore_ascii_case(session.parent_header.trim())
+        {
+            return Err(ConfigError::invalid_value(
+                "session_admission.parent_header",
+                &session.parent_header,
+                "Must differ from session_admission.key_header",
+            ));
+        }
+        if session.idle_timeout_secs == 0 {
+            return Err(ConfigError::invalid_value(
+                "session_admission.idle_timeout_secs",
+                0,
+                "Must be > 0 when session admission is enabled",
+            ));
+        }
+        if session.queue_size > 0 && session.queue_timeout_secs == 0 {
+            return Err(ConfigError::invalid_value(
+                "session_admission.queue_timeout_secs",
+                0,
+                "Must be > 0 when the session admission queue is enabled",
+            ));
+        }
         Ok(())
     }
 

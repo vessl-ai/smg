@@ -19,7 +19,7 @@ use tracing::{debug, info};
 
 use crate::{
     config::{ParserChoice, RouterConfig},
-    middleware::{AuthConfig, TokenBucket},
+    middleware::{AuthConfig, SessionAdmission, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
     rate_limit::RateLimitManager,
@@ -83,6 +83,9 @@ pub struct AppContext {
     pub tool_parser_factory: Option<ToolParserFactory>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
+    /// The conversation-level gate; `None` while
+    /// `router_config.session_admission` is off.
+    pub session_admission: Option<Arc<SessionAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
     pub gateway: Option<Arc<Gateway>>,
     pub response_storage: Arc<dyn ResponseStorage>,
@@ -518,6 +521,17 @@ impl AppContextBuilder {
             start_prefill_admission_notifier(&worker_registry, admission)?;
         }
 
+        let session_admission = SessionAdmission::from_config(
+            &router_config.session_admission,
+            router_config.request_timeout_secs,
+        )
+        .map_err(AppContextBuildError::InvalidConfig)?;
+        if let Some(admission) = &session_admission {
+            admission
+                .start_sweeper()
+                .map_err(AppContextBuildError::InvalidConfig)?;
+        }
+
         // Create WorkerService from the already-built components
         let worker_service = Arc::new(WorkerService::new(
             worker_registry.clone(),
@@ -550,6 +564,7 @@ impl AppContextBuilder {
             tool_parser_factory: self.tool_parser_factory,
             worker_registry,
             prefill_admission,
+            session_admission,
             policy_registry: self
                 .policy_registry
                 .ok_or(AppContextBuildError::MissingField("policy_registry"))?,
@@ -1483,6 +1498,7 @@ pub(crate) mod testing {
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
             prefill_admission: None,
+            session_admission: None,
             policy_registry: Arc::new(crate::policies::PolicyRegistry::with_override(
                 router_config.policy.clone(),
                 router_config.routing_key_override.clone(),

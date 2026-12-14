@@ -95,7 +95,7 @@ use crate::{
     tenant,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
     worker::{
-        admin_json::AdminJson,
+        admin_json::{refusal, AdminJson},
         endpoint::Endpoint,
         manager::{WorkerManager, WorkerManagerConfig},
         ConnectionMode,
@@ -875,6 +875,48 @@ async fn inflight_requests(State(state): State<Arc<AppState>>) -> Response {
     Json(state.context.inflight_tracker.snapshot()).into_response()
 }
 
+/// `GET /admission/sessions`: the conversation-level gate's bound and
+/// counts (`{"enabled": false}` when it is off).
+async fn get_session_admission(State(state): State<Arc<AppState>>) -> Response {
+    match &state.context.session_admission {
+        Some(admission) => Json(admission.status()).into_response(),
+        None => Json(serde_json::json!({ "enabled": false })).into_response(),
+    }
+}
+
+/// The body of `PUT /admission/sessions`.
+#[derive(Debug, Deserialize)]
+struct SessionAdmissionUpdate {
+    max_active: usize,
+}
+
+/// `PUT /admission/sessions` with `{"max_active": K}`: change the bound at
+/// run time. Lowering it evicts no active conversation; raising it admits
+/// from the queue at once. 409 when the gate is off (it is switched on at
+/// start-up only), 400 for a bound of 0.
+async fn put_session_admission(
+    State(state): State<Arc<AppState>>,
+    AdminJson(update): AdminJson<SessionAdmissionUpdate>,
+) -> Response {
+    let Some(admission) = &state.context.session_admission else {
+        return refusal(
+            StatusCode::CONFLICT,
+            "SESSION_ADMISSION_DISABLED",
+            "session admission is off; start the router with --session-admission-max-active"
+                .to_string(),
+        );
+    };
+    if update.max_active == 0 {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "max_active must be at least 1".to_string(),
+        );
+    }
+    admission.set_max_active(update.max_active);
+    Json(admission.status()).into_response()
+}
+
 /// The control-plane reads the `admin` role alone may make: the gate
 /// refuses the `user` role there before any handler and writes the denial
 /// line, as for a mutation ([`smg_auth::ControlPlaneAuthState::with_admin_only_reads`]).
@@ -1272,6 +1314,15 @@ pub fn build_apps(
         }
         middleware::scheduler::AdmissionMode::Legacy => (None, None),
     };
+    // The conversation-level gate, when configured: between tenant
+    // resolution and the request-level admission, so a new conversation it
+    // parks holds no request permit while it waits, and on the typed
+    // inference routes only (the routes that carry conversation turns).
+    let session_admission = app_state
+        .context
+        .session_admission
+        .clone()
+        .map(middleware::SessionAdmissionLayer::new);
     // The wasm hooks run only with wasm enabled and a module manager.
     let wasm_layer = (app_state.context.router_config.enable_wasm
         && app_state.context.wasm_manager.is_some())
@@ -1342,6 +1393,7 @@ pub fn build_apps(
                 .layer(InertLayer(wasm_layer.clone()))
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.clone().layer())
+                .layer(InertLayer(session_admission))
                 .layer(InertLayer(priority_admission.clone()))
                 .layer(InertLayer(legacy_limit.clone()))
                 .layer(
@@ -1429,6 +1481,10 @@ pub fn build_apps(
     // Build admin routes with control plane auth if configured, otherwise use simple API key auth
     let admin_routes = Router::new()
         .route("/inflight", get(inflight_requests))
+        .route(
+            "/admission/sessions",
+            get(get_session_admission).put(put_session_admission),
+        )
         .route("/flush_cache", post(flush_cache))
         .route("/start_profile", post(start_profile))
         .route("/stop_profile", post(stop_profile))

@@ -491,6 +491,10 @@ pub struct RouterConfig {
     /// requests then run in the foreground, as every other request does.
     #[serde(default = "default_max_background_responses")]
     pub max_background_responses: usize,
+    /// Conversation-level admission: a bound on the conversations in
+    /// progress (`middleware::session_admission`). Off by default.
+    #[serde(default)]
+    pub session_admission: SessionAdmissionConfig,
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
     /// change for existing deployments.
@@ -688,6 +692,58 @@ pub struct PdReadinessConfig {
 pub struct TenantResolutionConfig {
     pub trust_tenant_header: bool,
     pub tenant_header_name: String,
+}
+
+/// Conversation-level admission (`middleware::session_admission`): at most
+/// `max_active` conversation groups in progress; a new conversation waits in
+/// a FIFO queue, while the next turn of an admitted one never waits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionAdmissionConfig {
+    /// Most active conversation groups (a root conversation with its
+    /// subagents). 0 switches the gate off.
+    pub max_active: usize,
+    /// The request header naming the conversation.
+    pub key_header: String,
+    /// The request header naming the parent conversation: a conversation
+    /// whose parent (or any ancestor) is active joins its group.
+    pub parent_header: String,
+    /// A group with no request in flight leaves the active set after this
+    /// many seconds since its last response ended.
+    pub idle_timeout_secs: u64,
+    /// Longest a new conversation's first request waits for a slot before a
+    /// 429.
+    pub queue_timeout_secs: u64,
+    /// Most new conversations waiting at once; one more gets a 429 at once.
+    pub queue_size: usize,
+    /// While more groups than `max_active` are active, hold the new requests
+    /// of the groups admitted after the first `max_active` until their rank
+    /// falls within the bound (bounded by `request_timeout_secs`).
+    pub overload_hold: bool,
+    /// The `Retry-After` seconds on the gate's 429s.
+    pub retry_after_secs: u64,
+}
+
+impl Default for SessionAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            max_active: 0,
+            key_header: String::from("x-session-id"),
+            parent_header: String::from("x-parent-session-id"),
+            idle_timeout_secs: 330,
+            queue_timeout_secs: 600,
+            queue_size: 4096,
+            overload_hold: false,
+            retry_after_secs: 2,
+        }
+    }
+}
+
+impl SessionAdmissionConfig {
+    /// Whether the gate is on.
+    pub fn enabled(&self) -> bool {
+        self.max_active > 0
+    }
 }
 
 /// A single tenant-scoped API key for serving-path authentication.
@@ -2246,6 +2302,7 @@ impl Default for RouterConfig {
             prefill_queue_timeout_secs: None,
             rate_limit_tokens_per_second: None,
             max_background_responses: default_max_background_responses(),
+            session_admission: SessionAdmissionConfig::default(),
             priority_scheduler_enabled: false,
             priority_scheduler_default_max_class: default_priority_scheduler_max_class(),
             priority_scheduler_config: None,

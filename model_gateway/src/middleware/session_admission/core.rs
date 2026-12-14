@@ -1,0 +1,1228 @@
+//! The state machine of conversation-level admission: no I/O, no clock (the
+//! caller passes `now`), no lock (the caller holds one).
+//!
+//! A conversation is named by a key the client sends with every request. A
+//! group is the unit the limit counts: a root conversation and every
+//! conversation that named it, or one of its members, as its parent. At most
+//! `max_active` groups are active; a request of a key nobody knows waits in a
+//! FIFO queue for a free slot, while every request of an active group goes
+//! through. A group with no request in flight and none parked leaves the
+//! active set after `idle_timeout` of silence; its keys are remembered for a
+//! while, and a remembered key that comes back is active again at once, past
+//! the limit if need be: a turn in the middle of a conversation never waits
+//! for a slot. With `overload_hold`, while more than `max_active` groups are
+//! active, the new requests of the groups admitted after the first
+//! `max_active` (in admission order) are held until the group's rank falls
+//! within the limit; a request already running is never touched.
+//!
+//! A parked request (queued or held) carries a notification handle `T`. Every
+//! operation that admits parked requests pushes `(T, group)` onto a ready
+//! list the caller drains with [`Core::take_ready`].
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use tokio::time::{Duration, Instant};
+
+/// A group's id: the order of its admission (a reactivated group gets a new
+/// one, so it ranks last).
+pub(crate) type GroupId = u64;
+
+/// The knobs the state machine reads.
+#[derive(Clone, Debug)]
+pub(crate) struct CoreConfig {
+    /// Most active groups before a new conversation waits (at least 1).
+    pub max_active: usize,
+    /// Silence after which a group with nothing in flight leaves the active set.
+    pub idle_timeout: Duration,
+    /// Most new conversations waiting at once; one more is refused.
+    pub queue_size: usize,
+    /// Hold the new requests of the groups ranked past `max_active`.
+    pub overload_hold: bool,
+    /// How many expired keys are remembered for reactivation.
+    pub expired_memory: usize,
+}
+
+/// Cumulative counts since start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counters {
+    /// New conversations given a slot of their own, at once or from the queue.
+    pub admitted: u64,
+    /// Conversations attached to the group of an active parent.
+    pub attached: u64,
+    /// Conversations (keys) that left the active set by inactivity.
+    pub expired: u64,
+    /// Expired conversations that came back and were active again at once.
+    pub reactivated: u64,
+    /// New conversations refused because the queue was full.
+    pub rejected_queue_full: u64,
+    /// New conversations refused after waiting the queue timeout.
+    pub rejected_queue_timeout: u64,
+    /// Requests without a key, passed through untouched.
+    pub keyless: u64,
+    /// Requests held under overload.
+    pub held: u64,
+    /// Held requests let through after waiting the hold limit.
+    pub hold_forced: u64,
+}
+
+/// The state at one instant, for the admin view and the gauges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub max_active: usize,
+    pub active_groups: usize,
+    pub active_sessions: usize,
+    pub waiting: usize,
+    pub held: usize,
+}
+
+/// What became of an arriving request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// No key: not this gate's request.
+    Keyless,
+    /// Runs now; its turn counts against the group until [`Core::end_turn`].
+    Enter(GroupId),
+    /// A new conversation, parked in the FIFO queue under this id.
+    Queued(u64),
+    /// A request of a group ranked past the limit, held under this id.
+    Held(u64),
+    /// A new conversation refused: the queue is full.
+    QueueFull,
+}
+
+/// What a parked request's deadline found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Deadline {
+    /// It was queued: removed and refused.
+    Rejected,
+    /// It is held and the hold limit has not passed: keep waiting.
+    StillHeld,
+    /// It was held past the hold limit: let through now, its turn counted.
+    Forced(GroupId),
+    /// It was admitted before the deadline: its notification is on its way.
+    Granted,
+}
+
+/// What a parked request's cancellation found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Cancel {
+    /// Still parked: removed, nothing else to undo.
+    Removed,
+    /// Already admitted: the caller holds a turn it must give back with
+    /// [`Core::abandon`].
+    Granted,
+}
+
+struct Group {
+    members: Vec<String>,
+    /// Requests running (their response not finished).
+    inflight: u32,
+    /// Requests of this group held under overload.
+    holds: u32,
+    last_activity: Instant,
+    /// A turn of this group has ended at least once.
+    served: bool,
+}
+
+enum ParkedState {
+    Queued { key: String, parent: Option<String> },
+    Held { group: GroupId },
+}
+
+struct Parked<T> {
+    notify: T,
+    state: ParkedState,
+}
+
+pub(crate) struct Core<T> {
+    config: CoreConfig,
+    next_group: GroupId,
+    next_parked: u64,
+    /// Every active key and its group.
+    sessions: HashMap<String, GroupId>,
+    groups: HashMap<GroupId, Group>,
+    /// The active groups in admission order.
+    order: BTreeSet<GroupId>,
+    /// The ids of queued requests, oldest first; an id whose entry is gone or
+    /// no longer queued is skipped.
+    queue: VecDeque<u64>,
+    parked: HashMap<u64, Parked<T>>,
+    queued_count: usize,
+    held_count: usize,
+    /// Remembered expired keys with the generation of their entry in
+    /// `expired_order`, so a key forgotten and remembered again is not
+    /// forgotten by its older entry.
+    expired: HashMap<String, u64>,
+    expired_order: VecDeque<(String, u64)>,
+    expired_generation: u64,
+    ready: Vec<(T, GroupId)>,
+    counters: Counters,
+}
+
+impl<T> Core<T> {
+    pub(crate) fn new(mut config: CoreConfig) -> Self {
+        config.max_active = config.max_active.max(1);
+        Self {
+            config,
+            next_group: 1,
+            next_parked: 1,
+            sessions: HashMap::new(),
+            groups: HashMap::new(),
+            order: BTreeSet::new(),
+            queue: VecDeque::new(),
+            parked: HashMap::new(),
+            queued_count: 0,
+            held_count: 0,
+            expired: HashMap::new(),
+            expired_order: VecDeque::new(),
+            expired_generation: 0,
+            ready: Vec::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    pub(crate) fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            max_active: self.config.max_active,
+            active_groups: self.order.len(),
+            active_sessions: self.sessions.len(),
+            waiting: self.queued_count,
+            held: self.held_count,
+        }
+    }
+
+    pub(crate) fn overload_hold(&self) -> bool {
+        self.config.overload_hold
+    }
+
+    /// The parked requests admitted since the last call, with their groups.
+    pub(crate) fn take_ready(&mut self) -> Vec<(T, GroupId)> {
+        std::mem::take(&mut self.ready)
+    }
+
+    /// A request arrives with its conversation key and its parent's key.
+    /// `notify` is called only when the request is parked.
+    pub(crate) fn arrive(
+        &mut self,
+        key: Option<&str>,
+        parent: Option<&str>,
+        now: Instant,
+        notify: impl FnOnce() -> T,
+    ) -> Arrival {
+        let Some(key) = key else {
+            self.counters.keyless += 1;
+            return Arrival::Keyless;
+        };
+        if let Some(&group) = self.sessions.get(key) {
+            return self.enter_or_hold(group, now, notify);
+        }
+        if let Some(parent) = parent.filter(|parent| *parent != key) {
+            if let Some(&group) = self.sessions.get(parent) {
+                self.attach(key, group);
+                self.release_riders(now);
+                return self.enter_or_hold(group, now, notify);
+            }
+            if self.expired.contains_key(parent) {
+                // The parent's conversation is back, through its child.
+                let group = self.reactivate(parent, now);
+                self.attach(key, group);
+                self.release_riders(now);
+                return self.enter_or_hold(group, now, notify);
+            }
+        }
+        if self.expired.contains_key(key) {
+            let group = self.reactivate(key, now);
+            self.release_riders(now);
+            return self.enter_or_hold(group, now, notify);
+        }
+        // A new conversation: a slot if one is free and nobody waits ahead.
+        if self.order.len() < self.config.max_active && self.queued_count == 0 {
+            self.counters.admitted += 1;
+            let group = self.open_group(key, now);
+            return self.enter_or_hold(group, now, notify);
+        }
+        if self.queued_count >= self.config.queue_size {
+            self.counters.rejected_queue_full += 1;
+            return Arrival::QueueFull;
+        }
+        let id = self.park(
+            notify(),
+            ParkedState::Queued {
+                key: key.to_owned(),
+                parent: parent.map(str::to_owned),
+            },
+        );
+        self.queue.push_back(id);
+        self.queued_count += 1;
+        Arrival::Queued(id)
+    }
+
+    /// A turn of `group` ended (its response finished or was dropped).
+    pub(crate) fn end_turn(&mut self, group: GroupId, now: Instant) {
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.inflight = entry.inflight.saturating_sub(1);
+            entry.last_activity = now;
+            entry.served = true;
+        }
+    }
+
+    /// Expire the idle groups, then admit what the freed slots allow.
+    pub(crate) fn sweep(&mut self, now: Instant) {
+        let idle = self.config.idle_timeout;
+        let expired: Vec<GroupId> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| {
+                group.inflight == 0
+                    && group.holds == 0
+                    && now.saturating_duration_since(group.last_activity) >= idle
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(group) = self.groups.remove(&id) {
+                self.order.remove(&id);
+                for member in group.members {
+                    self.sessions.remove(&member);
+                    self.counters.expired += 1;
+                    self.remember_expired(member);
+                }
+            }
+        }
+        self.rebalance(now);
+    }
+
+    /// Change the limit. Lowering it evicts nobody; raising it admits from the
+    /// queue (and releases holds) at once.
+    pub(crate) fn set_max_active(&mut self, max_active: usize, now: Instant) {
+        self.config.max_active = max_active.max(1);
+        self.rebalance(now);
+    }
+
+    /// The deadline of parked request `id` passed. `hold_limit_passed` says
+    /// whether a held request has waited its whole hold limit.
+    pub(crate) fn deadline(&mut self, id: u64, hold_limit_passed: bool, now: Instant) -> Deadline {
+        let held_group = match self.parked.get(&id).map(|parked| &parked.state) {
+            None => return Deadline::Granted,
+            Some(ParkedState::Queued { .. }) => None,
+            Some(ParkedState::Held { group }) => Some(*group),
+        };
+        match held_group {
+            None => {
+                self.unpark(id);
+                self.counters.rejected_queue_timeout += 1;
+                Deadline::Rejected
+            }
+            Some(_) if !hold_limit_passed => Deadline::StillHeld,
+            Some(group) => {
+                self.unpark(id);
+                self.counters.hold_forced += 1;
+                self.start_turn(group, now);
+                Deadline::Forced(group)
+            }
+        }
+    }
+
+    /// Parked request `id` was cancelled (its client went away).
+    pub(crate) fn cancel(&mut self, id: u64) -> Cancel {
+        if self.unpark(id).is_some() {
+            Cancel::Removed
+        } else {
+            Cancel::Granted
+        }
+    }
+
+    /// A request admitted from parking never ran: give its turn back. A group
+    /// opened for it alone and never served leaves at once, without being
+    /// remembered, and its slot goes to the next in the queue.
+    pub(crate) fn abandon(&mut self, group: GroupId, now: Instant) {
+        let Some(entry) = self.groups.get_mut(&group) else {
+            return;
+        };
+        entry.inflight = entry.inflight.saturating_sub(1);
+        if entry.inflight == 0 && entry.holds == 0 && !entry.served && entry.members.len() == 1 {
+            if let Some(removed) = self.groups.remove(&group) {
+                self.order.remove(&group);
+                for member in removed.members {
+                    self.sessions.remove(&member);
+                }
+            }
+            self.rebalance(now);
+        }
+    }
+
+    fn park(&mut self, notify: T, state: ParkedState) -> u64 {
+        let id = self.next_parked;
+        self.next_parked += 1;
+        self.parked.insert(id, Parked { notify, state });
+        id
+    }
+
+    /// Remove parked request `id`, keeping the counts and the group's hold
+    /// count right; `None` when it is not parked.
+    fn unpark(&mut self, id: u64) -> Option<Parked<T>> {
+        let parked = self.parked.remove(&id)?;
+        match parked.state {
+            ParkedState::Queued { .. } => self.queued_count -= 1,
+            ParkedState::Held { group } => {
+                self.held_count -= 1;
+                if let Some(entry) = self.groups.get_mut(&group) {
+                    entry.holds = entry.holds.saturating_sub(1);
+                }
+            }
+        }
+        Some(parked)
+    }
+
+    fn open_group(&mut self, key: &str, now: Instant) -> GroupId {
+        let id = self.next_group;
+        self.next_group += 1;
+        self.groups.insert(
+            id,
+            Group {
+                members: vec![key.to_owned()],
+                inflight: 0,
+                holds: 0,
+                last_activity: now,
+                served: false,
+            },
+        );
+        self.order.insert(id);
+        self.sessions.insert(key.to_owned(), id);
+        id
+    }
+
+    fn reactivate(&mut self, key: &str, now: Instant) -> GroupId {
+        self.expired.remove(key);
+        self.counters.reactivated += 1;
+        self.open_group(key, now)
+    }
+
+    fn attach(&mut self, key: &str, group: GroupId) {
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.members.push(key.to_owned());
+            self.sessions.insert(key.to_owned(), group);
+            self.expired.remove(key);
+            self.counters.attached += 1;
+        }
+    }
+
+    fn remember_expired(&mut self, key: String) {
+        if self.config.expired_memory == 0 {
+            return;
+        }
+        self.expired_generation += 1;
+        let generation = self.expired_generation;
+        self.expired.insert(key.clone(), generation);
+        self.expired_order.push_back((key, generation));
+        while self.expired_order.len() > self.config.expired_memory {
+            if let Some((old, old_generation)) = self.expired_order.pop_front() {
+                if self.expired.get(&old) == Some(&old_generation) {
+                    self.expired.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// The id of the last group within the limit, when more groups than the
+    /// limit are active.
+    fn hold_cutoff(&self) -> Option<GroupId> {
+        if self.order.len() <= self.config.max_active {
+            return None;
+        }
+        self.order.iter().nth(self.config.max_active - 1).copied()
+    }
+
+    fn is_held(&self, group: GroupId) -> bool {
+        self.config.overload_hold && self.hold_cutoff().is_some_and(|cutoff| group > cutoff)
+    }
+
+    fn start_turn(&mut self, group: GroupId, now: Instant) {
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.inflight += 1;
+            entry.last_activity = now;
+        }
+    }
+
+    fn enter_or_hold(
+        &mut self,
+        group: GroupId,
+        now: Instant,
+        notify: impl FnOnce() -> T,
+    ) -> Arrival {
+        if self.is_held(group) {
+            if let Some(entry) = self.groups.get_mut(&group) {
+                entry.holds += 1;
+                entry.last_activity = now;
+            }
+            self.counters.held += 1;
+            self.held_count += 1;
+            let id = self.park(notify(), ParkedState::Held { group });
+            return Arrival::Held(id);
+        }
+        self.start_turn(group, now);
+        Arrival::Enter(group)
+    }
+
+    /// Admit from the queue while slots are free, then release the holds the
+    /// current ranks allow.
+    fn rebalance(&mut self, now: Instant) {
+        while self.order.len() < self.config.max_active && self.queued_count > 0 {
+            let Some(id) = self.queue.pop_front() else {
+                break;
+            };
+            let Some(Parked {
+                state: ParkedState::Queued { key, parent },
+                ..
+            }) = self.parked.get(&id)
+            else {
+                continue;
+            };
+            let (key, parent) = (key.clone(), parent.clone());
+            let group = match self.sessions.get(&key) {
+                Some(&group) => group,
+                None => match parent
+                    .as_deref()
+                    .and_then(|p| self.sessions.get(p).copied())
+                {
+                    Some(group) => {
+                        self.attach(&key, group);
+                        group
+                    }
+                    None => {
+                        self.counters.admitted += 1;
+                        self.open_group(&key, now)
+                    }
+                },
+            };
+            self.grant_parked(id, group, now);
+            self.release_riders(now);
+        }
+        self.compact_queue();
+        self.release_holds(now);
+    }
+
+    /// Admit parked request `id` into `group`: its turn starts and its
+    /// notification goes on the ready list.
+    fn grant_parked(&mut self, id: u64, group: GroupId, now: Instant) {
+        if let Some(parked) = self.unpark(id) {
+            self.start_turn(group, now);
+            self.ready.push((parked.notify, group));
+        }
+    }
+
+    /// Queued requests whose own key or parent became active ride along into
+    /// that group, without a slot of their own (held instead if the group is
+    /// past the limit under overload).
+    fn release_riders(&mut self, now: Instant) {
+        loop {
+            let mut moved = false;
+            let ids: Vec<u64> = self.queue.iter().copied().collect();
+            for id in ids {
+                let Some(Parked {
+                    state: ParkedState::Queued { key, parent },
+                    ..
+                }) = self.parked.get(&id)
+                else {
+                    continue;
+                };
+                let (key, parent) = (key.clone(), parent.clone());
+                let group = if let Some(&group) = self.sessions.get(&key) {
+                    group
+                } else if let Some(group) = parent
+                    .as_deref()
+                    .and_then(|p| self.sessions.get(p).copied())
+                {
+                    self.attach(&key, group);
+                    group
+                } else {
+                    continue;
+                };
+                moved = true;
+                if self.is_held(group) {
+                    self.convert_to_hold(id, group, now);
+                } else {
+                    self.grant_parked(id, group, now);
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        self.compact_queue();
+    }
+
+    fn convert_to_hold(&mut self, id: u64, group: GroupId, now: Instant) {
+        if let Some(parked) = self.parked.get_mut(&id) {
+            parked.state = ParkedState::Held { group };
+            self.queued_count -= 1;
+            self.held_count += 1;
+            self.counters.held += 1;
+            if let Some(entry) = self.groups.get_mut(&group) {
+                entry.holds += 1;
+                entry.last_activity = now;
+            }
+        }
+    }
+
+    fn release_holds(&mut self, now: Instant) {
+        if self.held_count == 0 {
+            return;
+        }
+        let cutoff = if self.config.overload_hold {
+            self.hold_cutoff()
+        } else {
+            None
+        };
+        let mut releasable: Vec<(u64, GroupId)> = self
+            .parked
+            .iter()
+            .filter_map(|(id, parked)| match parked.state {
+                ParkedState::Held { group } => Some((*id, group)),
+                ParkedState::Queued { .. } => None,
+            })
+            .filter(|(_, group)| cutoff.is_none_or(|cutoff| *group <= cutoff))
+            .collect();
+        releasable.sort_unstable();
+        for (id, group) in releasable {
+            self.grant_parked(id, group, now);
+        }
+    }
+
+    /// Drop the queue's stale ids once they outnumber the live ones.
+    fn compact_queue(&mut self) {
+        if self.queue.len() > 2 * self.queued_count + 64 {
+            let parked = &self.parked;
+            self.queue.retain(|id| {
+                matches!(
+                    parked.get(id),
+                    Some(Parked {
+                        state: ParkedState::Queued { .. },
+                        ..
+                    })
+                )
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(max_active: usize) -> CoreConfig {
+        CoreConfig {
+            max_active,
+            idle_timeout: Duration::from_secs(300),
+            queue_size: 4,
+            overload_hold: false,
+            expired_memory: 1024,
+        }
+    }
+
+    fn core(max_active: usize) -> Core<&'static str> {
+        Core::new(config(max_active))
+    }
+
+    fn ready_labels(core: &mut Core<&'static str>) -> Vec<&'static str> {
+        core.take_ready()
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    fn enter(arrival: Arrival) -> GroupId {
+        match arrival {
+            Arrival::Enter(group) => group,
+            other => panic!("expected Enter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keyless_requests_pass_and_are_counted() {
+        let mut core = core(1);
+        let now = Instant::now();
+        assert_eq!(core.arrive(None, None, now, || "x"), Arrival::Keyless);
+        assert_eq!(core.counters().keyless, 1);
+        assert_eq!(core.snapshot().active_groups, 0);
+    }
+
+    #[test]
+    fn within_the_limit_conversations_enter_and_their_turns_pass() {
+        let mut core = core(2);
+        let now = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, now, || "a1"));
+        let b = enter(core.arrive(Some("b"), None, now, || "b1"));
+        assert_ne!(a, b);
+        // A second turn of an active conversation never waits.
+        assert_eq!(enter(core.arrive(Some("a"), None, now, || "a2")), a);
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.active_groups, 2);
+        assert_eq!(snapshot.active_sessions, 2);
+        assert_eq!(core.counters().admitted, 2);
+    }
+
+    #[test]
+    fn past_the_limit_new_conversations_wait_in_fifo_order() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b"),
+            Arrival::Queued(_)
+        ));
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c"),
+            Arrival::Queued(_)
+        ));
+        assert_eq!(core.snapshot().waiting, 2);
+        // An active conversation's turn still passes.
+        enter(core.arrive(Some("a"), None, t0, || "a2"));
+        core.end_turn(a, t0);
+        core.end_turn(a, t0);
+        // Not idle long enough: nothing moves.
+        core.sweep(t0 + Duration::from_secs(299));
+        assert!(core.take_ready().is_empty());
+        // "a" expires: "b", the first in line, takes the slot; "c" keeps waiting.
+        core.sweep(t0 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["b"]);
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.waiting, 1);
+        assert_eq!(snapshot.active_groups, 1);
+        assert_eq!(core.counters().expired, 1);
+    }
+
+    #[test]
+    fn a_new_conversation_waits_behind_the_queue_even_with_a_free_slot() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b"),
+            Arrival::Queued(_)
+        ));
+        core.end_turn(a, t0);
+        // Before the sweep hands the slot over, a newcomer queues behind "b".
+        core.groups.clear();
+        core.order.clear();
+        core.sessions.clear();
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c"),
+            Arrival::Queued(_)
+        ));
+        core.sweep(t0);
+        assert_eq!(ready_labels(&mut core), vec!["b"]);
+    }
+
+    #[test]
+    fn a_full_queue_refuses_at_once() {
+        let mut core = core(1);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        for key in ["b", "c", "d", "e"] {
+            assert!(matches!(
+                core.arrive(Some(key), None, now, || "w"),
+                Arrival::Queued(_)
+            ));
+        }
+        assert_eq!(
+            core.arrive(Some("f"), None, now, || "f"),
+            Arrival::QueueFull
+        );
+        assert_eq!(core.counters().rejected_queue_full, 1);
+    }
+
+    #[test]
+    fn a_queued_request_past_its_deadline_is_refused() {
+        let mut core = core(1);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        let Arrival::Queued(id) = core.arrive(Some("b"), None, now, || "b") else {
+            panic!("expected Queued");
+        };
+        assert_eq!(core.deadline(id, false, now), Deadline::Rejected);
+        assert_eq!(core.counters().rejected_queue_timeout, 1);
+        assert_eq!(core.snapshot().waiting, 0);
+        // Its slot in line is gone: the next sweep admits nobody for it.
+        core.set_max_active(2, now);
+        assert!(core.take_ready().is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_waiter_leaves_the_queue() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        let Arrival::Queued(b) = core.arrive(Some("b"), None, t0, || "b") else {
+            panic!("expected Queued");
+        };
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c"),
+            Arrival::Queued(_)
+        ));
+        assert_eq!(core.cancel(b), Cancel::Removed);
+        assert_eq!(core.snapshot().waiting, 1);
+        core.end_turn(a, t0);
+        core.sweep(t0 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["c"]);
+        // "b" never got a group.
+        assert!(!core.sessions.contains_key("b"));
+    }
+
+    #[test]
+    fn a_waiter_cancelled_after_its_grant_gives_the_slot_back() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        let Arrival::Queued(b) = core.arrive(Some("b"), None, t0, || "b") else {
+            panic!("expected Queued");
+        };
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c"),
+            Arrival::Queued(_)
+        ));
+        core.end_turn(a, t0);
+        let t1 = t0 + Duration::from_secs(300);
+        core.sweep(t1);
+        let ready = core.take_ready();
+        assert_eq!(ready.len(), 1);
+        let (_, group_b) = ready[0];
+        assert_eq!(core.cancel(b), Cancel::Granted);
+        core.abandon(group_b, t1);
+        // "b" never ran: its group is gone at once and "c" takes the slot.
+        assert!(!core.sessions.contains_key("b"));
+        assert_eq!(ready_labels(&mut core), vec!["c"]);
+    }
+
+    #[test]
+    fn children_and_grandchildren_join_the_root_group() {
+        let mut core = core(1);
+        let now = Instant::now();
+        let root = enter(core.arrive(Some("root"), None, now, || "r"));
+        // The limit is reached, yet the child and the grandchild pass.
+        assert_eq!(
+            enter(core.arrive(Some("child"), Some("root"), now, || "c")),
+            root
+        );
+        assert_eq!(
+            enter(core.arrive(Some("grand"), Some("child"), now, || "g")),
+            root
+        );
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.active_groups, 1);
+        assert_eq!(snapshot.active_sessions, 3);
+        assert_eq!(core.counters().attached, 2);
+        // A stranger waits.
+        assert!(matches!(
+            core.arrive(Some("x"), None, now, || "x"),
+            Arrival::Queued(_)
+        ));
+    }
+
+    #[test]
+    fn a_group_stays_active_while_any_member_is_busy() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let root = enter(core.arrive(Some("root"), None, t0, || "r"));
+        core.end_turn(root, t0);
+        let t1 = t0 + Duration::from_secs(200);
+        enter(core.arrive(Some("child"), Some("root"), t1, || "c"));
+        // The root has been quiet for 300 s but its child is running.
+        core.sweep(t0 + Duration::from_secs(400));
+        assert_eq!(core.snapshot().active_groups, 1);
+        core.end_turn(root, t1 + Duration::from_secs(250));
+        core.sweep(t1 + Duration::from_secs(549));
+        assert_eq!(core.snapshot().active_groups, 1);
+        core.sweep(t1 + Duration::from_secs(550));
+        assert_eq!(core.snapshot().active_groups, 0);
+        assert_eq!(core.counters().expired, 2);
+    }
+
+    #[test]
+    fn an_expired_conversation_returns_at_once_past_the_limit() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.end_turn(a, t0);
+        let t1 = t0 + Duration::from_secs(300);
+        core.sweep(t1);
+        enter(core.arrive(Some("b"), None, t1, || "b"));
+        // "a" comes back while "b" holds the only slot: active again at once.
+        let a2 = enter(core.arrive(Some("a"), None, t1, || "a"));
+        assert_ne!(a2, a);
+        assert_eq!(core.snapshot().active_groups, 2);
+        assert_eq!(core.counters().reactivated, 1);
+        // A stranger still waits.
+        assert!(matches!(
+            core.arrive(Some("c"), None, t1, || "c"),
+            Arrival::Queued(_)
+        ));
+    }
+
+    #[test]
+    fn a_child_of_an_expired_parent_brings_the_parent_back() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let p = enter(core.arrive(Some("p"), None, t0, || "p"));
+        core.end_turn(p, t0);
+        let t1 = t0 + Duration::from_secs(300);
+        core.sweep(t1);
+        enter(core.arrive(Some("b"), None, t1, || "b"));
+        let group = enter(core.arrive(Some("child"), Some("p"), t1, || "c"));
+        assert_eq!(core.sessions.get("p"), Some(&group));
+        assert_eq!(core.counters().reactivated, 1);
+        assert_eq!(core.counters().attached, 1);
+    }
+
+    #[test]
+    fn the_expired_memory_is_bounded() {
+        let mut config = config(1);
+        config.expired_memory = 2;
+        let mut core: Core<&'static str> = Core::new(config);
+        let mut now = Instant::now();
+        for key in ["a", "b", "c"] {
+            let group = enter(core.arrive(Some(key), None, now, || "k"));
+            core.end_turn(group, now);
+            now += Duration::from_secs(300);
+            core.sweep(now);
+        }
+        // "a" was forgotten: it is a new conversation again.
+        assert!(!core.expired.contains_key("a"));
+        assert!(core.expired.contains_key("b"));
+        assert!(core.expired.contains_key("c"));
+    }
+
+    #[test]
+    fn duplicate_first_requests_ride_along_with_the_first() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b1"),
+            Arrival::Queued(_)
+        ));
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b2"),
+            Arrival::Queued(_)
+        ));
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c"),
+            Arrival::Queued(_)
+        ));
+        core.end_turn(a, t0);
+        core.sweep(t0 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["b1", "b2"]);
+        assert_eq!(core.snapshot().waiting, 1);
+        assert_eq!(core.counters().admitted, 2);
+    }
+
+    #[test]
+    fn a_queued_child_rides_along_when_its_parent_is_admitted_elsewhere() {
+        let mut core = core(1);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        // "x" queued with an unknown parent "p".
+        assert!(matches!(
+            core.arrive(Some("x"), Some("p"), now, || "x"),
+            Arrival::Queued(_)
+        ));
+        // "p" comes back from expiry through another request: "x" follows it.
+        core.remember_expired("p".to_owned());
+        enter(core.arrive(Some("p"), None, now, || "p"));
+        assert_eq!(ready_labels(&mut core), vec!["x"]);
+        assert_eq!(core.sessions.get("x"), core.sessions.get("p"));
+    }
+
+    #[test]
+    fn raising_the_limit_admits_from_the_queue_at_once() {
+        let mut core = core(1);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        for key in ["b", "c", "d"] {
+            assert!(matches!(
+                core.arrive(Some(key), None, now, || key),
+                Arrival::Queued(_)
+            ));
+        }
+        core.set_max_active(3, now);
+        assert_eq!(ready_labels(&mut core), vec!["b", "c"]);
+        assert_eq!(core.snapshot().waiting, 1);
+        assert_eq!(core.snapshot().max_active, 3);
+    }
+
+    #[test]
+    fn lowering_the_limit_evicts_nobody_and_blocks_newcomers() {
+        let mut core = core(3);
+        let now = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, now, || "a"));
+        enter(core.arrive(Some("b"), None, now, || "b"));
+        enter(core.arrive(Some("c"), None, now, || "c"));
+        core.set_max_active(1, now);
+        assert_eq!(core.snapshot().active_groups, 3);
+        // Their turns pass (no overload hold here).
+        assert_eq!(enter(core.arrive(Some("a"), None, now, || "a")), a);
+        enter(core.arrive(Some("c"), None, now, || "c"));
+        assert!(matches!(
+            core.arrive(Some("d"), None, now, || "d"),
+            Arrival::Queued(_)
+        ));
+    }
+
+    #[test]
+    fn overload_hold_holds_the_late_groups_and_releases_them_in_rank() {
+        let mut config = config(3);
+        config.overload_hold = true;
+        let mut core: Core<&'static str> = Core::new(config);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        let c = enter(core.arrive(Some("c"), None, t0, || "c"));
+        for group in [a, b, c] {
+            core.end_turn(group, t0);
+        }
+        core.set_max_active(1, t0);
+        // Over the limit: the first-admitted group passes, the others hold.
+        enter(core.arrive(Some("a"), None, t0, || "a2"));
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b2"),
+            Arrival::Held(_)
+        ));
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c2"),
+            Arrival::Held(_)
+        ));
+        // A child of a held group is held too.
+        assert!(matches!(
+            core.arrive(Some("c-child"), Some("c"), t0, || "cc"),
+            Arrival::Held(_)
+        ));
+        assert_eq!(core.snapshot().held, 3);
+        assert_eq!(core.counters().held, 3);
+        // Held groups do not expire while they wait.
+        core.sweep(t0 + Duration::from_secs(1000));
+        assert_eq!(core.snapshot().active_groups, 3);
+        assert!(core.take_ready().is_empty());
+        // "a" finishes and expires: "b" ranks first now and is released.
+        core.end_turn(a, t0 + Duration::from_secs(1000));
+        core.sweep(t0 + Duration::from_secs(1300));
+        assert_eq!(ready_labels(&mut core), vec!["b2"]);
+        assert_eq!(core.snapshot().held, 2);
+        // Raising the limit releases the rest.
+        core.set_max_active(2, t0 + Duration::from_secs(1300));
+        assert_eq!(ready_labels(&mut core), vec!["c2", "cc"]);
+        assert_eq!(core.snapshot().held, 0);
+    }
+
+    #[test]
+    fn overload_hold_puts_a_reactivated_conversation_last() {
+        let mut config = config(1);
+        config.overload_hold = true;
+        let mut core: Core<&'static str> = Core::new(config);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.end_turn(a, t0);
+        let t1 = t0 + Duration::from_secs(300);
+        core.sweep(t1);
+        enter(core.arrive(Some("b"), None, t1, || "b"));
+        // "a" is active again at once, ranked after "b": its request is held.
+        assert!(matches!(
+            core.arrive(Some("a"), None, t1, || "a2"),
+            Arrival::Held(_)
+        ));
+        assert_eq!(core.counters().reactivated, 1);
+        assert_eq!(core.snapshot().active_groups, 2);
+    }
+
+    #[test]
+    fn a_held_request_is_forced_through_after_the_hold_limit() {
+        let mut config = config(1);
+        config.overload_hold = true;
+        let mut core: Core<&'static str> = Core::new(config);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        core.set_max_active(2, now);
+        let b = enter(core.arrive(Some("b"), None, now, || "b"));
+        core.set_max_active(1, now);
+        let Arrival::Held(id) = core.arrive(Some("b"), None, now, || "b2") else {
+            panic!("expected Held");
+        };
+        // The queue timeout does not apply to a hold.
+        assert_eq!(core.deadline(id, false, now), Deadline::StillHeld);
+        assert_eq!(core.deadline(id, true, now), Deadline::Forced(b));
+        assert_eq!(core.counters().hold_forced, 1);
+        assert_eq!(core.snapshot().held, 0);
+    }
+
+    #[test]
+    fn without_overload_hold_turns_pass_past_the_limit() {
+        let mut core = core(2);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        enter(core.arrive(Some("b"), None, now, || "b"));
+        core.set_max_active(1, now);
+        enter(core.arrive(Some("b"), None, now, || "b"));
+        assert_eq!(core.snapshot().held, 0);
+    }
+
+    #[test]
+    fn a_cancelled_hold_does_not_pin_its_group() {
+        let mut config = config(1);
+        config.overload_hold = true;
+        let mut core: Core<&'static str> = Core::new(config);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.set_max_active(2, t0);
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.end_turn(b, t0);
+        core.set_max_active(1, t0);
+        let Arrival::Held(id) = core.arrive(Some("b"), None, t0, || "b2") else {
+            panic!("expected Held");
+        };
+        assert_eq!(core.cancel(id), Cancel::Removed);
+        assert_eq!(core.snapshot().held, 0);
+        // With no hold left, "b" can expire like any idle group.
+        core.sweep(t0 + Duration::from_secs(300));
+        assert_eq!(core.snapshot().active_groups, 1);
+        assert!(core.sessions.contains_key("a"));
+    }
+
+    fn overload_core(max_active: usize) -> Core<&'static str> {
+        let mut config = config(max_active);
+        config.overload_hold = true;
+        Core::new(config)
+    }
+
+    /// Four groups admitted, the bound lowered to two: the holds of the late
+    /// groups are released one by one, in admission order, as earlier groups
+    /// finish and expire.
+    #[test]
+    fn overload_hold_releases_late_groups_in_admission_order() {
+        let mut core = overload_core(4);
+        let t0 = Instant::now();
+        let mut groups = Vec::new();
+        for key in ["a", "b", "c", "d"] {
+            let group = enter(core.arrive(Some(key), None, t0, || "x"));
+            core.end_turn(group, t0);
+            groups.push(group);
+        }
+        core.set_max_active(2, t0);
+        // "a" and "b" rank within the bound and run; "c" and "d" are held.
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        assert!(matches!(
+            core.arrive(Some("c"), None, t0, || "c"),
+            Arrival::Held(_)
+        ));
+        assert!(matches!(
+            core.arrive(Some("d"), None, t0, || "d"),
+            Arrival::Held(_)
+        ));
+        // A new conversation queues: the active count is past the bound.
+        assert!(matches!(
+            core.arrive(Some("e"), None, t0, || "e"),
+            Arrival::Queued(_)
+        ));
+        assert_eq!(core.snapshot().held, 2);
+        assert_eq!(core.snapshot().waiting, 1);
+
+        let t1 = t0 + Duration::from_secs(10);
+        core.end_turn(a, t1);
+        core.sweep(t1 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["c"]);
+        assert_eq!(core.snapshot().held, 1);
+        assert_eq!(
+            core.snapshot().waiting,
+            1,
+            "three active, bound two: e still waits"
+        );
+
+        core.end_turn(b, t1);
+        core.sweep(t1 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["d"]);
+        assert_eq!(core.snapshot().held, 0);
+        assert_eq!(core.snapshot().active_groups, 2);
+        assert_eq!(core.snapshot().waiting, 1);
+        let _ = groups;
+    }
+
+    /// An idle late group expires like any other, and its expiry does not
+    /// promote anybody past an earlier group.
+    #[test]
+    fn overload_hold_lets_an_idle_late_group_expire() {
+        let mut core = overload_core(3);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        let c = enter(core.arrive(Some("c"), None, t0, || "c"));
+        core.end_turn(b, t0);
+        core.end_turn(c, t0);
+        core.set_max_active(1, t0);
+        // "c" goes quiet and expires; "b" is still past the bound.
+        let t1 = t0 + Duration::from_secs(100);
+        enter(core.arrive(Some("a"), None, t1, || "a"));
+        let Arrival::Held(_) = core.arrive(Some("b"), None, t1, || "b") else {
+            panic!("expected Held");
+        };
+        core.sweep(t0 + Duration::from_secs(300));
+        assert!(!core.sessions.contains_key("c"));
+        assert!(
+            core.take_ready().is_empty(),
+            "b ranks second of two, bound one"
+        );
+        assert_eq!(core.snapshot().held, 1);
+        // "a" finishes both turns and expires: "b" is first now.
+        core.end_turn(a, t1);
+        core.end_turn(a, t1);
+        core.sweep(t1 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["b"]);
+    }
+
+    /// A running turn of a group that falls past the bound is never touched:
+    /// it ends normally and only the group's next request is held.
+    #[test]
+    fn overload_hold_never_touches_a_running_turn() {
+        let mut core = overload_core(2);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.set_max_active(1, t0);
+        assert_eq!(core.groups[&b].inflight, 1);
+        core.end_turn(b, t0);
+        assert_eq!(core.groups[&b].inflight, 0);
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b2"),
+            Arrival::Held(_)
+        ));
+    }
+
+    /// Holds do not count against the queue's size.
+    #[test]
+    fn holds_do_not_fill_the_queue() {
+        let mut config = config(2);
+        config.overload_hold = true;
+        config.queue_size = 1;
+        let mut core: Core<&'static str> = Core::new(config);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.set_max_active(1, t0);
+        for _ in 0..3 {
+            assert!(matches!(
+                core.arrive(Some("b"), None, t0, || "b"),
+                Arrival::Held(_)
+            ));
+        }
+        assert!(matches!(
+            core.arrive(Some("n1"), None, t0, || "n1"),
+            Arrival::Queued(_)
+        ));
+        assert_eq!(
+            core.arrive(Some("n2"), None, t0, || "n2"),
+            Arrival::QueueFull
+        );
+    }
+}
