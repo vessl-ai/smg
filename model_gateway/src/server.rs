@@ -4086,7 +4086,7 @@ mod tests {
 
         // The refusal named, not any error: a listener that failed to bind
         // would also be one.
-        let error = startup(minimal_server_config(router_config))
+        let error = Box::pin(startup(minimal_server_config(router_config)))
             .await
             .expect_err("startup must validate router_config even when constructed directly");
         assert!(
