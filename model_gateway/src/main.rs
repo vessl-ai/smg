@@ -1327,7 +1327,11 @@ struct ServingArgs {
     session_admission_idle_timeout_secs: u64,
 
     /// Longest a new conversation's first request waits for a slot before a
-    /// 429 with Retry-After
+    /// 429 with Retry-After, counted from its arrival. Its body read is
+    /// bounded by --request-timeout-secs instead, so a slow upload is not
+    /// refused with a 408 just for queueing; it keeps its queue place past
+    /// this timeout until the body is in, then gets the 429 if no slot came
+    /// (the clients are assumed behind a trusted front proxy)
     #[arg(long, default_value_t = 600, help_heading = "Session Admission")]
     session_admission_queue_timeout_secs: u64,
 
@@ -1339,7 +1343,8 @@ struct ServingArgs {
     /// Overload mode: while more groups than the bound are active, hold the
     /// new requests of the groups admitted after the first
     /// --session-admission-max-active until their rank falls within the
-    /// bound (running requests are untouched; a hold waits at most
+    /// bound (running requests are untouched, and a group with a request
+    /// running has its new requests run too; a hold waits at most
     /// --session-admission-hold-timeout-secs)
     #[arg(long, help_heading = "Session Admission")]
     session_admission_overload_hold: bool,

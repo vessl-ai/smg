@@ -18,6 +18,7 @@ use common::{
 };
 use serde_json::{json, Value};
 use smg::config::{RouterConfig, SessionAdmissionConfig};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 use crate::common;
@@ -27,7 +28,8 @@ fn gated_config() -> RouterConfig {
         .regular_mode(vec![])
         .random_policy()
         .host("127.0.0.1")
-        .port(3002)
+        // The app is driven in process; nothing binds this port.
+        .port(0)
         .request_timeout_secs(600)
         .worker_startup_timeout_secs(1)
         .worker_startup_check_interval_secs(1)
@@ -42,9 +44,10 @@ fn gated_config() -> RouterConfig {
     config
 }
 
-fn mock(port: u16) -> MockWorkerConfig {
+/// A mock worker on an ephemeral port (port 0 names none).
+fn mock() -> MockWorkerConfig {
     MockWorkerConfig {
-        port,
+        port: 0,
         worker_type: WorkerType::Regular,
         health_status: HealthStatus::Healthy,
         response_delay_ms: 0,
@@ -92,25 +95,50 @@ async fn admin(app: axum::Router, method: &str, body: Option<Value>) -> (StatusC
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+/// The admin view once `check` holds, polled every 20 ms for at most 5 s.
+async fn admin_view_once(app: &axum::Router, check: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, view) = admin(app.clone(), "GET", None).await;
+        assert_eq!(status, StatusCode::OK);
+        if check(&view) {
+            return view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the admin view never reached the state: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
-    reason = "test infrastructure: every spawned task is awaited or aborted before the test ends"
+    reason = "test infrastructure: every spawned task is awaited before the test ends"
 )]
 async fn a_third_conversation_waits_until_the_first_expires() {
-    let ctx = AppTestContext::new_with_config(gated_config(), vec![mock(19190)]).await;
+    let ctx = AppTestContext::new_with_config(gated_config(), vec![mock()]).await;
     let app = ctx.create_app();
 
     assert_eq!(turn(app.clone(), "c1").await, StatusCode::OK);
     assert_eq!(turn(app.clone(), "c2").await, StatusCode::OK);
 
     // The second conversation keeps talking, so only the first can expire.
+    // It stops when told, and its turns' statuses come back through its
+    // handle, so a failed turn fails the test.
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let talker = tokio::spawn({
         let app = app.clone();
         async move {
+            let mut turns = 0_usize;
             loop {
                 assert_eq!(turn(app.clone(), "c2").await, StatusCode::OK);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                turns += 1;
+                tokio::select! {
+                    _ = &mut stop_rx => return turns,
+                    () = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
             }
         }
     });
@@ -120,11 +148,11 @@ async fn a_third_conversation_waits_until_the_first_expires() {
         let app = app.clone();
         async move { turn(app, "c3").await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (status, view) = admin(app.clone(), "GET", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["waiting"], 1, "c3 waits behind the bound: {view}");
-    assert_eq!(view["active_groups"], 2);
+    let view = admin_view_once(&app, |view| view["waiting"] == 1).await;
+    assert_eq!(
+        view["active_groups"], 2,
+        "c3 waits behind the bound: {view}"
+    );
     assert!(!third.is_finished());
 
     // c1 has been idle past one second by the next sweep: c3 takes its slot.
@@ -141,7 +169,14 @@ async fn a_third_conversation_waits_until_the_first_expires() {
     let (_, view) = admin(app.clone(), "GET", None).await;
     assert_eq!(view["waiting"], 0);
     assert_eq!(view["active_groups"], 2, "c2 and c3: {view}");
-    talker.abort();
+    // A talker that already failed has dropped its receiver; its handle
+    // reports the failure below.
+    let _ = stop_tx.send(());
+    let turns = tokio::time::timeout(Duration::from_secs(10), talker)
+        .await
+        .expect("the talker stops when told")
+        .expect("every turn of the talker answered 200");
+    assert!(turns >= 2, "c2 kept talking: {turns} turns");
 
     // The bound changes at run time.
     let (status, view) = admin(app.clone(), "PUT", Some(json!({ "max_active": 5 }))).await;
@@ -158,7 +193,7 @@ async fn a_third_conversation_waits_until_the_first_expires() {
 async fn without_a_bound_the_gate_is_off() {
     let mut config = gated_config();
     config.session_admission = SessionAdmissionConfig::default();
-    let ctx = AppTestContext::new_with_config(config, vec![mock(19191)]).await;
+    let ctx = AppTestContext::new_with_config(config, vec![mock()]).await;
     let app = ctx.create_app();
     for conversation in ["c1", "c2", "c3"] {
         assert_eq!(turn(app.clone(), conversation).await, StatusCode::OK);

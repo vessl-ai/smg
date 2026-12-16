@@ -13,7 +13,9 @@
 //! for a slot. With `overload_hold`, while more than `max_active` groups are
 //! active, the new requests of the groups admitted after the first
 //! `max_active` (in admission order) are held until the group's rank falls
-//! within the limit; a request already running is never touched.
+//! within the limit; a request already running is never touched, and a new
+//! request of a group with a request running is not held either (it may be
+//! what the running one waits on).
 //!
 //! A group has at most `max_group_members` members: a child past that is a
 //! conversation of its own (it takes a slot, or waits for one). A group that
@@ -27,7 +29,8 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque},
+    ops::Bound,
 };
 
 use tokio::time::{Duration, Instant};
@@ -187,6 +190,9 @@ pub(crate) struct Core<T> {
     waiting_on: HashMap<String, BTreeSet<u64>>,
     queued_count: usize,
     held_count: usize,
+    /// The held requests by group, in rank order: a release visits only the
+    /// groups within the limit.
+    holds_by_group: BTreeMap<GroupId, BTreeSet<u64>>,
     /// Remembered expired keys with the generation of their entry in
     /// `expired_order`, so a key forgotten and remembered again is not
     /// forgotten by its older entry.
@@ -213,6 +219,7 @@ impl<T> Core<T> {
             waiting_on: HashMap::new(),
             queued_count: 0,
             held_count: 0,
+            holds_by_group: BTreeMap::new(),
             expired: HashMap::new(),
             expired_order: VecDeque::new(),
             expired_generation: 0,
@@ -508,9 +515,36 @@ impl<T> Core<T> {
                 if let Some(entry) = self.groups.get_mut(group) {
                     entry.holds = entry.holds.saturating_sub(1);
                 }
+                if let Some(ids) = self.holds_by_group.get_mut(group) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.holds_by_group.remove(group);
+                    }
+                }
             }
         }
         Some(parked)
+    }
+
+    /// Park `notify` as a hold of `group` under `id` (a new id, or that of
+    /// a queued request just taken out of the queue), keeping the counts and
+    /// the group index right.
+    fn insert_hold(&mut self, id: u64, notify: T, group: GroupId, now: Instant) {
+        self.parked.insert(
+            id,
+            Parked {
+                notify,
+                state: ParkedState::Held { group },
+                hold_limit_passed: false,
+            },
+        );
+        self.holds_by_group.entry(group).or_default().insert(id);
+        self.held_count += 1;
+        self.counters.held += 1;
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.holds += 1;
+            entry.last_activity = now;
+        }
     }
 
     fn open_group(&mut self, key: &str, now: Instant) -> GroupId {
@@ -623,8 +657,19 @@ impl<T> Core<T> {
         self.order.iter().nth(self.config.max_active - 1).copied()
     }
 
+    /// Whether a new request of `group` is held: under overload hold, while
+    /// the group ranks past the limit and has no request running. A request
+    /// of a group with a turn running (one started before the limit fell, or
+    /// let through at the hold limit) is likely what that turn waits on (a
+    /// subagent's call): holding it frees no engine capacity and stacks one
+    /// hold on another, so it runs.
     fn is_held(&self, group: GroupId) -> bool {
-        self.config.overload_hold && self.hold_cutoff().is_some_and(|cutoff| group > cutoff)
+        self.config.overload_hold
+            && self.hold_cutoff().is_some_and(|cutoff| group > cutoff)
+            && self
+                .groups
+                .get(&group)
+                .is_none_or(|entry| entry.inflight == 0)
     }
 
     fn start_turn(&mut self, group: GroupId, now: Instant) {
@@ -641,13 +686,9 @@ impl<T> Core<T> {
         notify: impl FnOnce() -> T,
     ) -> Arrival {
         if self.is_held(group) {
-            if let Some(entry) = self.groups.get_mut(&group) {
-                entry.holds += 1;
-                entry.last_activity = now;
-            }
-            self.counters.held += 1;
-            self.held_count += 1;
-            let id = self.park(notify(), ParkedState::Held { group });
+            let id = self.next_parked;
+            self.next_parked += 1;
+            self.insert_hold(id, notify(), group, now);
             return Arrival::Held(id);
         }
         self.start_turn(group, now);
@@ -768,7 +809,7 @@ impl<T> Core<T> {
                 self.start_turn(group, now);
                 self.ready.push((notify, Grant { group, held: true }));
             } else if held {
-                self.hold_parked(id, notify, group, now);
+                self.insert_hold(id, notify, group, now);
             } else {
                 self.start_turn(group, now);
                 self.ready.push((notify, Grant { group, held: false }));
@@ -799,24 +840,6 @@ impl<T> Core<T> {
         }
     }
 
-    /// Park request `id` (taken out of the queue) as a hold of `group`.
-    fn hold_parked(&mut self, id: u64, notify: T, group: GroupId, now: Instant) {
-        self.parked.insert(
-            id,
-            Parked {
-                notify,
-                state: ParkedState::Held { group },
-                hold_limit_passed: false,
-            },
-        );
-        self.held_count += 1;
-        self.counters.held += 1;
-        if let Some(entry) = self.groups.get_mut(&group) {
-            entry.holds += 1;
-            entry.last_activity = now;
-        }
-    }
-
     fn release_holds(&mut self, now: Instant) {
         if self.held_count == 0 {
             return;
@@ -826,15 +849,14 @@ impl<T> Core<T> {
         } else {
             None
         };
+        // Only the groups ranked up to the cutoff, through the group index.
+        let upper = cutoff.map_or(Bound::Unbounded, Bound::Included);
         let mut releasable: Vec<(u64, GroupId)> = self
-            .parked
-            .iter()
-            .filter_map(|(id, parked)| match parked.state {
-                ParkedState::Held { group } => Some((*id, group)),
-                ParkedState::Queued { .. } => None,
-            })
-            .filter(|(_, group)| cutoff.is_none_or(|cutoff| *group <= cutoff))
+            .holds_by_group
+            .range((Bound::Unbounded, upper))
+            .flat_map(|(&group, ids)| ids.iter().map(move |&id| (id, group)))
             .collect();
+        // In arrival order, as they were parked.
         releasable.sort_unstable();
         for (id, group) in releasable {
             self.grant_held(id, group, now);
@@ -1289,6 +1311,7 @@ mod tests {
         enter(core.arrive(Some("a"), None, now, || "a"));
         core.set_max_active(2, now);
         let b = enter(core.arrive(Some("b"), None, now, || "b"));
+        core.end_turn(b, now);
         core.set_max_active(1, now);
         let Arrival::Held(id) = core.arrive(Some("b"), None, now, || "b2") else {
             panic!("expected Held");
@@ -1451,7 +1474,8 @@ mod tests {
         let mut core: Core<&'static str> = Core::new(config);
         let t0 = Instant::now();
         enter(core.arrive(Some("a"), None, t0, || "a"));
-        enter(core.arrive(Some("b"), None, t0, || "b"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.end_turn(b, t0);
         core.set_max_active(1, t0);
         for _ in 0..3 {
             assert!(matches!(
@@ -1731,10 +1755,10 @@ mod tests {
         };
         // Its hold limit passes, its queue timeout not yet: it keeps waiting.
         assert_eq!(core.deadline(x, false, true, t0), Deadline::StillQueued);
-        // "p" joins "b"'s group, past the bound: "p" is held, "x" runs.
-        let Arrival::Held(_) = core.arrive(Some("p"), Some("b"), t0, || "p") else {
-            panic!("expected Held");
-        };
+        // "p" joins "b"'s group, past the bound: "x" rides along and, past
+        // its hold limit, runs at once; "b" then has a request running, so
+        // "p" runs too.
+        assert_eq!(enter(core.arrive(Some("p"), Some("b"), t0, || "p")), b);
         let ready = core.take_ready();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].0, "x");
@@ -1745,56 +1769,165 @@ mod tests {
                 held: true
             }
         );
-        assert_eq!((core.snapshot().waiting, core.snapshot().held), (0, 1));
+        assert_eq!((core.snapshot().waiting, core.snapshot().held), (0, 0));
         let counters = core.counters();
-        assert_eq!((counters.held, counters.hold_forced), (2, 1));
-        assert_eq!(core.groups[&b].inflight, 1);
+        assert_eq!((counters.held, counters.hold_forced), (1, 1));
+        assert_eq!(core.groups[&b].inflight, 2);
     }
 
     /// A held request whose client leaves takes a group that never served a
-    /// turn out at once: a new conversation's key is forgotten and its place
-    /// is free for the queue; a reactivated key is remembered again.
+    /// turn out at once: its key is remembered again and its place is free
+    /// for the queue. Only a reactivated group can be held unserved (a new
+    /// conversation's group has its first turn running until that turn ends
+    /// or fails, and a group with a request running is not held).
     #[test]
     fn a_cancelled_hold_of_a_never_served_group_drops_the_group() {
         let mut core = overload_core(2);
         let t0 = Instant::now();
         let a = enter(core.arrive(Some("a"), None, t0, || "a"));
-        core.end_turn(a, t0);
-        // "c" was admitted; its first turn is still running.
         let c = enter(core.arrive(Some("c"), None, t0, || "c"));
-        core.set_max_active(1, t0);
-        let t1 = t0 + Duration::from_secs(100);
-        let Arrival::Held(held) = core.arrive(Some("c"), None, t1, || "c2") else {
+        core.end_turn(a, t0);
+        core.end_turn(c, t0);
+        // "a" talks again later, so only "c" expires.
+        let t1 = t0 + Duration::from_secs(200);
+        enter(core.arrive(Some("a"), None, t1, || "a2"));
+        core.end_turn(a, t1);
+        let t2 = t0 + Duration::from_secs(300);
+        core.sweep(t2);
+        assert!(!core.is_active("c"));
+        enter(core.arrive(Some("b"), None, t2, || "b"));
+        // "c" comes back past the bound: active again, ranked last, held.
+        let Arrival::Held(held) = core.arrive(Some("c"), None, t2, || "c2") else {
             panic!("expected Held");
         };
         assert!(matches!(
-            core.arrive(Some("n"), None, t1, || "n"),
+            core.arrive(Some("n"), None, t2, || "n"),
             Arrival::Queued(_)
         ));
-        // The first turn fails: the group stays while its hold waits.
-        core.fail_turn(c, t1);
-        assert!(core.is_active("c"));
-        assert_eq!(core.cancel(held, t1), Cancel::Removed);
+        assert_eq!(core.cancel(held, t2), Cancel::Removed);
         assert!(!core.is_active("c"));
-        assert!(!core.expired.contains_key("c"));
-        assert_eq!(core.snapshot().active_groups, 1);
-        // "a" expires: "n" takes the place at once.
-        core.sweep(t0 + Duration::from_secs(300));
+        assert!(core.expired.contains_key("c"));
+        assert_eq!(core.snapshot().active_groups, 2);
+        // "a" expires: "n" takes the place at once, which "c" no longer holds.
+        core.sweep(t1 + Duration::from_secs(300));
         assert_eq!(ready_labels(&mut core), vec!["n"]);
+    }
 
-        // A reactivated key held at the back, cancelled, is remembered again.
-        let mut core = overload_core(1);
-        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
-        core.end_turn(a, t0);
-        let t1 = t0 + Duration::from_secs(300);
-        core.sweep(t1);
-        enter(core.arrive(Some("b"), None, t1, || "b"));
-        let Arrival::Held(held) = core.arrive(Some("a"), None, t1, || "a2") else {
+    /// A group ranked past the bound with a request running has its new
+    /// requests run, not held: a subagent's call its running turn may wait
+    /// on, a turn started before the bound fell or one let through at the
+    /// hold limit. Once nothing of it runs, its next request is held again.
+    #[test]
+    fn overload_hold_does_not_hold_a_group_with_a_request_running() {
+        let mut core = overload_core(2);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        // "b" runs a turn when the bound falls to one: past the bound.
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.set_max_active(1, t0);
+        assert_eq!(enter(core.arrive(Some("b-sub"), Some("b"), t0, || "bs")), b);
+        assert_eq!(enter(core.arrive(Some("b"), None, t0, || "b2")), b);
+        assert_eq!(core.counters().held, 0);
+        for _ in 0..3 {
+            core.end_turn(b, t0);
+        }
+        // Nothing of "b" runs now: its next request is held.
+        let Arrival::Held(id) = core.arrive(Some("b"), None, t0, || "b3") else {
             panic!("expected Held");
         };
-        assert_eq!(core.cancel(held, t1), Cancel::Removed);
-        assert!(!core.is_active("a"));
-        assert!(core.expired.contains_key("a"));
-        assert_eq!(core.snapshot().active_groups, 1);
+        // Let through at the hold limit, it runs: its subagent's call runs too.
+        assert_eq!(core.deadline(id, true, true, t0), Deadline::Forced(b));
+        assert_eq!(
+            enter(core.arrive(Some("b-sub2"), Some("b"), t0, || "bs2")),
+            b
+        );
+        // A queued request that rides into "b" while it runs is not held.
+        core.end_turn(b, t0);
+        let Arrival::Queued(_) = core.arrive(Some("x"), Some("p"), t0, || "x") else {
+            panic!("expected Queued");
+        };
+        assert_eq!(enter(core.arrive(Some("p"), Some("b"), t0, || "p")), b);
+        assert_eq!(ready_labels(&mut core), vec!["x"]);
+        assert_eq!(core.snapshot().held, 0);
+        assert_eq!(core.counters().held, 1);
+        assert_hold_index(&core);
+    }
+
+    /// The held requests by group agree with the parked requests, the held
+    /// count and each group's hold count.
+    fn assert_hold_index(core: &Core<&'static str>) {
+        let mut parked: Vec<(GroupId, u64)> = core
+            .parked
+            .iter()
+            .filter_map(|(id, parked)| match parked.state {
+                ParkedState::Held { group } => Some((group, *id)),
+                ParkedState::Queued { .. } => None,
+            })
+            .collect();
+        parked.sort_unstable();
+        let indexed: Vec<(GroupId, u64)> = core
+            .holds_by_group
+            .iter()
+            .flat_map(|(&group, ids)| ids.iter().map(move |&id| (group, id)))
+            .collect();
+        assert_eq!(indexed, parked);
+        assert_eq!(core.held_count, parked.len());
+        assert!(core.holds_by_group.values().all(|ids| !ids.is_empty()));
+        for (group, entry) in &core.groups {
+            let indexed = core.holds_by_group.get(group).map_or(0, BTreeSet::len);
+            assert_eq!(entry.holds as usize, indexed, "group {group}");
+        }
+    }
+
+    /// The group index of the holds stays in step through every way a hold
+    /// starts (an arrival, a queued request turning into one) and ends (a
+    /// release by rank, the hold limit, the body budget, a cancellation).
+    #[test]
+    fn the_hold_index_follows_every_hold() {
+        let mut core = overload_core(4);
+        let t0 = Instant::now();
+        let mut groups = Vec::new();
+        for key in ["a", "b", "c", "d"] {
+            let group = enter(core.arrive(Some(key), None, t0, || "x"));
+            core.end_turn(group, t0);
+            groups.push(group);
+        }
+        core.set_max_active(1, t0);
+        let mut holds = Vec::new();
+        for key in ["b", "c", "c", "d", "d"] {
+            let Arrival::Held(id) = core.arrive(Some(key), None, t0, || "h") else {
+                panic!("expected Held");
+            };
+            holds.push(id);
+        }
+        // A queued request turns into a hold of "d" as its parent joins it.
+        let Arrival::Queued(_) = core.arrive(Some("x"), Some("p"), t0, || "x") else {
+            panic!("expected Queued");
+        };
+        let Arrival::Held(p) = core.arrive(Some("p"), Some("d"), t0, || "p") else {
+            panic!("expected Held");
+        };
+        assert_eq!(core.snapshot().held, 7);
+        assert_hold_index(&core);
+        // The body budget lets one "c" hold run; a cancellation drops a "d".
+        assert_eq!(core.over_budget(holds[1], t0), Deadline::Forced(groups[2]));
+        assert_eq!(core.cancel(holds[3], t0), Cancel::Removed);
+        assert_hold_index(&core);
+        // The hold limit lets "p" run.
+        assert_eq!(
+            core.deadline(p, true, true, t0),
+            Deadline::Forced(groups[3])
+        );
+        assert_hold_index(&core);
+        // The bound rises to two: "b" is released, "c" and "d" stay held.
+        core.set_max_active(2, t0);
+        assert_eq!(ready_labels(&mut core), vec!["h"]);
+        assert_hold_index(&core);
+        assert_eq!(core.holds_by_group.len(), 2);
+        // Raised past every group: the rest is released, the index empties.
+        core.set_max_active(4, t0);
+        assert_eq!(core.take_ready().len(), 3);
+        assert!(core.holds_by_group.is_empty());
+        assert_hold_index(&core);
     }
 }

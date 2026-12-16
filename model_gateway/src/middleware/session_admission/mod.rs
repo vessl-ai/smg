@@ -8,20 +8,30 @@
 //! never block the next turn of a conversation already admitted. This layer
 //! does that from two request headers: the conversation's key and,
 //! optionally, its parent's key (a subagent joins its parent's group instead
-//! of taking a slot of its own, so a parent admitted can never wait on its
-//! own subagent). The body of a request that runs at once is never read
-//! here. A parked request's body is read into memory before it waits, so
-//! the client's socket drains: left unread, a body larger than the server's
-//! receive buffer holds the TCP window at zero, and a client that set
-//! TCP_USER_TIMEOUT drops the connection once the wait outlasts it, failing
-//! the turn when it is finally admitted. That read is bounded as the body
-//! watchdog bounds a buffered read (`RequestBodyTimeouts`): one wait on the
-//! client by the stall timeout (a 408), and the whole read by the request
-//! timeout for a queued new conversation (a 408, as if it had entered at
-//! once; a short hold limit does not cut a slow upload). A held request
-//! whose read reaches the hold limit below is not refused: it runs with what
-//! was read followed by the rest of its body, unread, which the route's own
-//! body watchdog then bounds. The bodies of all parked
+//! of taking a slot of its own, so a parent admitted never waits on its own
+//! subagent for a slot; and under overload hold, a request of a group with a
+//! request running is never held, so a parent running past the bound does
+//! not wait on its subagent's hold either). The body of a request that runs
+//! at once is never read here. A parked request's body is read into memory
+//! before it waits, so the client's socket drains: left unread, a body
+//! larger than the server's receive buffer holds the TCP window at zero, and
+//! a client that set TCP_USER_TIMEOUT drops the connection once the wait
+//! outlasts it, failing the turn when it is finally admitted. That read is
+//! bounded as the body watchdog bounds a buffered read
+//! (`RequestBodyTimeouts`): one wait on the client by the stall timeout (a
+//! 408), and the whole read by the request timeout for a queued new
+//! conversation (a 408, as if it had entered at once; a short hold limit
+//! does not cut a slow upload). The queue timeout does not bound that read,
+//! so a slow upload is not refused with a 408 merely because it had to
+//! queue. The price: an upload slower than the queue timeout keeps its place
+//! in the queue (and counts against `queue_size`) until its body is in, up
+//! to the request timeout, and then gets the 429
+//! `session_admission_queue_timeout` if no slot came meanwhile. The clients
+//! are behind the trusted front proxy (below), so a client that trickles its
+//! body to hold a queue place is outside what this layer defends against. A
+//! held request whose read reaches the hold limit below is not refused: it
+//! runs with what was read followed by the rest of its body, unread, which
+//! the route's own body watchdog then bounds. The bodies of all parked
 //! requests together are bounded by `max_buffered_body_bytes`: past it, a
 //! new conversation gets a 429 `session_admission_buffer_full` and a held
 //! request runs at once (a hold is never a refusal). A body leaves the budget
@@ -67,7 +77,9 @@
 //! count as serving its group: a group that never served a turn leaves at
 //! once, so a refused or abandoned new conversation does not keep its slot
 //! for the idle timeout. A turn whose response head was sent is served, even
-//! if the client leaves mid-body.
+//! if the client leaves mid-body, unless the request-level permit refused
+//! the body's first byte (the priority scheduler preempted the request after
+//! its head): that is a refusal, and does not count as serving.
 //!
 //! A `/v1/responses` request with `background: true` is answered as soon as
 //! the work is queued (the gRPC router's background mode), so its turn ends
@@ -88,6 +100,7 @@
 pub(crate) mod core;
 
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     future::Future,
     pin::Pin,
@@ -109,6 +122,7 @@ use futures_util::{
     future::BoxFuture,
     stream::{self, StreamExt},
 };
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
@@ -494,7 +508,9 @@ pub(crate) struct Turn {
     before_first_byte: bool,
     /// The turn did not serve its group: set until the response head is
     /// handed on (a turn dropped before it, by a client that went away,
-    /// never ran), then kept only if the response is not a success.
+    /// never ran), then kept only if the response is not a success; set
+    /// again if the body ends before its first byte because the
+    /// request-level permit refused that byte.
     failed: bool,
 }
 
@@ -525,6 +541,13 @@ impl Permit for Turn {
             self.admission.first_byte_out();
         }
         true
+    }
+
+    /// The request-level permit refused the first frame (the priority
+    /// scheduler preempted the request): the client got a head and no body,
+    /// a refusal, so the turn did not serve its group.
+    fn ended_before_first_byte(&mut self) {
+        self.failed = true;
     }
 }
 
@@ -695,7 +718,7 @@ impl Drop for Buffered {
 /// A parked request's body, read before it waits.
 enum ParkedBody {
     /// Read whole; its bytes count against the budget until the wait ends.
-    Complete(Bytes, Buffered),
+    Complete(Body, Buffered),
     /// The budget ran out: the chunks read, and the rest of the body unread.
     OverBudget(Vec<Bytes>, Body),
     /// A held request's read reached its hold limit: the chunks read, and
@@ -779,11 +802,55 @@ async fn read_parked_body(
             }
         }
     }
-    let bytes = match chunks.len() {
-        1 => chunks.pop().unwrap_or_default(),
-        _ => Bytes::from(chunks.concat()),
+    let body = match chunks.len() {
+        1 => Body::from(chunks.pop().unwrap_or_default()),
+        _ => Body::new(ReadBody::new(chunks)),
     };
-    ParkedBody::Complete(bytes, buffered)
+    ParkedBody::Complete(body, buffered)
+}
+
+/// A body read whole in several chunks, handed on as those chunks rather
+/// than copied into one buffer, with its exact length as the size hint (as
+/// a body made of one buffer has).
+struct ReadBody {
+    chunks: VecDeque<Bytes>,
+    remaining: u64,
+}
+
+impl ReadBody {
+    fn new(chunks: Vec<Bytes>) -> Self {
+        let remaining = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        Self {
+            chunks: chunks.into(),
+            remaining,
+        }
+    }
+}
+
+impl HttpBody for ReadBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        // Every field is `Unpin`.
+        let this = self.get_mut();
+        let chunk = this.chunks.pop_front();
+        if let Some(chunk) = &chunk {
+            this.remaining -= chunk.len() as u64;
+        }
+        Poll::Ready(chunk.map(|chunk| Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
 }
 
 impl Drop for Parked {
@@ -909,11 +976,11 @@ where
     };
     let (body, waited) =
         match read_parked_body(&admission, body, timeouts, parked.since, held).await {
-            ParkedBody::Complete(bytes, buffered) => {
+            ParkedBody::Complete(body, buffered) => {
                 let waited = parked.wait().await;
                 // The body leaves the budget as the wait ends.
                 drop(buffered);
-                (Body::from(bytes), waited)
+                (body, waited)
             }
             // What was read goes on ahead of the rest, still unread.
             ParkedBody::OverBudget(read, rest) => {

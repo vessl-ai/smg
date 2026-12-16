@@ -67,6 +67,11 @@ pub(crate) trait Permit: Send {
     fn first_data_frame(&mut self) -> bool {
         true
     }
+
+    /// The body ended before its first data frame went out, because a
+    /// permit refused that frame: the client got the response head and no
+    /// body. Called before the permit is released. The default does nothing.
+    fn ended_before_first_byte(&mut self) {}
 }
 
 /// What the layers inside the edge hand the edge's one body wrapper.
@@ -77,8 +82,10 @@ pub(crate) struct BodyDuties {
     /// The conversation gate's running turn (`session_admission`): released
     /// with the body, as the permit is (at the response head behind a layer
     /// that rebuilds the response, see the module docs); told of the
-    /// handler's first data frame (a keep-alive frame does not count) and
-    /// never refuses it.
+    /// handler's first data frame (a keep-alive frame does not count) once
+    /// the permit has let it pass, and never refuses it; told when the
+    /// permit refused the first frame instead, so the body ended without
+    /// one.
     pub(crate) session: Option<Box<dyn Permit>>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
@@ -253,9 +260,16 @@ impl EdgeBody {
     }
 
     /// Preempted before its first byte: the body ends here, without the
-    /// frame, and stays ended.
+    /// frame, and stays ended. The permit and the session are told before
+    /// they are released.
     fn end_before_first_byte(&mut self) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         self.ended = true;
+        if let Some(permit) = &mut self.permit {
+            permit.ended_before_first_byte();
+        }
+        if let Some(session) = &mut self.session {
+            session.ended_before_first_byte();
+        }
         self.finished();
         Poll::Ready(None)
     }
@@ -279,14 +293,15 @@ impl HttpBody for EdgeBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    // The first byte of the handler's own body: the gate's
-                    // pre-first-byte count leaves here (a keep-alive frame,
-                    // written by this wrapper, is no answer yet).
-                    if let Some(session) = &mut this.session {
-                        session.first_data_frame();
-                    }
                     if !this.data_frame_allowed() {
                         return this.end_before_first_byte();
+                    }
+                    // The first byte of the handler's own body, let through:
+                    // the gate's pre-first-byte count leaves here (a
+                    // keep-alive frame, written by this wrapper, is no answer
+                    // yet).
+                    if let Some(session) = &mut this.session {
+                        session.first_data_frame();
                     }
                     if let Some(keep_alive) = &mut this.keep_alive {
                         keep_alive.frame_out(data);
@@ -426,16 +441,44 @@ mod tests {
         }
     }
 
+    /// A conversation turn as the gate hands it: what it was told.
+    #[derive(Clone, Default)]
+    struct SessionProbe {
+        first_data_frames: Arc<Mutex<usize>>,
+        ended_before_first_byte: Arc<Mutex<bool>>,
+    }
+
+    impl Permit for SessionProbe {
+        fn first_data_frame(&mut self) -> bool {
+            *self.first_data_frames.lock().expect("first frames") += 1;
+            true
+        }
+
+        fn ended_before_first_byte(&mut self) {
+            *self.ended_before_first_byte.lock().expect("ended early") = true;
+        }
+    }
+
     /// The server's edge over `/stream`, which hands out `body` once as an
     /// SSE response with a permit: the admission and keep-alive layers inside,
     /// the request span and the metrics layer outside, in the server's order.
     fn app(body: Body, permit: TestPermit, tracker: Arc<InFlightRequestTracker>) -> Router {
-        let slot = Arc::new(Mutex::new(Some((body, permit))));
+        app_with_session(body, permit, None, tracker)
+    }
+
+    /// [`app`], with a conversation turn handed beside the permit.
+    fn app_with_session(
+        body: Body,
+        permit: TestPermit,
+        session: Option<SessionProbe>,
+        tracker: Arc<InFlightRequestTracker>,
+    ) -> Router {
+        let slot = Arc::new(Mutex::new(Some((body, permit, session))));
         Router::new()
             .route(
                 "/v1/chat/completions",
                 get(move || {
-                    let (body, permit) = slot
+                    let (body, permit, session) = slot
                         .lock()
                         .expect("slot")
                         .take()
@@ -447,6 +490,9 @@ mod tests {
                             .expect("response");
                         BodyDuties::hand(&mut response, |duties| {
                             duties.permit = Some(Box::new(permit));
+                            if let Some(session) = session {
+                                duties.session = Some(Box::new(session));
+                            }
                         });
                         response
                     }
@@ -590,6 +636,51 @@ mod tests {
         assert!(body.frame().await.is_none());
         assert_eq!(tracker.len(), 0);
         assert!(*released.lock().expect("released"));
+    }
+
+    /// A first frame the permit refuses never reaches the turn as an answer:
+    /// the turn is told the body ended before its first byte instead, and
+    /// is released with the body.
+    #[tokio::test]
+    async fn a_refused_first_frame_tells_the_turn_it_ended_before_its_first_byte() {
+        let tracker = InFlightRequestTracker::new();
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let response = app_with_session(
+            Body::from("data: never\n\n"),
+            permit(&released, false),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let mut body = response.into_body();
+        assert!(body.frame().await.is_none());
+        assert_eq!(
+            *session.first_data_frames.lock().expect("first frames"),
+            0,
+            "the refused frame is no first byte"
+        );
+        assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+        assert!(*released.lock().expect("released"));
+
+        // A first frame the permit lets pass is the turn's first byte.
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let response = app_with_session(
+            Body::from("data: x\n\n"),
+            permit(&released, true),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let mut body = response.into_body();
+        body.frame().await.expect("a frame").expect("frame ok");
+        assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
+        assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
     }
 
     #[tokio::test]

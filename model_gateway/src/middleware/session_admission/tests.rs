@@ -316,6 +316,42 @@ async fn overload_hold_parks_the_late_group_until_its_rank_is_within_the_bound()
     assert_eq!(admission.status().held, 0);
 }
 
+/// A group past the bound whose turn is still running has its subagent's
+/// request run at once, not held while the parent waits on it; once nothing
+/// of the group runs, its next turn is held.
+#[tokio::test]
+async fn overload_hold_runs_the_subagent_of_a_running_turn_past_the_bound() {
+    let mut config = config(2);
+    config.overload_hold = true;
+    let admission = gate(&config);
+    let (app, frame_tx) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    // "b"'s turn streams on while the bound falls: "b" ranks past it.
+    let running = app
+        .clone()
+        .oneshot(request(STREAM, Some("b"), None))
+        .await
+        .unwrap();
+    admission.set_max_active(1);
+    let subagent = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(&app, Some("b-sub"), Some("b")),
+    )
+    .await
+    .expect("the subagent's request is not held");
+    assert_eq!(subagent, StatusCode::OK);
+    assert_eq!(admission.core.lock().counters().held, 0);
+    drop(frame_tx);
+    let _ = axum::body::to_bytes(running.into_body(), usize::MAX).await;
+    let held = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("b"), None).await }
+    });
+    wait_until(&admission, |status| status.held == 1).await;
+    admission.set_max_active(2);
+    assert_eq!(held.await.unwrap(), StatusCode::OK);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_held_request_runs_after_the_request_timeout_instead_of_failing() {
     let mut config = config(2);
@@ -882,6 +918,52 @@ async fn a_client_leaving_after_its_grant_before_the_response_head_frees_the_slo
     assert!(core.is_active("c"));
 }
 
+/// A request-level permit that refuses the body's first frame, as the
+/// priority scheduler does when it preempts a request after its head.
+struct Preempting;
+
+impl Permit for Preempting {
+    fn first_data_frame(&mut self) -> bool {
+        false
+    }
+}
+
+/// A new conversation whose request the request-level permit preempts after
+/// the response head (a 200 head, no body) never served a turn: it leaves at
+/// once, and leaves the pre-first-byte count once.
+#[tokio::test]
+async fn a_new_conversation_preempted_before_its_first_byte_gives_its_slot_back() {
+    let admission = gate(&config(1));
+    let app = Router::new()
+        .route(
+            CHAT,
+            post(|| async {
+                let mut response = Response::new(Body::from("never sent"));
+                BodyDuties::hand(&mut response, |duties| {
+                    duties.permit = Some(Box::new(Preempting));
+                });
+                response
+            }),
+        )
+        .layer(SessionAdmissionLayer::new(Arc::clone(&admission)))
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, Some("a"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(admission.status().pre_first_byte_requests, 1);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(body.is_empty(), "the refused frame is not sent");
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0, "a never served: {status:?}");
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert!(!admission.core.lock().is_active("a"));
+}
+
 /// Feeds `chunks` chunks of a body, one second apart, then ends it.
 async fn feed_slowly(body_tx: mpsc::Sender<Result<Bytes, Infallible>>, chunks: usize) {
     for _ in 0..chunks {
@@ -1024,6 +1106,26 @@ async fn a_hold_granted_during_a_body_read_past_the_hold_limit_runs() {
     );
     feed.await.unwrap();
     assert_eq!(admission.core.lock().counters().hold_forced, 0);
+}
+
+/// A body read whole in several chunks is handed on as those chunks, with
+/// the exact length a single buffer would announce.
+#[tokio::test]
+async fn a_body_read_in_chunks_is_handed_on_whole_with_its_exact_length() {
+    let mut body = Body::new(ReadBody::new(vec![
+        Bytes::from_static(b"ab"),
+        Bytes::from_static(b"cde"),
+    ]));
+    assert_eq!(HttpBody::size_hint(&body).exact(), Some(5));
+    assert!(!HttpBody::is_end_stream(&body));
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(&first[..], b"ab");
+    assert_eq!(HttpBody::size_hint(&body).exact(), Some(3));
+    let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(&second[..], b"cde");
+    assert!(HttpBody::is_end_stream(&body));
+    assert_eq!(HttpBody::size_hint(&body).exact(), Some(0));
+    assert!(body.frame().await.is_none());
 }
 
 /// Timeouts too large to add to the clock wait as if they never end.
