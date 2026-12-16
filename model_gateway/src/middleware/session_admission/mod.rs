@@ -80,8 +80,10 @@
 //! response head (the client went away while the request waited in the
 //! request-level admission's queue or before the engine answered), does not
 //! count as serving its group: a group that never served a turn leaves at
-//! once, so a refused or abandoned new conversation does not keep its slot
-//! for the idle timeout. A success head alone does not serve either: a turn
+//! once when it has a single member and nothing in flight or held, so a
+//! refused or abandoned new conversation does not keep its slot for the idle
+//! timeout (a group already shared by a parent and a child stays until the
+//! idle timeout). A success head alone does not serve either: a turn
 //! serves once the handler's first data frame went out (a keep-alive frame
 //! is not one), or its body reached its end, and then even if the client
 //! leaves mid-body. A turn whose body ends before that frame does not count
