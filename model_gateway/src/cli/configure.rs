@@ -1215,6 +1215,7 @@ impl CliArgs {
                 queue_timeout_secs: self.serving.session_admission_queue_timeout_secs,
                 queue_size: self.serving.session_admission_queue_size,
                 overload_hold: self.serving.session_admission_overload_hold,
+                hold_timeout_secs: self.serving.session_admission_hold_timeout_secs,
                 retry_after_secs: self.serving.session_admission_retry_after_secs,
                 max_buffered_body_bytes: self.serving.session_admission_max_buffered_body_bytes,
             })

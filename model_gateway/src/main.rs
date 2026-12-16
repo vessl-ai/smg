@@ -1340,9 +1340,15 @@ struct ServingArgs {
     /// new requests of the groups admitted after the first
     /// --session-admission-max-active until their rank falls within the
     /// bound (running requests are untouched; a hold waits at most
-    /// --request-timeout-secs)
+    /// --session-admission-hold-timeout-secs)
     #[arg(long, help_heading = "Session Admission")]
     session_admission_overload_hold: bool,
+
+    /// Longest a held request waits (capped by --request-timeout-secs); then
+    /// it runs even though its group still ranks past the bound (a hold is
+    /// never a refusal). Set it below the clients' own request timeout
+    #[arg(long, default_value_t = 300, help_heading = "Session Admission")]
+    session_admission_hold_timeout_secs: u64,
 
     /// Retry-After seconds on the gate's 429 responses
     #[arg(long, default_value_t = 2, help_heading = "Session Admission")]

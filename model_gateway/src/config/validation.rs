@@ -477,8 +477,8 @@ impl ConfigValidator {
     }
 
     /// Conversation-level admission, when on: two valid, distinct header
-    /// names, a queue with a timeout, a positive idle timeout and a positive
-    /// budget for the parked bodies.
+    /// names, a queue with a timeout, positive idle and hold timeouts and a
+    /// positive budget for the parked bodies.
     fn validate_session_admission(config: &RouterConfig) -> ConfigResult<()> {
         let session = &config.session_admission;
         if !session.enabled() {
@@ -519,6 +519,13 @@ impl ConfigValidator {
                 "session_admission.queue_timeout_secs",
                 0,
                 "Must be > 0 when the session admission queue is enabled",
+            ));
+        }
+        if session.hold_timeout_secs == 0 {
+            return Err(ConfigError::invalid_value(
+                "session_admission.hold_timeout_secs",
+                0,
+                "Must be > 0 when session admission is enabled",
             ));
         }
         if session.max_buffered_body_bytes == 0 {

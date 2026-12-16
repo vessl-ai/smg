@@ -718,8 +718,12 @@ pub struct SessionAdmissionConfig {
     pub queue_size: usize,
     /// While more groups than `max_active` are active, hold the new requests
     /// of the groups admitted after the first `max_active` until their rank
-    /// falls within the bound (bounded by `request_timeout_secs`).
+    /// falls within the bound (bounded by `hold_timeout_secs`).
     pub overload_hold: bool,
+    /// Longest a held request waits (capped by `request_timeout_secs`); then
+    /// it runs even though its group still ranks past the bound. Keep it
+    /// below the clients' own request timeout.
+    pub hold_timeout_secs: u64,
     /// The `Retry-After` seconds on the gate's 429s.
     pub retry_after_secs: u64,
     /// Most bytes the bodies of the parked requests (new conversations
@@ -738,6 +742,7 @@ impl Default for SessionAdmissionConfig {
             queue_timeout_secs: 600,
             queue_size: 4096,
             overload_hold: false,
+            hold_timeout_secs: 300,
             retry_after_secs: 2,
             max_buffered_body_bytes: 2 * 1024 * 1024 * 1024,
         }

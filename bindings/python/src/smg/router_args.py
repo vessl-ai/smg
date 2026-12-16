@@ -641,6 +641,7 @@ class RouterArgs:
     # conversation groups (a root and its subagents) in progress; 0 = off.
     # A new conversation past the bound waits (429 past the queue timeout or
     # a full queue); the next turn of an admitted one never waits.
+    session_admission_hold_timeout_secs: int = 300
     session_admission_idle_timeout_secs: int = 330
     session_admission_key_header: str = "x-session-id"
     session_admission_max_active: int = 0
@@ -2399,7 +2400,17 @@ class RouterArgs:
                 " requests of the groups admitted after the first"
                 " --session-admission-max-active until their rank falls within the bound"
                 " (running requests are untouched; a hold waits at most"
-                " --request-timeout-secs)."
+                " --session-admission-hold-timeout-secs)."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-hold-timeout-secs",
+            type=int,
+            default=RouterArgs.session_admission_hold_timeout_secs,
+            help=(
+                "Longest a held request waits (capped by --request-timeout-secs); then it"
+                " runs even though its group still ranks past the bound (a hold is never a"
+                " refusal). Set it below the clients' own request timeout."
             ),
         )
         session_admission_group.add_argument(

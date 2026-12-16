@@ -16,10 +16,19 @@
 //! TCP_USER_TIMEOUT drops the connection once the wait outlasts it, failing
 //! the turn when it is finally admitted. That read is bounded as the body
 //! watchdog bounds a buffered read (`RequestBodyTimeouts`: the stall timeout
-//! and the request timeout, each a 408), and the bodies of all parked
+//! and, in place of the request timeout, the hold limit below; each a 408),
+//! and the bodies of all parked
 //! requests together are bounded by `max_buffered_body_bytes`: past it, a
 //! new conversation gets a 429 `session_admission_buffer_full` and a held
 //! request runs at once (a hold is never a refusal).
+//!
+//! A held request waits at most the hold limit, the smaller of
+//! `hold_timeout_secs` and the request timeout; then it runs even though its
+//! group still ranks past the bound (a hold is never a refusal, and ranks
+//! are never reordered: aging a late group forward would push the groups
+//! ahead of it, the ones the hold keeps warm in the device cache, out).
+//! Set the hold timeout below the clients' own request timeout, or a held
+//! turn outlives its client and the hold becomes a failure.
 //!
 //! Only a turn is gated: a POST to one of [`TURN_PATHS`]. Every other
 //! request on the stack (reads, cancels and deletes of stored responses,
@@ -170,9 +179,11 @@ pub struct SessionAdmissionStatus {
 
 impl SessionAdmission {
     /// The gate for `config`, or `None` when it is off (`max_active` 0).
-    /// `request_timeout_secs` bounds how long a held request waits; it and
-    /// `stream_body_stall_timeout_secs` bound a parked request's body read,
-    /// as they bound a buffered read elsewhere.
+    /// A held request waits at most the hold limit, the smaller of
+    /// `config.hold_timeout_secs` and `request_timeout_secs`; the hold limit
+    /// and `stream_body_stall_timeout_secs` bound a parked request's body
+    /// read, as the request timeout and the stall timeout bound a buffered
+    /// read elsewhere.
     pub fn from_config(
         config: &SessionAdmissionConfig,
         request_timeout_secs: u64,
@@ -193,16 +204,17 @@ impl SessionAdmission {
             expired_memory: EXPIRED_MEMORY,
             max_group_members: MAX_GROUP_MEMBERS,
         });
+        let hold_limit_secs = config.hold_timeout_secs.min(request_timeout_secs);
         let admission = Arc::new(Self {
             core: Mutex::new(core),
             key_header: header(&config.key_header, "key_header")?,
             parent_header: header(&config.parent_header, "parent_header")?,
             queue_timeout: Duration::from_secs(config.queue_timeout_secs),
-            hold_limit: Duration::from_secs(request_timeout_secs),
+            hold_limit: Duration::from_secs(hold_limit_secs),
             retry_after: HeaderValue::from(config.retry_after_secs),
             body_timeouts: RequestBodyTimeouts::new(
                 stream_body_stall_timeout_secs,
-                request_timeout_secs,
+                hold_limit_secs,
             ),
             max_buffered_body_bytes: config.max_buffered_body_bytes,
             buffered_body_bytes: AtomicUsize::new(0),
@@ -623,7 +635,7 @@ enum ParkedBody {
 
 /// Read a parked request's body into memory, under the body watchdog's two
 /// clocks (one wait on the client at most the stall timeout, the whole read
-/// at most the request timeout) and the parked bodies' budget.
+/// at most the hold limit) and the parked bodies' budget.
 async fn read_parked_body(admission: &Arc<SessionAdmission>, mut body: Body) -> ParkedBody {
     let timeouts = admission.body_timeouts;
     let deadline = Instant::now() + timeouts.total();

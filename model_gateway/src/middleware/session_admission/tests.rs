@@ -771,3 +771,63 @@ async fn a_parked_body_that_stalls_answers_408_and_leaves_the_queue() {
     assert_eq!(status.buffered_body_bytes, 0);
     drop(body_tx);
 }
+
+fn hold_config(hold_timeout_secs: u64) -> SessionAdmissionConfig {
+    let mut config = config(2);
+    config.overload_hold = true;
+    config.hold_timeout_secs = hold_timeout_secs;
+    config
+}
+
+/// The hold timeout, below the request timeout, bounds a hold: the turn runs
+/// once it is reached although its group still ranks past the bound.
+#[tokio::test(start_paused = true)]
+async fn a_held_turn_runs_at_the_hold_timeout_while_its_group_still_ranks_past_the_bound() {
+    let admission = gate(&hold_config(3));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let started = Instant::now();
+    // Paused time runs ahead to the hold timeout, not the 1800 s request one.
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(3) && waited < Duration::from_secs(4),
+        "ran after {waited:?}, expected the 3 s hold timeout"
+    );
+    let status = admission.status();
+    assert_eq!(
+        status.active_groups, 2,
+        "nobody expired: b still ranks past"
+    );
+    assert_eq!(status.held, 0);
+    let counters = admission.core.lock().counters();
+    assert_eq!(counters.hold_forced, 1);
+    assert_eq!(counters.held, 1);
+}
+
+/// A hold released by its rank before the hold timeout is not forced.
+#[tokio::test(start_paused = true)]
+async fn a_hold_released_by_rank_before_the_hold_timeout_is_not_forced() {
+    let admission = gate(&hold_config(3));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let held = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("b"), None).await }
+    });
+    wait_until(&admission, |status| status.held == 1).await;
+    let started = Instant::now();
+    admission.set_max_active(2);
+    assert_eq!(held.await.unwrap(), StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let counters = admission.core.lock().counters();
+    assert_eq!(counters.hold_forced, 0);
+    assert_eq!(counters.held, 1);
+    // Past the hold timeout nothing fires for it any more.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(admission.core.lock().counters().hold_forced, 0);
+}

@@ -475,6 +475,9 @@ class Router:
             Default: 4096
         session_admission_overload_hold: Hold the new requests of the groups ranked
             past the bound while more groups than it are active. Default: False
+        session_admission_hold_timeout_secs: Longest a held request waits (capped by
+            request_timeout_secs) before it runs anyway; keep it below the clients'
+            request timeout. Default: 300
         session_admission_retry_after_secs: Retry-After seconds on the gate's 429s.
             Default: 2
         session_admission_max_buffered_body_bytes: Most bytes the bodies of the
