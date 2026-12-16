@@ -71,8 +71,9 @@ pub(crate) trait Permit: Send {
     /// The body ended before its first data frame went out, because a
     /// permit refused that frame: the client got the response head and no
     /// body. The session (not the request-level permit) is also told when
-    /// the body fails before the handler's first data frame. Called before
-    /// the permit is released. The default does nothing.
+    /// the body fails, or the client drops it, before the handler's first
+    /// data frame. Called before the permit is released. The default does
+    /// nothing.
     fn ended_before_first_byte(&mut self) {}
 }
 
@@ -86,8 +87,9 @@ pub(crate) struct BodyDuties {
     /// that rebuilds the response, see the module docs); told of the
     /// handler's first data frame (a keep-alive frame does not count) once
     /// the permit has let it pass, and never refuses it; told when the
-    /// permit refused the first frame instead, or the body failed before
-    /// the handler's first data frame, so the body ended without one.
+    /// permit refused the first frame instead, or the body failed or was
+    /// dropped by the client before the handler's first data frame, so the
+    /// body ended without one.
     pub(crate) session: Option<Box<dyn Permit>>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
@@ -374,7 +376,15 @@ impl Drop for EdgeBody {
         self.release();
         if self.polled {
             // Dropped before its end: the server stopped writing the body
-            // because the client closed the connection.
+            // because the client closed the connection. Before the handler's
+            // first data frame, the client got a head and no answer: the
+            // session is told, as for a body that failed there (a session
+            // still held means the body did not end some other way first).
+            if !self.handler_data_out {
+                if let Some(session) = &mut self.session {
+                    session.ended_before_first_byte();
+                }
+            }
             self.outcome.client_closed();
             if let Some(span) = &mut self.span {
                 span.client_closed(self.progress.sent());
@@ -422,6 +432,7 @@ mod tests {
         routing::get,
         Router,
     };
+    use futures_util::FutureExt;
     use http_body_util::BodyExt;
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
@@ -747,6 +758,57 @@ mod tests {
         let mut body = response.into_body();
         body.frame().await.expect("a frame").expect("frame ok");
         assert!(body.frame().await.expect("a frame").is_err());
+        assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
+        assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
+        assert!(*released.lock().expect("released"));
+    }
+
+    /// A body the client drops before the handler's first data frame (say,
+    /// its own timeout before the first token) tells the turn it ended
+    /// before its first byte (the client got a success head and no answer);
+    /// one dropped after that frame does not.
+    #[tokio::test]
+    async fn a_body_dropped_before_its_first_frame_tells_the_turn() {
+        let tracker = InFlightRequestTracker::new();
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let (_quiet_tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+        let response = app_with_session(
+            Body::from_stream(ReceiverStream::new(rx)),
+            permit(&released, true),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let mut body = response.into_body();
+        // The server polls the body; the handler has nothing to send yet.
+        assert!(body.frame().now_or_never().is_none());
+        drop(body);
+        assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
+        assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+        assert!(*released.lock().expect("released"));
+        assert_eq!(tracker.len(), 0);
+
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+        tx.send(Ok(Bytes::from_static(b"data: x\n\n")))
+            .await
+            .expect("send");
+        let response = app_with_session(
+            Body::from_stream(ReceiverStream::new(rx)),
+            permit(&released, true),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let mut body = response.into_body();
+        body.frame().await.expect("a frame").expect("frame ok");
+        drop(body);
         assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
         assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
         assert!(*released.lock().expect("released"));

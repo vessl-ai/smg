@@ -286,19 +286,43 @@ async fn a_streaming_turn_keeps_its_group_active_until_the_body_ends() {
     assert_eq!(admission.status().active_groups, 0);
 }
 
+/// A client that drops a streaming response before its first data frame
+/// (its own timeout before the first token, say) got a success head and no
+/// answer: the new conversation never served a turn and leaves at once.
+/// Dropped after its first data frame, the turn served its group, which
+/// keeps its slot until the idle timeout.
 #[tokio::test]
 async fn a_dropped_stream_ends_the_turn() {
     let admission = gate(&config(1));
-    let (app, _frame_tx) = app(&admission);
-    let response = app
-        .clone()
+    let (quiet, _quiet_tx) = app(&admission);
+    let response = quiet
         .oneshot(request(STREAM, Some("a"), None))
         .await
         .unwrap();
-    drop(response);
-    // The head was sent: the turn served its group, which keeps its slot
-    // until the idle timeout.
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    // The server polls the body; the engine has sent nothing yet.
+    assert!(futures_util::FutureExt::now_or_never(BodyExt::frame(&mut body)).is_none());
+    drop(body);
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0, "a never served: {status:?}");
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert!(!admission.core.lock().is_active("a"));
+
+    let (answering, frame_tx) = app(&admission);
+    let response = answering
+        .oneshot(request(STREAM, Some("b"), None))
+        .await
+        .unwrap();
+    frame_tx
+        .send(Ok(Bytes::from_static(b"data")))
+        .await
+        .unwrap();
+    let mut body = response.into_body();
+    let _ = BodyExt::frame(&mut body).await;
+    drop(body);
     assert_eq!(admission.status().active_groups, 1);
+    assert!(admission.core.lock().is_active("b"));
     admission.sweep(Instant::now() + IDLE);
     assert_eq!(admission.status().active_groups, 0);
 }

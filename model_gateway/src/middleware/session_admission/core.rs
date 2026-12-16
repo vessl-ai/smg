@@ -168,7 +168,8 @@ struct Parked<T> {
     notify: T,
     state: ParkedState,
     /// Queued past its hold limit: should it turn into a hold, it runs at
-    /// once (a hold never outlasts the hold limit from the arrival).
+    /// once (a hold never outlasts the hold limit from the arrival once the
+    /// layer has read the request's body and waits on this state machine).
     hold_limit_passed: bool,
 }
 

@@ -29,7 +29,8 @@
 //! `session_admission_queue_timeout` if no slot came meanwhile. The clients
 //! are behind the trusted front proxy (below), so a client that trickles its
 //! body to hold a queue place is outside what this layer defends against. A
-//! held request whose read reaches the hold limit below is not refused: it
+//! request held at its arrival whose read reaches the hold limit below is
+//! not refused: it
 //! runs with what was read followed by the rest of its body, unread, which
 //! the route's own body watchdog then bounds. The bodies of all parked
 //! requests together are bounded by `max_buffered_body_bytes`: past it, a
@@ -49,8 +50,12 @@
 //! timeout and the hold limit count from the request's arrival, so the
 //! time its body took to arrive is part of its wait. A queued request that
 //! turns into a hold (its key or parent joins a group past the bound) is
-//! bounded by the same hold limit from its arrival: past it, it runs at
-//! once. The number of held
+//! bounded by the same hold limit from its arrival once its body is in:
+//! past it, it runs at once. While its body is still being read, the read
+//! keeps the bounds it started with as a queued request (the stall timeout
+//! and the request timeout, a 408 past either), not the hold limit, so a
+//! slow upload of such a request can outlast its hold limit and then runs
+//! as soon as the read ends. The number of held
 //! requests has no bound of its own (holds are not queued; only their bodies
 //! are bounded, by the budget): each is a turn of an admitted conversation,
 //! and the conversations come from the trusted front proxy (below).
@@ -76,12 +81,14 @@
 //! request-level admission's queue or before the engine answered), does not
 //! count as serving its group: a group that never served a turn leaves at
 //! once, so a refused or abandoned new conversation does not keep its slot
-//! for the idle timeout. A turn whose response head was sent is served, even
-//! if the client leaves mid-body, unless the request-level permit refused
-//! the body's first byte (the priority scheduler preempted the request after
-//! its head): that is a refusal, and does not count as serving. Nor does a
-//! turn whose body fails before its first data frame (a success head, then
-//! an error and no answer).
+//! for the idle timeout. A success head alone does not serve either: a turn
+//! serves once the handler's first data frame went out (a keep-alive frame
+//! is not one), or its body reached its end, and then even if the client
+//! leaves mid-body. A turn whose body ends before that frame does not count
+//! as serving: the request-level permit refused it (the priority scheduler
+//! preempted the request after its head, a refusal), the body failed (a
+//! success head, then an error and no answer), or the client dropped the
+//! body (its own timeout before the first token under overload, say).
 //!
 //! A `/v1/responses` request with `background: true` is answered as soon as
 //! the work is queued (the gRPC router's background mode), so its turn ends
@@ -555,7 +562,8 @@ pub(crate) struct Turn {
     /// handed on (a turn dropped before it, by a client that went away,
     /// never ran), then kept only if the response is not a success; set
     /// again if the body ends before its first byte because the
-    /// request-level permit refused that byte or the body failed.
+    /// request-level permit refused that byte, the body failed or the
+    /// client dropped it.
     failed: bool,
 }
 
@@ -589,8 +597,9 @@ impl Permit for Turn {
     }
 
     /// The request-level permit refused the first frame (the priority
-    /// scheduler preempted the request), or the body failed before it: the
-    /// client got a head and no answer, so the turn did not serve its group.
+    /// scheduler preempted the request), or the body failed or was dropped
+    /// by the client before it: the client got a head and no answer, so the
+    /// turn did not serve its group.
     fn ended_before_first_byte(&mut self) {
         self.failed = true;
     }
@@ -1020,7 +1029,10 @@ where
     // payload limit still bounds its size. An early return drops `parked`,
     // which takes it out of the queue or the holds. A queued new
     // conversation's read is bounded as if it had entered at once (the
-    // request timeout), a held request's by its hold limit, where it runs.
+    // request timeout), a request held at its arrival by its hold limit,
+    // where it runs. A queued request that turns into a hold during the
+    // read keeps the queued bound until the read ends; its hold limit
+    // applies from the wait (see the module docs).
     let (parts, body) = request.into_parts();
     let held = parked.held;
     let timeouts = if held {
@@ -1074,8 +1086,9 @@ where
 }
 
 /// The turn on the response: held until the body ends or is dropped. The
-/// head is out, so the turn served its group unless the response is not a
-/// success.
+/// head is out: the turn serves its group unless the response is not a
+/// success or its body ends before its first data frame (see the module
+/// docs).
 fn hand_turn(response: &mut Response, mut turn: Turn) {
     turn.failed = !response.status().is_success();
     BodyDuties::hand(response, |duties| {
