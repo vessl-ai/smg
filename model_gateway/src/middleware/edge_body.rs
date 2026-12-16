@@ -60,10 +60,11 @@ use crate::observability::{
 /// An admission permit the body carries: released, by its drop, when the
 /// body ends or is dropped, and told of the body's first data frame.
 pub(crate) trait Permit: Send {
-    /// The body's first data frame (a keep-alive frame counts) is about to go
-    /// out. `false` ends the body here instead, without the frame: the
-    /// priority scheduler preempted the request before its first byte. The
-    /// default lets the frame pass.
+    /// The body's first data frame (a keep-alive frame counts; an empty one,
+    /// which carries no byte, passes without this) is about to go out.
+    /// `false` ends the body here instead, without the frame: the priority
+    /// scheduler preempted the request before its first byte. The default
+    /// lets the frame pass.
     fn first_data_frame(&mut self) -> bool {
         true
     }
@@ -85,11 +86,11 @@ pub(crate) struct BodyDuties {
     /// The conversation gate's running turn (`session_admission`): released
     /// with the body, as the permit is (at the response head behind a layer
     /// that rebuilds the response, see the module docs); told of the
-    /// handler's first data frame (a keep-alive frame does not count) once
-    /// the permit has let it pass, and never refuses it; told when the
-    /// permit refused the first frame instead, or the body failed or was
-    /// dropped by the client before the handler's first data frame, so the
-    /// body ended without one.
+    /// handler's first data frame (a keep-alive frame or an empty frame does
+    /// not count) once the permit has let it pass, and never refuses it;
+    /// told when the permit refused the first frame instead, or the body
+    /// failed or was dropped by the client before the handler's first data
+    /// frame, so the body ended without one.
     pub(crate) session: Option<Box<dyn Permit>>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
@@ -168,8 +169,8 @@ pub(crate) struct EdgeBody {
     polled: bool,
     /// The first data frame went out: the permit's one-time hook is done.
     first_data_out: bool,
-    /// The handler's first data frame went out (a keep-alive frame is not
-    /// one): the session was told.
+    /// The handler's first data frame went out (a keep-alive frame or an
+    /// empty frame is not one): the session was told.
     handler_data_out: bool,
     /// Ended by the wrapper itself, on a permit that refused the first frame:
     /// stays ended, the inner body is not polled again.
@@ -262,8 +263,8 @@ impl EdgeBody {
         self.keep_alive = None;
     }
 
-    /// A data frame is about to go out: whether the permit lets it. Only
-    /// the first one is asked about.
+    /// A non-empty data frame is about to go out: whether the permit lets
+    /// it. Only the first one is asked about.
     fn data_frame_allowed(&mut self) -> bool {
         if self.first_data_out {
             return true;
@@ -308,16 +309,23 @@ impl HttpBody for EdgeBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    if !this.data_frame_allowed() {
-                        return this.end_before_first_byte();
-                    }
-                    // The first byte of the handler's own body, let through:
-                    // the gate's pre-first-byte count leaves here (a
-                    // keep-alive frame, written by this wrapper, is no answer
-                    // yet).
-                    this.handler_data_out = true;
-                    if let Some(session) = &mut this.session {
-                        session.first_data_frame();
+                    // An empty data frame (a flush) carries no byte: it
+                    // passes as it is, the first byte of neither the permit
+                    // nor the session.
+                    if !data.is_empty() {
+                        if !this.data_frame_allowed() {
+                            return this.end_before_first_byte();
+                        }
+                        // The first byte of the handler's own body, let
+                        // through: the gate's pre-first-byte count leaves
+                        // here (a keep-alive frame, written by this wrapper,
+                        // is no answer yet).
+                        if !this.handler_data_out {
+                            this.handler_data_out = true;
+                            if let Some(session) = &mut this.session {
+                                session.first_data_frame();
+                            }
+                        }
                     }
                     if let Some(keep_alive) = &mut this.keep_alive {
                         keep_alive.frame_out(data);
@@ -758,6 +766,102 @@ mod tests {
         let mut body = response.into_body();
         body.frame().await.expect("a frame").expect("frame ok");
         assert!(body.frame().await.expect("a frame").is_err());
+        assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
+        assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
+        assert!(*released.lock().expect("released"));
+    }
+
+    /// An empty data frame (a flush) carries no byte: it passes, but it is
+    /// the first byte of neither the turn nor the permit. A body failing
+    /// after one tells the turn it ended before its first byte; a permit
+    /// that refuses the first frame is asked at the first non-empty one; and
+    /// the turn is told of the first non-empty frame once.
+    #[tokio::test]
+    async fn an_empty_data_frame_is_no_first_byte() {
+        let tracker = InFlightRequestTracker::new();
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+        tx.send(Ok(Bytes::new())).await.expect("send");
+        tx.send(Err(io::Error::other("engine gone")))
+            .await
+            .expect("send");
+        let response = app_with_session(
+            Body::from_stream(ReceiverStream::new(rx)),
+            permit(&released, true),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let mut body = response.into_body();
+        let frame = body.frame().await.expect("a frame").expect("frame ok");
+        assert_eq!(frame.data_ref().map(Bytes::len), Some(0));
+        assert!(body.frame().await.expect("a frame").is_err());
+        assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
+        assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+        assert!(*released.lock().expect("released"));
+        assert_eq!(tracker.len(), 0);
+
+        // A permit that refuses the first frame lets the empty one pass and
+        // refuses the first non-empty one.
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+        tx.send(Ok(Bytes::new())).await.expect("send");
+        tx.send(Ok(Bytes::from_static(b"data: never\n\n")))
+            .await
+            .expect("send");
+        let response = app_with_session(
+            Body::from_stream(ReceiverStream::new(rx)),
+            permit(&released, false),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let mut body = response.into_body();
+        let frame = body.frame().await.expect("a frame").expect("frame ok");
+        assert_eq!(frame.data_ref().map(Bytes::len), Some(0));
+        assert!(!*released.lock().expect("released"));
+        assert!(
+            body.frame().await.is_none(),
+            "the refused frame is not sent"
+        );
+        assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
+        assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+        assert!(*released.lock().expect("released"));
+
+        // The turn is told of the first non-empty frame, once.
+        let released = Arc::new(Mutex::new(false));
+        let session = SessionProbe::default();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+        tx.send(Ok(Bytes::new())).await.expect("send");
+        tx.send(Ok(Bytes::from_static(b"data: x\n\n")))
+            .await
+            .expect("send");
+        tx.send(Ok(Bytes::from_static(b"data: y\n\n")))
+            .await
+            .expect("send");
+        drop(tx);
+        let response = app_with_session(
+            Body::from_stream(ReceiverStream::new(rx)),
+            permit(&released, true),
+            Some(session.clone()),
+            tracker.clone(),
+        )
+        .oneshot(request())
+        .await
+        .expect("response");
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert_eq!(&bytes[..], b"data: x\n\ndata: y\n\n");
         assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
         assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
         assert!(*released.lock().expect("released"));

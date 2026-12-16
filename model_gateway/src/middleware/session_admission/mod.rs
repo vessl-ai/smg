@@ -29,23 +29,21 @@
 //! `session_admission_queue_timeout` if no slot came meanwhile. The clients
 //! are behind the trusted front proxy (below), so a client that trickles its
 //! body to hold a queue place is outside what this layer defends against. A
-//! request held at its arrival whose read reaches the hold limit below is
-//! not refused: it
-//! runs with what was read followed by the rest of its body, unread, which
-//! the route's own body watchdog then bounds. The bodies of all parked
-//! requests together are bounded by `max_buffered_body_bytes`: past it, a
-//! new conversation gets a 429 `session_admission_buffer_full` and a held
-//! request runs at once (a hold is never a refusal). Each chunk kept is
+//! request held at its arrival whose read reaches the hold limit below is not
+//! refused: it runs with what was read followed by the rest of its body,
+//! unread, which the route's own body watchdog then bounds. The bodies of all
+//! parked requests together are bounded by `max_buffered_body_bytes`: past
+//! it, a new conversation gets a 429 `session_admission_buffer_full` and a
+//! held request runs at once (a hold is never a refusal). Each chunk kept is
 //! charged its data plus a fixed overhead ([`PARKED_CHUNK_OVERHEAD`]), so a
 //! body sent in tiny chunks cannot hold many times the budget. A body at the
-//! payload limit fits a budget that exceeds the limit by its chunks'
-//! overhead (the default budget is four times the default limit); one sent
-//! in chunks so small that the overhead crosses the budget is over the
-//! budget like any other body, which is the bound intended. A body leaves
-//! the budget when its wait ends, but it may still sit in memory in the
-//! request-level admission's queue behind this gate; the bodies the router
-//! holds are bounded by the budget plus that queue's size times the payload
-//! limit.
+//! payload limit fits a budget that exceeds the limit by its chunks' overhead
+//! (the default budget is four times the default limit); one sent in chunks
+//! so small that the overhead crosses the budget is over the budget like any
+//! other body, which is the bound intended. A body leaves the budget when its
+//! wait ends, but it may still sit in memory in the request-level admission's
+//! queue behind this gate; the bodies the router holds are bounded by the
+//! budget plus that queue's size times the payload limit.
 //!
 //! A held request waits at most the hold limit, the smaller of
 //! `hold_timeout_secs` and the request timeout; then it runs even though its
@@ -231,6 +229,9 @@ pub struct SessionAdmission {
     /// Requests whose key header is present but unusable, passed through as
     /// keyless (not counted in `keyless`). Counted as `keyless` is.
     invalid_key: AtomicU64,
+    /// Requests with a usable key whose parent header is present but
+    /// unusable, taken as having no parent. Counted as `keyless` is.
+    invalid_parent: AtomicU64,
 }
 
 /// The admin view of the gate.
@@ -305,6 +306,7 @@ impl SessionAdmission {
             pre_first_byte: AtomicUsize::new(0),
             keyless: AtomicU64::new(0),
             invalid_key: AtomicU64::new(0),
+            invalid_parent: AtomicU64::new(0),
         });
         admission.publish_now();
         Ok(Some(admission))
@@ -426,6 +428,7 @@ impl SessionAdmission {
             rejected_buffer_full: counters.rejected_buffer_full,
             keyless: self.keyless.load(Ordering::Relaxed),
             invalid_key: self.invalid_key.load(Ordering::Relaxed),
+            invalid_parent: self.invalid_parent.load(Ordering::Relaxed),
             held: counters.held,
             hold_forced: counters.hold_forced,
             hold_buffer_forced: counters.hold_buffer_forced,
@@ -450,13 +453,16 @@ impl SessionAdmission {
         self.pre_first_byte.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// The parent key of a request. An unusable parent header is logged and
-    /// taken as no parent.
+    /// The parent key of a request. An unusable parent header is taken as
+    /// no parent (not refused, as an unusable key is not), but counted
+    /// outside the lock and logged: a child taken so runs as a new
+    /// conversation, and its parent's turn may wait on it.
     fn parent<'h>(&self, headers: &'h HeaderMap) -> Option<&'h str> {
         match read_key_header(headers, &self.parent_header) {
             KeyHeader::Usable(parent) => Some(parent),
             KeyHeader::Absent => None,
             KeyHeader::Unusable => {
+                self.invalid_parent.fetch_add(1, Ordering::Relaxed);
                 debug!(
                     header = %self.parent_header,
                     "Session admission ignores an unusable parent key header"

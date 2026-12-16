@@ -165,6 +165,46 @@ async fn a_request_with_an_unusable_key_passes_and_is_counted_apart() {
     let status = admission.status();
     assert_eq!((status.active_groups, status.active_sessions), (1, 1));
     assert_eq!(status.waiting, 0);
+    // A request without a usable key never reads its parent header.
+    let both_unusable = request(CHAT, Some(&too_long), Some(&too_long));
+    let response = app.clone().oneshot(both_unusable).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert_eq!(admission.invalid_key.load(Ordering::Relaxed), 3);
+    assert_eq!(admission.invalid_parent.load(Ordering::Relaxed), 0);
+}
+
+/// A parent header present but unusable (too long, or not visible ASCII)
+/// under a usable key is not refused: the request is taken as having no
+/// parent (a new conversation of its own), counted apart; an empty parent
+/// is no parent.
+#[tokio::test]
+async fn a_request_with_an_unusable_parent_runs_as_its_own_conversation_and_is_counted() {
+    let admission = gate(&config(4));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let too_long = "p".repeat(MAX_KEY_BYTES + 1);
+    assert_eq!(send(&app, Some("b"), Some(&too_long)).await, StatusCode::OK);
+    let mut not_ascii = request(CHAT, Some("c"), None);
+    not_ascii.headers_mut().insert(
+        "x-parent-session-id",
+        HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+    );
+    let response = app.clone().oneshot(not_ascii).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert_eq!(send(&app, Some("d"), Some(" ")).await, StatusCode::OK);
+    assert_eq!(admission.invalid_parent.load(Ordering::Relaxed), 2);
+    assert_eq!(admission.invalid_key.load(Ordering::Relaxed), 0);
+    assert_eq!(admission.keyless.load(Ordering::Relaxed), 0);
+    // Each took a slot of its own: none joined a group.
+    let status = admission.status();
+    assert_eq!((status.active_groups, status.active_sessions), (4, 4));
+    // A usable parent still joins its group.
+    assert_eq!(send(&app, Some("e"), Some("a")).await, StatusCode::OK);
+    let status = admission.status();
+    assert_eq!((status.active_groups, status.active_sessions), (4, 5));
+    assert_eq!(admission.invalid_parent.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
