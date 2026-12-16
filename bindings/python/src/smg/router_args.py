@@ -2427,7 +2427,7 @@ class RouterArgs:
                 "Most bytes the request bodies of the parked requests (new conversations"
                 " waiting, requests held) hold in memory together. Past it a new"
                 " conversation gets a 429 with Retry-After and a held request runs at"
-                " once (default 2 GiB)."
+                " once. At least --max-payload-size (default 2 GiB)."
             ),
         )
 

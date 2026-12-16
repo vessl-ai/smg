@@ -478,7 +478,9 @@ impl ConfigValidator {
 
     /// Conversation-level admission, when on: two valid, distinct header
     /// names, a queue with a timeout, positive idle and hold timeouts and a
-    /// positive budget for the parked bodies.
+    /// budget for the parked bodies that holds at least one body of the
+    /// largest size the payload limit lets in (below it, such a body would
+    /// be refused with a 429 even with nothing else buffered).
     fn validate_session_admission(config: &RouterConfig) -> ConfigResult<()> {
         let session = &config.session_admission;
         if !session.enabled() {
@@ -533,6 +535,16 @@ impl ConfigValidator {
                 "session_admission.max_buffered_body_bytes",
                 0,
                 "Must be > 0 when session admission is enabled",
+            ));
+        }
+        if session.max_buffered_body_bytes < config.max_payload_size {
+            return Err(ConfigError::invalid_value(
+                "session_admission.max_buffered_body_bytes",
+                session.max_buffered_body_bytes,
+                format!(
+                    "Must be >= max_payload_size ({}) when session admission is enabled",
+                    config.max_payload_size
+                ),
             ));
         }
         Ok(())
@@ -5441,5 +5453,30 @@ mod tests {
             matches!(built, Err(ConfigError::InvalidValue { ref field, .. }) if field == "cors_allowed_origins"),
             "{built:?}"
         );
+    }
+
+    /// With session admission on, the parked bodies' budget holds at least
+    /// one body of the payload limit; with it off, the budget is not read.
+    #[test]
+    fn a_parked_body_budget_below_the_payload_limit_is_refused() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker1:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        config.max_payload_size = 1024;
+        config.session_admission.max_active = 4;
+        config.session_admission.max_buffered_body_bytes = 1023;
+        assert!(matches!(
+            ConfigValidator::validate(&config),
+            Err(ConfigError::InvalidValue { ref field, .. })
+                if field == "session_admission.max_buffered_body_bytes"
+        ));
+        config.session_admission.max_buffered_body_bytes = 1024;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.session_admission.max_active = 0;
+        config.session_admission.max_buffered_body_bytes = 1;
+        assert!(ConfigValidator::validate(&config).is_ok());
     }
 }

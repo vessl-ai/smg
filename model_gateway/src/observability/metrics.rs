@@ -944,15 +944,15 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_hold_forced_total",
-        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: waited the request timeout; buffer_full: the parked bodies reached their budget)"
+        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: waited the hold limit; buffer_full: the parked bodies reached their budget)"
     );
     describe_histogram!(
         "smg_session_admission_queue_wait_duration_seconds",
-        "Conversation-level admission: how long a new conversation's first request waited for a slot (admitted ones)"
+        "Conversation-level admission: how long a new conversation's first request waited for a slot (admitted ones), from its arrival (its body read included)"
     );
     describe_histogram!(
         "smg_session_admission_hold_wait_duration_seconds",
-        "Conversation-level admission: how long a held request waited before it ran"
+        "Conversation-level admission: how long a held request waited before it ran, from its arrival (its body read included)"
     );
 
     // Layer 2: Router metrics
@@ -2226,7 +2226,8 @@ impl Metrics {
         .increment(1);
     }
 
-    /// The conversation gate's state (`middleware::session_admission`).
+    /// The conversation gate's state (`middleware::session_admission`),
+    /// published by its once-a-second sweep.
     pub fn set_session_admission_gauges(
         max_active: usize,
         active_groups: usize,
@@ -2280,13 +2281,14 @@ impl Metrics {
         }
     }
 
-    /// How long an admitted new conversation waited for its slot.
+    /// How long an admitted new conversation waited for its slot, from its
+    /// arrival.
     pub fn record_session_admission_queue_wait(waited: Duration) {
         histogram!("smg_session_admission_queue_wait_duration_seconds")
             .record(waited.as_secs_f64());
     }
 
-    /// How long a held request waited before it ran.
+    /// How long a held request waited before it ran, from its arrival.
     pub fn record_session_admission_hold_wait(waited: Duration) {
         histogram!("smg_session_admission_hold_wait_duration_seconds").record(waited.as_secs_f64());
     }

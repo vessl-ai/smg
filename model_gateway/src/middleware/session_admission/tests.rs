@@ -33,6 +33,9 @@ const CHAT: &str = "/v1/chat/completions";
 const STREAM: &str = "/generate";
 /// A turn route whose handler refuses every request with 503.
 const REFUSING: &str = "/v1/completions";
+/// A turn route whose handler never answers: a request that waits, say, in
+/// the request-level admission's queue behind the gate.
+const HANGING: &str = "/v1/messages";
 
 fn config(max_active: usize) -> SessionAdmissionConfig {
     SessionAdmissionConfig {
@@ -49,7 +52,8 @@ fn gate(config: &SessionAdmissionConfig) -> Arc<SessionAdmission> {
 
 /// Under the gate and the edge: the echo route on a turn path (and a GET on
 /// the same path), a one-shot streaming turn route, a turn route that
-/// refuses with 503, and the echo route on a path that carries no turn.
+/// refuses with 503, a turn route that never answers, and the echo route on
+/// a path that carries no turn.
 fn app(admission: &Arc<SessionAdmission>) -> (Router, mpsc::Sender<Result<Bytes, Infallible>>) {
     let (frame_tx, frame_rx) = mpsc::channel(4);
     let frame_rx = Arc::new(StdMutex::new(Some(frame_rx)));
@@ -69,6 +73,7 @@ fn app(admission: &Arc<SessionAdmission>) -> (Router, mpsc::Sender<Result<Bytes,
             REFUSING,
             post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "refused") }),
         )
+        .route(HANGING, post(std::future::pending::<&'static str>))
         .layer(SessionAdmissionLayer::new(Arc::clone(admission)))
         .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
     (router, frame_tx)
@@ -256,6 +261,9 @@ async fn a_dropped_stream_ends_the_turn() {
         .await
         .unwrap();
     drop(response);
+    // The head was sent: the turn served its group, which keeps its slot
+    // until the idle timeout.
+    assert_eq!(admission.status().active_groups, 1);
     admission.sweep(Instant::now() + IDLE);
     assert_eq!(admission.status().active_groups, 0);
 }
@@ -830,4 +838,102 @@ async fn a_hold_released_by_rank_before_the_hold_timeout_is_not_forced() {
     // Past the hold timeout nothing fires for it any more.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(admission.core.lock().counters().hold_forced, 0);
+}
+
+/// A new conversation granted from the queue whose client leaves before the
+/// response head (its request never answered) never served a turn: its slot
+/// goes to the next in line at once, without the idle timeout.
+#[tokio::test]
+async fn a_client_leaving_after_its_grant_before_the_response_head_frees_the_slot() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let granted = tokio::spawn(app.clone().oneshot(request(HANGING, Some("b"), None)));
+    wait_until(&admission, |status| status.waiting == 1).await;
+    // "a" expires: "b" is granted and its request runs, with no answer yet.
+    admission.sweep(Instant::now() + IDLE);
+    wait_until(&admission, |status| {
+        status.waiting == 0 && status.pre_first_byte_requests == 1
+    })
+    .await;
+    assert!(admission.core.lock().is_active("b"));
+    let next = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("c"), None).await }
+    });
+    wait_until(&admission, |status| status.waiting == 1).await;
+    granted.abort();
+    let _ = granted.await;
+    // No sweep: "b" leaves as its request is dropped and "c" takes the slot.
+    assert_eq!(next.await.unwrap(), StatusCode::OK);
+    let status = admission.status();
+    assert_eq!(status.active_groups, 1);
+    assert_eq!(status.pre_first_byte_requests, 0);
+    let core = admission.core.lock();
+    assert!(!core.is_active("b"));
+    assert!(core.is_active("c"));
+}
+
+/// Feeds `chunks` chunks of a body, one second apart, then ends it.
+async fn feed_slowly(body_tx: mpsc::Sender<Result<Bytes, Infallible>>, chunks: usize) {
+    for _ in 0..chunks {
+        body_tx
+            .send(Ok(Bytes::from(vec![b'x'; CHUNK])))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The hold limit counts from the arrival: a body that takes 2 s to arrive
+/// leaves 1 s of a 3 s hold, not another 3 s.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_with_a_slow_body_waits_the_hold_limit_in_all() {
+    let admission = gate(&hold_config(3));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let (body_tx, request) = channel_request("b");
+    let started = Instant::now();
+    let held = tokio::spawn(app.clone().oneshot(request));
+    let feed = tokio::spawn(feed_slowly(body_tx, 2));
+    let response = held.await.unwrap().unwrap();
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(3) && waited < Duration::from_secs(4),
+        "ran after {waited:?}, expected the 3 s hold limit from the arrival"
+    );
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * 2)
+    );
+    feed.await.unwrap();
+    assert_eq!(admission.core.lock().counters().hold_forced, 1);
+}
+
+/// A queued new conversation's body read is bounded by the request timeout,
+/// as if it had entered at once: an upload slower than a short hold limit
+/// is read whole and runs when a slot frees.
+#[tokio::test(start_paused = true)]
+async fn a_queued_body_slower_than_the_hold_limit_is_read_whole() {
+    let mut config = config(1);
+    config.hold_timeout_secs = 2;
+    let admission = gate(&config);
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let (body_tx, request) = channel_request("b");
+    let waiting = tokio::spawn(app.clone().oneshot(request));
+    feed_slowly(body_tx, 4).await;
+    wait_until(&admission, |status| {
+        status.waiting == 1 && status.buffered_body_bytes == CHUNK * 4
+    })
+    .await;
+    assert!(!waiting.is_finished());
+    admission.sweep(Instant::now() + IDLE);
+    let response = waiting.await.unwrap().unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * 4)
+    );
 }

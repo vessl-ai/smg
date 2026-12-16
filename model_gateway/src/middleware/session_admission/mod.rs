@@ -15,12 +15,17 @@
 //! receive buffer holds the TCP window at zero, and a client that set
 //! TCP_USER_TIMEOUT drops the connection once the wait outlasts it, failing
 //! the turn when it is finally admitted. That read is bounded as the body
-//! watchdog bounds a buffered read (`RequestBodyTimeouts`: the stall timeout
-//! and, in place of the request timeout, the hold limit below; each a 408),
-//! and the bodies of all parked
+//! watchdog bounds a buffered read (`RequestBodyTimeouts`, each a 408): one
+//! wait on the client by the stall timeout, and the whole read by the
+//! request timeout for a queued new conversation (as if it had entered at
+//! once; a short hold limit does not cut a slow upload) and by the hold limit
+//! below for a held request. The bodies of all parked
 //! requests together are bounded by `max_buffered_body_bytes`: past it, a
 //! new conversation gets a 429 `session_admission_buffer_full` and a held
-//! request runs at once (a hold is never a refusal).
+//! request runs at once (a hold is never a refusal). A body leaves the budget
+//! when its wait ends, but it may still sit in memory in the request-level
+//! admission's queue behind this gate; the bodies the router holds are
+//! bounded by the budget plus that queue's size times the payload limit.
 //!
 //! A held request waits at most the hold limit, the smaller of
 //! `hold_timeout_secs` and the request timeout; then it runs even though its
@@ -28,7 +33,12 @@
 //! are never reordered: aging a late group forward would push the groups
 //! ahead of it, the ones the hold keeps warm in the device cache, out).
 //! Set the hold timeout below the clients' own request timeout, or a held
-//! turn outlives its client and the hold becomes a failure.
+//! turn outlives its client and the hold becomes a failure. The queue
+//! timeout and the hold limit count from the request's arrival, so the
+//! time its body took to arrive is part of its wait. The number of held
+//! requests has no bound of its own (holds are not queued; only their bodies
+//! are bounded, by the budget): each is a turn of an admitted conversation,
+//! and the conversations come from the trusted front proxy (below).
 //!
 //! Only a turn is gated: a POST to one of [`TURN_PATHS`]. Every other
 //! request on the stack (reads, cancels and deletes of stored responses,
@@ -46,18 +56,29 @@
 //! hook that rebuilds the response drops the original body at the response
 //! head, so behind such a hook the turn ends there (as the request-level
 //! admission permit does). A turn whose response is not a success (a refusal
-//! by the request-level admission, a handler error) does not count as
-//! serving its group: a group that never served a turn leaves at once, so a
-//! refused new conversation does not keep its slot for the idle timeout.
+//! by the request-level admission, a handler error), or that ends before its
+//! response head (the client went away while the request waited in the
+//! request-level admission's queue or before the engine answered), does not
+//! count as serving its group: a group that never served a turn leaves at
+//! once, so a refused or abandoned new conversation does not keep its slot
+//! for the idle timeout. A turn whose response head was sent is served, even
+//! if the client leaves mid-body.
+//!
+//! A `/v1/responses` request with `background: true` is answered as soon as
+//! the work is queued (the gRPC router's background mode), so its turn ends
+//! there while the engine works on behind the response id, outside the
+//! gate's count. Bodies are not parsed here to tell such a request apart.
 //!
 //! The rules live in [`core`], a state machine with no clock and no lock;
 //! this module holds it behind a mutex, parks the requests it queues or
 //! holds on a oneshot each, carries each running turn on the response body
 //! (released when the body ends or is dropped, as the request permit is),
 //! runs the once-a-second sweep that expires idle groups, and publishes the
-//! metrics. It sits in the protected stack between tenant resolution and the
-//! request-level admission, so a parked new conversation holds no request
-//! permit while it waits.
+//! metrics: the gauges from the sweep alone (one writer, at most a second
+//! old), the counters also as they change (cumulative values, which a late
+//! write cannot lower). It sits in the protected stack between tenant
+//! resolution and the request-level admission, so a parked new conversation
+//! holds no request permit while it waits.
 
 pub(crate) mod core;
 
@@ -95,7 +116,7 @@ use tokio::{
 use tower::{Layer, Service};
 use tracing::{debug, warn};
 
-use self::core::{Arrival, Cancel, Core, CoreConfig, Counters, Deadline, GroupId, Snapshot};
+use self::core::{Arrival, Cancel, Core, CoreConfig, Counters, Deadline, GroupId};
 use super::{
     body_timeout::{
         body_stalled_response, body_timed_out_response, crossed_payload_limit,
@@ -143,8 +164,12 @@ pub struct SessionAdmission {
     queue_timeout: Duration,
     hold_limit: Duration,
     retry_after: HeaderValue,
-    /// The clocks of a parked request's body read: the body watchdog's.
-    body_timeouts: RequestBodyTimeouts,
+    /// The clocks of a queued new conversation's body read: the stall
+    /// timeout and the request timeout, as for a request that enters at once.
+    queued_body_timeouts: RequestBodyTimeouts,
+    /// The clocks of a held request's body read: the stall timeout and the
+    /// hold limit.
+    held_body_timeouts: RequestBodyTimeouts,
     /// Most bytes the parked requests' bodies hold in memory together.
     max_buffered_body_bytes: usize,
     /// Bytes the parked requests' bodies hold now.
@@ -180,10 +205,10 @@ pub struct SessionAdmissionStatus {
 impl SessionAdmission {
     /// The gate for `config`, or `None` when it is off (`max_active` 0).
     /// A held request waits at most the hold limit, the smaller of
-    /// `config.hold_timeout_secs` and `request_timeout_secs`; the hold limit
-    /// and `stream_body_stall_timeout_secs` bound a parked request's body
-    /// read, as the request timeout and the stall timeout bound a buffered
-    /// read elsewhere.
+    /// `config.hold_timeout_secs` and `request_timeout_secs`. A parked
+    /// request's body read is bounded by `stream_body_stall_timeout_secs`
+    /// per wait on the client and, overall, by `request_timeout_secs` for a
+    /// queued new conversation and by the hold limit for a held request.
     pub fn from_config(
         config: &SessionAdmissionConfig,
         request_timeout_secs: u64,
@@ -212,7 +237,11 @@ impl SessionAdmission {
             queue_timeout: Duration::from_secs(config.queue_timeout_secs),
             hold_limit: Duration::from_secs(hold_limit_secs),
             retry_after: HeaderValue::from(config.retry_after_secs),
-            body_timeouts: RequestBodyTimeouts::new(
+            queued_body_timeouts: RequestBodyTimeouts::new(
+                stream_body_stall_timeout_secs,
+                request_timeout_secs,
+            ),
+            held_body_timeouts: RequestBodyTimeouts::new(
                 stream_body_stall_timeout_secs,
                 hold_limit_secs,
             ),
@@ -266,20 +295,22 @@ impl SessionAdmission {
         self.with_core(|core| core.set_max_active(max_active, Instant::now()));
     }
 
-    /// Expire the idle groups and hand their slots on. The gauges kept
-    /// outside the state machine are published here too, so one left stale
-    /// by two racing updates is right again within a sweep.
+    /// Expire the idle groups and hand their slots on, then publish every
+    /// metric. The sweep is the gauges' only writer, so they are never
+    /// overwritten by an older value, and at most a sweep behind.
     pub(crate) fn sweep(&self, now: Instant) {
         self.with_core(|core| core.sweep(now));
-        self.publish_counts();
+        self.publish_now();
     }
 
-    /// Run `op` on the state machine, notify every parked request it
+    /// Run `op` on the state machine and notify every parked request it
     /// admitted (under the lock, so a cancellation that takes the lock after
-    /// finds its notification already sent), then publish the metrics.
+    /// finds its notification already sent). The counters are published
+    /// when `op` changed them; the gauges wait for the sweep.
     fn with_core<R>(&self, op: impl FnOnce(&mut Core<oneshot::Sender<GroupId>>) -> R) -> R {
-        let (result, snapshot, counters) = {
+        let (result, changed) = {
             let mut core = self.core.lock();
+            let before = core.counters();
             let result = op(&mut core);
             loop {
                 let ready = core.take_ready();
@@ -296,46 +327,53 @@ impl SessionAdmission {
                     }
                 }
             }
-            (result, core.snapshot(), core.counters())
+            let after = core.counters();
+            (result, (after != before).then_some(after))
         };
-        publish(&snapshot, &counters);
+        // Cumulative values: a write that lands after a newer one cannot
+        // lower a counter.
+        if let Some(counters) = changed {
+            publish_totals(&counters);
+        }
         result
     }
 
+    /// Publish every gauge and counter: at start and from the sweep.
     fn publish_now(&self) {
         let (snapshot, counters) = {
             let core = self.core.lock();
             (core.snapshot(), core.counters())
         };
-        publish(&snapshot, &counters);
-        self.publish_counts();
-    }
-
-    /// The gauges of the counts kept outside the state machine.
-    fn publish_counts(&self) {
+        Metrics::set_session_admission_gauges(
+            snapshot.max_active,
+            snapshot.active_groups,
+            snapshot.active_sessions,
+            snapshot.waiting,
+            snapshot.held,
+        );
         Metrics::set_session_admission_pre_first_byte(self.pre_first_byte.load(Ordering::Relaxed));
         Metrics::set_session_admission_buffered_body_bytes(
             self.buffered_body_bytes.load(Ordering::Relaxed),
         );
+        publish_totals(&counters);
     }
 
     /// A request goes past the gate: its turn (of `group`, or of none for a
     /// request without a key) counts as before its first byte until the
-    /// response's first body frame.
+    /// response's first body frame, and as failed until its response head
+    /// is handed on ([`hand_turn`]).
     fn start_request(self: &Arc<Self>, group: Option<GroupId>) -> Turn {
-        let count = self.pre_first_byte.fetch_add(1, Ordering::Relaxed) + 1;
-        Metrics::set_session_admission_pre_first_byte(count);
+        self.pre_first_byte.fetch_add(1, Ordering::Relaxed);
         Turn {
             admission: Arc::clone(self),
             group,
             before_first_byte: true,
-            failed: false,
+            failed: true,
         }
     }
 
     fn first_byte_out(&self) {
-        let count = self.pre_first_byte.fetch_sub(1, Ordering::Relaxed) - 1;
-        Metrics::set_session_admission_pre_first_byte(count);
+        self.pre_first_byte.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// The conversation key and parent key of a request.
@@ -401,14 +439,7 @@ impl SessionAdmission {
     }
 }
 
-fn publish(snapshot: &Snapshot, counters: &Counters) {
-    Metrics::set_session_admission_gauges(
-        snapshot.max_active,
-        snapshot.active_groups,
-        snapshot.active_sessions,
-        snapshot.waiting,
-        snapshot.held,
-    );
+fn publish_totals(counters: &Counters) {
     Metrics::set_session_admission_totals(&SessionAdmissionTotals {
         admitted: counters.admitted,
         attached: counters.attached,
@@ -443,7 +474,9 @@ pub(crate) struct Turn {
     admission: Arc<SessionAdmission>,
     group: Option<GroupId>,
     before_first_byte: bool,
-    /// The response is not a success: the turn did not serve its group.
+    /// The turn did not serve its group: set until the response head is
+    /// handed on (a turn dropped before it, by a client that went away,
+    /// never ran), then kept only if the response is not a success.
     failed: bool,
 }
 
@@ -486,7 +519,8 @@ struct Parked {
     receiver: Option<oneshot::Receiver<GroupId>>,
     held: bool,
     done: bool,
-    /// When it was parked.
+    /// When it arrived and was parked: its queue timeout, its hold limit
+    /// and its body read count from here.
     since: Instant,
 }
 
@@ -500,7 +534,9 @@ enum Waited {
 
 impl Parked {
     async fn wait(mut self) -> Waited {
-        let started = Instant::now();
+        // The deadlines count from the arrival, so the body read before the
+        // wait is part of it.
+        let started = self.since;
         let admission = Arc::clone(&self.admission);
         let id = self.id;
         let mut deadline = started
@@ -600,9 +636,8 @@ impl Buffered {
             |held| held.checked_add(len).filter(|total| *total <= budget),
         );
         match counted {
-            Ok(held) => {
+            Ok(_) => {
                 self.bytes += len;
-                Metrics::set_session_admission_buffered_body_bytes(held + len);
                 true
             }
             Err(_) => false,
@@ -613,12 +648,9 @@ impl Buffered {
 impl Drop for Buffered {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            let held = self
-                .admission
+            self.admission
                 .buffered_body_bytes
-                .fetch_sub(self.bytes, Ordering::Relaxed)
-                - self.bytes;
-            Metrics::set_session_admission_buffered_body_bytes(held);
+                .fetch_sub(self.bytes, Ordering::Relaxed);
         }
     }
 }
@@ -634,11 +666,16 @@ enum ParkedBody {
 }
 
 /// Read a parked request's body into memory, under the body watchdog's two
-/// clocks (one wait on the client at most the stall timeout, the whole read
-/// at most the hold limit) and the parked bodies' budget.
-async fn read_parked_body(admission: &Arc<SessionAdmission>, mut body: Body) -> ParkedBody {
-    let timeouts = admission.body_timeouts;
-    let deadline = Instant::now() + timeouts.total();
+/// clocks (one wait on the client at most the stall timeout, the whole read,
+/// counted from `since`, at most `timeouts.total()`) and the parked bodies'
+/// budget.
+async fn read_parked_body(
+    admission: &Arc<SessionAdmission>,
+    mut body: Body,
+    timeouts: RequestBodyTimeouts,
+    since: Instant,
+) -> ParkedBody {
+    let deadline = since + timeouts.total();
     let mut buffered = Buffered {
         admission: Arc::clone(admission),
         bytes: 0,
@@ -798,9 +835,16 @@ where
     let admission = Arc::clone(&parked.admission);
     // Read the body before the wait (see the module docs). The edge's
     // payload limit still bounds its size. An early return drops `parked`,
-    // which takes it out of the queue or the holds.
+    // which takes it out of the queue or the holds. A queued new
+    // conversation's read is bounded as if it had entered at once (the
+    // request timeout), a held request's by its hold limit.
     let (parts, body) = request.into_parts();
-    let (body, waited) = match read_parked_body(&admission, body).await {
+    let timeouts = if parked.held {
+        admission.held_body_timeouts
+    } else {
+        admission.queued_body_timeouts
+    };
+    let (body, waited) = match read_parked_body(&admission, body, timeouts, parked.since).await {
         ParkedBody::Complete(bytes, buffered) => {
             let waited = parked.wait().await;
             // The body leaves the budget as the wait ends.
@@ -845,8 +889,9 @@ where
     }
 }
 
-/// The turn on the response: held until the body ends or is dropped. A
-/// response that is not a success marks the turn failed.
+/// The turn on the response: held until the body ends or is dropped. The
+/// head is out, so the turn served its group unless the response is not a
+/// success.
 fn hand_turn(response: &mut Response, mut turn: Turn) {
     turn.failed = !response.status().is_success();
     BodyDuties::hand(response, |duties| {
