@@ -9,7 +9,12 @@
 //! does that from two request headers: the conversation's key and,
 //! optionally, its parent's key (a subagent joins its parent's group instead
 //! of taking a slot of its own, so a parent admitted can never wait on its
-//! own subagent). The body is never read.
+//! own subagent). The body of a request that runs at once is never read
+//! here. A parked request's body is read into memory before it waits, so
+//! the client's socket drains: left unread, a body larger than the server's
+//! receive buffer holds the TCP window at zero, and a client that set
+//! TCP_USER_TIMEOUT drops the connection once the wait outlasts it, failing
+//! the turn when it is finally admitted.
 //!
 //! The rules live in [`core`], a state machine with no clock and no lock;
 //! this module holds it behind a mutex, parks the requests it queues or
@@ -53,6 +58,7 @@ use tracing::{debug, warn};
 
 use self::core::{Arrival, Cancel, Core, CoreConfig, Counters, Deadline, GroupId, Snapshot};
 use super::{
+    body_timeout::{crossed_payload_limit, request_body_too_large_response, REQUEST_BODY_TIMEOUT},
     edge_body::{BodyDuties, Permit},
     tenant_resolution::restamp_accepted_at,
 };
@@ -526,13 +532,47 @@ where
 /// The wait of a parked request, then the route, or the refusal.
 async fn run_after_wait<S>(
     mut route: S,
-    mut request: Request<Body>,
+    request: Request<Body>,
     parked: Parked,
 ) -> Result<Response, Infallible>
 where
     S: Service<Request<Body>, Response = Response, Error = Infallible>,
 {
     let admission = Arc::clone(&parked.admission);
+    // Read the body before the wait (see the module docs). The edge's
+    // payload limit still bounds its size, and the hold limit (the request
+    // timeout) bounds the read, as the body watchdog bounds a buffered read.
+    // An early return drops `parked`, which takes it out of the queue or the
+    // holds.
+    let (parts, body) = request.into_parts();
+    let read = tokio::time::timeout(admission.hold_limit, axum::body::to_bytes(body, usize::MAX));
+    let bytes = match read.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) if crossed_payload_limit(&error) => {
+            return Ok(request_body_too_large_response());
+        }
+        Ok(Err(error)) => {
+            warn!(%error, "Parked request's body could not be read; ending the request");
+            return Ok(create_error(
+                StatusCode::BAD_REQUEST,
+                "request_body_read_failed",
+                "The request body could not be read",
+            ));
+        }
+        Err(_) => {
+            let timeout_secs = admission.hold_limit.as_secs();
+            warn!(
+                timeout_secs,
+                "Parked request's body still incomplete at the request timeout; ending the request"
+            );
+            return Ok(create_error(
+                StatusCode::REQUEST_TIMEOUT,
+                REQUEST_BODY_TIMEOUT,
+                format!("Request body was not complete after {timeout_secs} seconds"),
+            ));
+        }
+    };
+    let mut request = Request::from_parts(parts, Body::from(bytes));
     match parked.wait().await {
         Waited::Admitted(turn) => {
             // The bound ahead of worker selection counts from here.

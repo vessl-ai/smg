@@ -18,8 +18,9 @@ use super::*;
 use crate::{
     config::SessionAdmissionConfig,
     middleware::{
+        body_timeout::REQUEST_BODY_TOO_LARGE,
         test_support::{echo_route, json_of, ECHO_PATH},
-        HttpMetricsLayer,
+        HttpMetricsLayer, RequestBodyLimitLayer,
     },
     observability::inflight_tracker::InFlightRequestTracker,
 };
@@ -412,4 +413,112 @@ async fn a_parked_request_is_not_counted_before_it_is_admitted() {
     admission.sweep(Instant::now() + IDLE);
     assert_eq!(waiting.await.unwrap(), StatusCode::OK);
     assert_eq!(admission.status().pre_first_byte_requests, 0);
+}
+
+const CHUNK: usize = 1024;
+const CHUNKS: usize = 8;
+
+/// A keyed request to the echo route whose body is fed through a one-slot
+/// channel: past the first chunk, a send waits until the reader takes one.
+fn channel_request(key: &str) -> (mpsc::Sender<Result<Bytes, Infallible>>, Request<Body>) {
+    let (body_tx, body_rx) = mpsc::channel(1);
+    let request = Request::builder()
+        .method("POST")
+        .uri(ECHO_PATH)
+        .header("x-session-id", key)
+        .body(Body::from_stream(ReceiverStream::new(body_rx)))
+        .unwrap();
+    (body_tx, request)
+}
+
+/// Sends every chunk of a parked request's body; it fails the test when the
+/// gate leaves the body unread while the request waits.
+async fn feed_while_parked(body_tx: mpsc::Sender<Result<Bytes, Infallible>>) {
+    let chunk = Bytes::from(vec![b'x'; CHUNK]);
+    let feed = async {
+        for _ in 0..CHUNKS {
+            body_tx.send(Ok(chunk.clone())).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), feed)
+        .await
+        .expect("the parked request's body is read while it waits");
+}
+
+/// The response's status and body length, read to the end.
+async fn status_and_length(response: Response) -> (StatusCode, usize) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, body.len())
+}
+
+#[tokio::test]
+async fn a_queued_request_has_its_body_read_while_it_waits() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let (body_tx, request) = channel_request("b");
+    let waiting = tokio::spawn(app.clone().oneshot(request));
+    wait_until(&admission, |status| status.waiting == 1).await;
+    feed_while_parked(body_tx).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(admission.status().waiting, 1);
+    admission.sweep(Instant::now() + IDLE);
+    let response = waiting.await.unwrap().unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * CHUNKS)
+    );
+    assert_eq!(admission.status().waiting, 0);
+}
+
+#[tokio::test]
+async fn a_held_request_has_its_body_read_while_it_waits() {
+    let mut config = config(2);
+    config.overload_hold = true;
+    let admission = gate(&config);
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let (body_tx, request) = channel_request("b");
+    let held = tokio::spawn(app.clone().oneshot(request));
+    wait_until(&admission, |status| status.held == 1).await;
+    feed_while_parked(body_tx).await;
+    assert!(!held.is_finished());
+    assert_eq!(admission.status().held, 1);
+    admission.set_max_active(2);
+    let response = held.await.unwrap().unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * CHUNKS)
+    );
+    assert_eq!(admission.status().held, 0);
+}
+
+#[tokio::test]
+async fn a_parked_body_over_the_payload_limit_answers_413_and_leaves_the_queue() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    let app = app.layer(RequestBodyLimitLayer::new(CHUNK));
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    // No declared length: the limit cuts the read, not the edge's check.
+    let request = Request::builder()
+        .method("POST")
+        .uri(ECHO_PATH)
+        .header("x-session-id", "b")
+        .body(Body::from(vec![b'x'; CHUNK * 2]))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(request))
+        .await
+        .expect("the parked request is refused without waiting for a slot")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], REQUEST_BODY_TOO_LARGE);
+    let status = admission.status();
+    assert_eq!(status.waiting, 0);
+    assert_eq!(status.active_groups, 1);
 }
