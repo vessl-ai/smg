@@ -15,7 +15,8 @@
 //! `max_active` (in admission order) are held until the group's rank falls
 //! within the limit; a request already running is never touched, and a new
 //! request of a group with a request running is not held either (it may be
-//! what the running one waits on).
+//! what the running one waits on): a group whose request starts running by
+//! any path has its held requests run at once, in arrival order.
 //!
 //! A group has at most `max_group_members` members: a child past that is a
 //! conversation of its own (it takes a slot, or waits for one). A group that
@@ -649,7 +650,10 @@ impl<T> Core<T> {
     }
 
     /// The id of the last group within the limit, when more groups than the
-    /// limit are active.
+    /// limit are active. This walks `max_active` entries of `order` under the
+    /// lock, once per keyed arrival while overload hold is on and the groups
+    /// outnumber the limit: cheap for a limit in the hundreds; if it grows to
+    /// thousands, caching the cutoff at each rebalance is the option.
     fn hold_cutoff(&self) -> Option<GroupId> {
         if self.order.len() <= self.config.max_active {
             return None;
@@ -662,7 +666,8 @@ impl<T> Core<T> {
     /// of a group with a turn running (one started before the limit fell, or
     /// let through at the hold limit) is likely what that turn waits on (a
     /// subagent's call): holding it frees no engine capacity and stacks one
-    /// hold on another, so it runs.
+    /// hold on another, so it runs. The holds a group already has when its
+    /// request starts running are released then ([`Core::start_turn`]).
     fn is_held(&self, group: GroupId) -> bool {
         self.config.overload_hold
             && self.hold_cutoff().is_some_and(|cutoff| group > cutoff)
@@ -672,7 +677,36 @@ impl<T> Core<T> {
                 .is_none_or(|entry| entry.inflight == 0)
     }
 
+    /// A request of `group` starts running. If it is the group's only one
+    /// (nothing ran before), the group's held requests run too, in arrival
+    /// order: a group with a request running is not held (see
+    /// [`Core::is_held`]), whatever path started that request (an entry, a
+    /// queued request admitted, one let through at the hold limit or over
+    /// the body budget), and an earlier hold may be the very request it
+    /// waits on.
     fn start_turn(&mut self, group: GroupId, now: Instant) {
+        let Some(entry) = self.groups.get_mut(&group) else {
+            return;
+        };
+        entry.inflight += 1;
+        entry.last_activity = now;
+        if entry.inflight != 1 || entry.holds == 0 {
+            return;
+        }
+        let held: Vec<u64> = self
+            .holds_by_group
+            .get(&group)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default();
+        for id in held {
+            self.grant_held(id, group, now);
+        }
+    }
+
+    /// Count a running request of `group`, without the release of
+    /// [`Core::start_turn`]: for a hold whose caller grants every other hold
+    /// of the group as well.
+    fn count_turn(&mut self, group: GroupId, now: Instant) {
         if let Some(entry) = self.groups.get_mut(&group) {
             entry.inflight += 1;
             entry.last_activity = now;
@@ -734,10 +768,11 @@ impl<T> Core<T> {
     }
 
     /// Admit held request `id` into `group`: its turn starts and its
-    /// notification goes on the ready list.
+    /// notification goes on the ready list. Every caller grants all the
+    /// holds of the group, in arrival order.
     fn grant_held(&mut self, id: u64, group: GroupId, now: Instant) {
         if let Some(parked) = self.unpark(id) {
-            self.start_turn(group, now);
+            self.count_turn(group, now);
             self.ready
                 .push((parked.notify, Grant { group, held: true }));
         }
@@ -906,6 +941,13 @@ mod tests {
         }
     }
 
+    fn held(arrival: Arrival) -> u64 {
+        match arrival {
+            Arrival::Held(id) => id,
+            other => panic!("expected Held, got {other:?}"),
+        }
+    }
+
     #[test]
     fn keyless_requests_pass() {
         let mut core = core(1);
@@ -970,7 +1012,11 @@ mod tests {
             Arrival::Queued(_)
         ));
         core.end_turn(a, t0);
-        // Before the sweep hands the slot over, a newcomer queues behind "b".
+        // A defensive check, not a real race: every path that frees a slot
+        // rebalances under the same lock, so a free slot with requests in
+        // the queue never meets an arrival in practice. The state is built
+        // by hand here (the slot freed without the rebalance), and a
+        // newcomer still queues behind "b" instead of taking it.
         core.groups.clear();
         core.order.clear();
         core.sessions.clear();
@@ -1909,25 +1955,99 @@ mod tests {
         };
         assert_eq!(core.snapshot().held, 7);
         assert_hold_index(&core);
-        // The body budget lets one "c" hold run; a cancellation drops a "d".
+        // The body budget lets one "c" hold run, and the other "c" hold runs
+        // with it (its group has a request running now); a cancellation
+        // drops a "d".
         assert_eq!(core.over_budget(holds[1], t0), Deadline::Forced(groups[2]));
+        assert_eq!(ready_labels(&mut core), vec!["h"]);
         assert_eq!(core.cancel(holds[3], t0), Cancel::Removed);
         assert_hold_index(&core);
-        // The hold limit lets "p" run.
+        // The hold limit lets "p" run, and the other "d" holds with it.
         assert_eq!(
             core.deadline(p, true, true, t0),
             Deadline::Forced(groups[3])
         );
+        assert_eq!(ready_labels(&mut core), vec!["h", "x"]);
         assert_hold_index(&core);
-        // The bound rises to two: "b" is released, "c" and "d" stay held.
+        assert_eq!(core.holds_by_group.len(), 1);
+        // The bound rises to two: "b" is released, the index empties.
         core.set_max_active(2, t0);
         assert_eq!(ready_labels(&mut core), vec!["h"]);
-        assert_hold_index(&core);
-        assert_eq!(core.holds_by_group.len(), 2);
-        // Raised past every group: the rest is released, the index empties.
-        core.set_max_active(4, t0);
-        assert_eq!(core.take_ready().len(), 3);
         assert!(core.holds_by_group.is_empty());
         assert_hold_index(&core);
+    }
+
+    /// A group past the bound whose request starts running has its earlier
+    /// holds run at once, in arrival order, whatever path started that
+    /// request: one let through at the hold limit, one let through over the
+    /// body budget, or a queued request riding in past its hold limit. A
+    /// later request of the group then runs at once as well, so no hold is
+    /// overtaken by a later request of its own group.
+    #[test]
+    fn a_group_whose_request_starts_running_runs_its_holds() {
+        let mut core = overload_core(4);
+        let t0 = Instant::now();
+        let mut groups = Vec::new();
+        for key in ["a", "b", "c", "d"] {
+            let group = enter(core.arrive(Some(key), None, t0, || "x"));
+            core.end_turn(group, t0);
+            groups.push(group);
+        }
+        core.set_max_active(1, t0);
+        let b1 = held(core.arrive(Some("b"), None, t0, || "b1"));
+        held(core.arrive(Some("b"), None, t0, || "b2"));
+        let c1 = held(core.arrive(Some("c"), None, t0, || "c1"));
+        held(core.arrive(Some("c"), None, t0, || "c2"));
+        held(core.arrive(Some("d"), None, t0, || "d1"));
+        assert_hold_index(&core);
+
+        // The hold limit lets "b1" run: "b2" runs with it, and a later
+        // request of "b" runs at once.
+        assert_eq!(
+            core.deadline(b1, true, true, t0),
+            Deadline::Forced(groups[1])
+        );
+        assert_eq!(ready_labels(&mut core), vec!["b2"]);
+        assert_eq!(enter(core.arrive(Some("b"), None, t0, || "b3")), groups[1]);
+        assert_eq!(core.groups[&groups[1]].inflight, 3);
+        assert_hold_index(&core);
+
+        // The body budget lets "c1" run: "c2" runs with it.
+        assert_eq!(core.over_budget(c1, t0), Deadline::Forced(groups[2]));
+        assert_eq!(ready_labels(&mut core), vec!["c2"]);
+        assert_eq!(core.groups[&groups[2]].inflight, 2);
+        assert_hold_index(&core);
+
+        // A queued request past its hold limit rides into "d" as its parent
+        // joins it, and runs at once: "d1", held before it, runs too, and so
+        // does the parent's own request.
+        let Arrival::Queued(x) = core.arrive(Some("x"), Some("p"), t0, || "x") else {
+            panic!("expected Queued");
+        };
+        assert_eq!(core.deadline(x, false, true, t0), Deadline::StillQueued);
+        assert_eq!(
+            enter(core.arrive(Some("p"), Some("d"), t0, || "p")),
+            groups[3]
+        );
+        let ready = core.take_ready();
+        let labels: Vec<&str> = ready.iter().map(|(label, _)| *label).collect();
+        assert_eq!(labels, vec!["d1", "x"]);
+        assert!(ready.iter().all(|(_, grant)| *grant
+            == Grant {
+                group: groups[3],
+                held: true
+            }));
+        assert_eq!(core.groups[&groups[3]].inflight, 3);
+        assert_eq!(core.snapshot().held, 0);
+        assert_hold_index(&core);
+        let counters = core.counters();
+        assert_eq!(
+            (
+                counters.held,
+                counters.hold_forced,
+                counters.hold_buffer_forced
+            ),
+            (6, 2, 1)
+        );
     }
 }

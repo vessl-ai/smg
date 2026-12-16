@@ -6,7 +6,7 @@
     reason = "test infrastructure: every spawned task is awaited or dropped before the test ends"
 )]
 
-use std::sync::Mutex as StdMutex;
+use std::{io, sync::Mutex as StdMutex};
 
 use axum::{routing::post, Router};
 use bytes::Bytes;
@@ -138,6 +138,33 @@ async fn a_request_without_a_key_passes_untouched() {
     let status = admission.status();
     assert_eq!(status.active_groups, 1);
     assert_eq!(admission.keyless.load(Ordering::Relaxed), 2);
+}
+
+/// A key header present but unusable (too long, or not visible ASCII) is
+/// not refused: the request passes as keyless, counted apart from the
+/// requests with no key; an empty key is no key.
+#[tokio::test]
+async fn a_request_with_an_unusable_key_passes_and_is_counted_apart() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    // The bound is reached: a usable new key would wait.
+    let too_long = "k".repeat(MAX_KEY_BYTES + 1);
+    assert_eq!(send(&app, Some(&too_long), None).await, StatusCode::OK);
+    let mut not_ascii = request(CHAT, None, None);
+    not_ascii.headers_mut().insert(
+        "x-session-id",
+        HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+    );
+    let response = app.clone().oneshot(not_ascii).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert_eq!(send(&app, Some(" "), None).await, StatusCode::OK);
+    assert_eq!(admission.invalid_key.load(Ordering::Relaxed), 2);
+    assert_eq!(admission.keyless.load(Ordering::Relaxed), 1);
+    let status = admission.status();
+    assert_eq!((status.active_groups, status.active_sessions), (1, 1));
+    assert_eq!(status.waiting, 0);
 }
 
 #[tokio::test]
@@ -964,6 +991,58 @@ async fn a_new_conversation_preempted_before_its_first_byte_gives_its_slot_back(
     assert!(!admission.core.lock().is_active("a"));
 }
 
+/// A new conversation whose response head is a success but whose body fails
+/// before its first data frame never served a turn: it leaves at once. A
+/// body that fails after its first data frame served the turn.
+#[tokio::test]
+async fn a_new_conversation_whose_body_fails_before_its_first_byte_gives_its_slot_back() {
+    let admission = gate(&config(2));
+    let app = Router::new()
+        .route(
+            CHAT,
+            post(|| async {
+                Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::other(
+                    "engine gone",
+                ))]))
+            }),
+        )
+        .route(
+            STREAM,
+            post(|| async {
+                Body::from_stream(stream::iter([
+                    Ok(Bytes::from_static(b"data: x\n\n")),
+                    Err(io::Error::other("engine gone")),
+                ]))
+            }),
+        )
+        .layer(SessionAdmissionLayer::new(Arc::clone(&admission)))
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, Some("a"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .is_err());
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0, "a never served: {status:?}");
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert!(!admission.core.lock().is_active("a"));
+
+    let response = app
+        .clone()
+        .oneshot(request(STREAM, Some("b"), None))
+        .await
+        .unwrap();
+    assert!(axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .is_err());
+    assert_eq!(admission.status().active_groups, 1);
+    assert!(admission.core.lock().is_active("b"));
+}
+
 /// Feeds `chunks` chunks of a body, one second apart, then ends it.
 async fn feed_slowly(body_tx: mpsc::Sender<Result<Bytes, Infallible>>, chunks: usize) {
     for _ in 0..chunks {
@@ -1056,8 +1135,10 @@ async fn a_queued_request_turned_into_a_hold_runs_at_the_hold_limit() {
         waited >= Duration::from_secs(3) && waited < Duration::from_secs(4),
         "ran after {waited:?}, expected the 3 s hold limit, not the 600 s queue timeout"
     );
+    // The first of the two let through at the hold limit gives "b" a
+    // request running, so the other runs with it, not forced.
     assert_eq!(parent.await.unwrap(), StatusCode::OK);
-    assert_eq!(admission.core.lock().counters().hold_forced, 2);
+    assert_eq!(admission.core.lock().counters().hold_forced, 1);
 }
 
 /// A held request whose body is still arriving at the hold limit is not

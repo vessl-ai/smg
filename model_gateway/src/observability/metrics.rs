@@ -936,7 +936,11 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_keyless_requests_total",
-        "Conversation-level admission: requests without a conversation key, passed through"
+        "Conversation-level admission: requests without a conversation key (no key header, or an empty one), passed through"
+    );
+    describe_counter!(
+        "smg_session_admission_invalid_key_requests_total",
+        "Conversation-level admission: requests whose key header is present but unusable (over 512 bytes, or not visible ASCII), passed through as keyless and not counted in smg_session_admission_keyless_requests_total"
     );
     describe_counter!(
         "smg_session_admission_held_requests_total",
@@ -1964,6 +1968,7 @@ pub struct SessionAdmissionTotals {
     pub rejected_queue_timeout: u64,
     pub rejected_buffer_full: u64,
     pub keyless: u64,
+    pub invalid_key: u64,
     pub held: u64,
     pub hold_forced: u64,
     pub hold_buffer_forced: u64,
@@ -2272,6 +2277,7 @@ impl Metrics {
             counter!("smg_session_admission_rejected_total", "reason" => reason).absolute(total);
         }
         counter!("smg_session_admission_keyless_requests_total").absolute(totals.keyless);
+        counter!("smg_session_admission_invalid_key_requests_total").absolute(totals.invalid_key);
         counter!("smg_session_admission_held_requests_total").absolute(totals.held);
         for (reason, total) in [
             ("hold_limit", totals.hold_forced),

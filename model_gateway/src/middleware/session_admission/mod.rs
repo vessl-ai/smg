@@ -79,7 +79,9 @@
 //! for the idle timeout. A turn whose response head was sent is served, even
 //! if the client leaves mid-body, unless the request-level permit refused
 //! the body's first byte (the priority scheduler preempted the request after
-//! its head): that is a refusal, and does not count as serving.
+//! its head): that is a refusal, and does not count as serving. Nor does a
+//! turn whose body fails before its first data frame (a success head, then
+//! an error and no answer).
 //!
 //! A `/v1/responses` request with `background: true` is answered as soon as
 //! the work is queued (the gRPC router's background mode), so its turn ends
@@ -151,7 +153,7 @@ use crate::{
 };
 
 /// Keys longer than this are not conversation keys: the request passes as
-/// one without a key.
+/// one without a key, counted apart (see [`KeyHeader::Unusable`]).
 const MAX_KEY_BYTES: usize = 512;
 
 /// How many expired keys are remembered, so a conversation that comes back
@@ -202,6 +204,9 @@ pub struct SessionAdmission {
     /// Requests without a key, passed through untouched. Counted here,
     /// outside the lock, and published with the other counters.
     keyless: AtomicU64,
+    /// Requests whose key header is present but unusable, passed through as
+    /// keyless (not counted in `keyless`). Counted as `keyless` is.
+    invalid_key: AtomicU64,
 }
 
 /// The admin view of the gate.
@@ -275,6 +280,7 @@ impl SessionAdmission {
             buffered_body_bytes: AtomicUsize::new(0),
             pre_first_byte: AtomicUsize::new(0),
             keyless: AtomicU64::new(0),
+            invalid_key: AtomicU64::new(0),
         });
         admission.publish_now();
         Ok(Some(admission))
@@ -360,7 +366,7 @@ impl SessionAdmission {
         // Cumulative values: a write that lands after a newer one cannot
         // lower a counter.
         if let Some(counters) = changed {
-            publish_totals(&counters, self.keyless.load(Ordering::Relaxed));
+            self.publish_totals(&counters);
         }
         result
     }
@@ -382,7 +388,24 @@ impl SessionAdmission {
         Metrics::set_session_admission_buffered_body_bytes(
             self.buffered_body_bytes.load(Ordering::Relaxed),
         );
-        publish_totals(&counters, self.keyless.load(Ordering::Relaxed));
+        self.publish_totals(&counters);
+    }
+
+    fn publish_totals(&self, counters: &Counters) {
+        Metrics::set_session_admission_totals(&SessionAdmissionTotals {
+            admitted: counters.admitted,
+            attached: counters.attached,
+            reactivated: counters.reactivated,
+            expired: counters.expired,
+            rejected_queue_full: counters.rejected_queue_full,
+            rejected_queue_timeout: counters.rejected_queue_timeout,
+            rejected_buffer_full: counters.rejected_buffer_full,
+            keyless: self.keyless.load(Ordering::Relaxed),
+            invalid_key: self.invalid_key.load(Ordering::Relaxed),
+            held: counters.held,
+            hold_forced: counters.hold_forced,
+            hold_buffer_forced: counters.hold_buffer_forced,
+        });
     }
 
     /// A request goes past the gate: its turn (of `group`, or of none for a
@@ -403,26 +426,44 @@ impl SessionAdmission {
         self.pre_first_byte.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// The conversation key and parent key of a request.
-    fn keys<'h>(&self, headers: &'h HeaderMap) -> (Option<&'h str>, Option<&'h str>) {
-        let read = |name: &HeaderName| {
-            headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty() && value.len() <= MAX_KEY_BYTES)
-        };
-        (read(&self.key_header), read(&self.parent_header))
+    /// The parent key of a request. An unusable parent header is logged and
+    /// taken as no parent.
+    fn parent<'h>(&self, headers: &'h HeaderMap) -> Option<&'h str> {
+        match read_key_header(headers, &self.parent_header) {
+            KeyHeader::Usable(parent) => Some(parent),
+            KeyHeader::Absent => None,
+            KeyHeader::Unusable => {
+                debug!(
+                    header = %self.parent_header,
+                    "Session admission ignores an unusable parent key header"
+                );
+                None
+            }
+        }
     }
 
-    /// Decide on an arriving request. One without a key passes at once,
-    /// counted outside the lock.
+    /// Decide on an arriving request. One without a usable key passes at
+    /// once, counted outside the lock.
     fn arrive(self: &Arc<Self>, headers: &HeaderMap) -> Gate {
-        let (key, parent) = self.keys(headers);
-        if key.is_none() {
-            self.keyless.fetch_add(1, Ordering::Relaxed);
-            return Gate::Enter(self.start_request(None));
-        }
+        let key = match read_key_header(headers, &self.key_header) {
+            KeyHeader::Usable(key) => Some(key),
+            KeyHeader::Absent => {
+                self.keyless.fetch_add(1, Ordering::Relaxed);
+                return Gate::Enter(self.start_request(None));
+            }
+            // Passed through as keyless (the header comes from the trusted
+            // front proxy, so it is not refused), but counted apart: a proxy
+            // sending such keys bypasses the gate.
+            KeyHeader::Unusable => {
+                self.invalid_key.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    header = %self.key_header,
+                    "Session admission passes a request with an unusable key header as keyless"
+                );
+                return Gate::Enter(self.start_request(None));
+            }
+        };
+        let parent = self.parent(headers);
         let mut receiver = None;
         let arrival = self.with_core(|core| {
             core.arrive(key, parent, Instant::now(), || {
@@ -435,7 +476,7 @@ impl SessionAdmission {
             (Arrival::Keyless, _) => Gate::Enter(self.start_request(None)),
             (Arrival::Enter(group), _) => Gate::Enter(self.start_request(Some(group))),
             (Arrival::QueueFull, _) => {
-                warn!("Session admission queue is full, returning 429");
+                debug!("Session admission queue is full, returning 429");
                 Gate::Shed(self.shed(
                     "session_admission_queue_full",
                     "too many new conversations are waiting for admission",
@@ -471,20 +512,24 @@ impl SessionAdmission {
     }
 }
 
-fn publish_totals(counters: &Counters, keyless: u64) {
-    Metrics::set_session_admission_totals(&SessionAdmissionTotals {
-        admitted: counters.admitted,
-        attached: counters.attached,
-        reactivated: counters.reactivated,
-        expired: counters.expired,
-        rejected_queue_full: counters.rejected_queue_full,
-        rejected_queue_timeout: counters.rejected_queue_timeout,
-        rejected_buffer_full: counters.rejected_buffer_full,
-        keyless,
-        held: counters.held,
-        hold_forced: counters.hold_forced,
-        hold_buffer_forced: counters.hold_buffer_forced,
-    });
+/// A key header as read: a usable key, absent (or empty), or present but
+/// unusable (longer than [`MAX_KEY_BYTES`], or not visible ASCII).
+#[derive(Debug, PartialEq, Eq)]
+enum KeyHeader<'h> {
+    Usable(&'h str),
+    Absent,
+    Unusable,
+}
+
+fn read_key_header<'h>(headers: &'h HeaderMap, name: &HeaderName) -> KeyHeader<'h> {
+    let Some(value) = headers.get(name) else {
+        return KeyHeader::Absent;
+    };
+    match value.to_str().map(str::trim) {
+        Ok("") => KeyHeader::Absent,
+        Ok(key) if key.len() <= MAX_KEY_BYTES => KeyHeader::Usable(key),
+        _ => KeyHeader::Unusable,
+    }
 }
 
 /// What the layer does with a request.
@@ -510,7 +555,7 @@ pub(crate) struct Turn {
     /// handed on (a turn dropped before it, by a client that went away,
     /// never ran), then kept only if the response is not a success; set
     /// again if the body ends before its first byte because the
-    /// request-level permit refused that byte.
+    /// request-level permit refused that byte or the body failed.
     failed: bool,
 }
 
@@ -544,8 +589,8 @@ impl Permit for Turn {
     }
 
     /// The request-level permit refused the first frame (the priority
-    /// scheduler preempted the request): the client got a head and no body,
-    /// a refusal, so the turn did not serve its group.
+    /// scheduler preempted the request), or the body failed before it: the
+    /// client got a head and no answer, so the turn did not serve its group.
     fn ended_before_first_byte(&mut self) {
         self.failed = true;
     }
@@ -572,6 +617,8 @@ enum Waited {
     Admitted(Turn),
     QueueTimeout,
     /// A new conversation refused: the parked bodies reached their budget.
+    /// A 429 like the queue's refusals (not a 503 or 507), so a client
+    /// handles every admission refusal the same way.
     BufferFull,
 }
 
@@ -619,9 +666,16 @@ impl Parked {
                             self.done = true;
                             return Waited::QueueTimeout;
                         }
-                        // Still queued past its hold limit: on to the queue
-                        // timeout (should it turn into a hold, it runs at once).
-                        Deadline::StillQueued => deadline = queue_deadline,
+                        // Still queued: on to the queue timeout once its hold
+                        // limit has passed (should it turn into a hold, it runs
+                        // at once), else to the earlier of the two.
+                        Deadline::StillQueued => {
+                            deadline = if hold_limit_passed {
+                                queue_deadline
+                            } else {
+                                queue_deadline.min(hold_deadline)
+                            };
+                        }
                         Deadline::StillHeld => {
                             // A queued request turned into a hold (its parent's
                             // group is past the limit): its bound is the hold limit.
@@ -1001,14 +1055,14 @@ where
             Ok(response)
         }
         Waited::QueueTimeout => {
-            warn!("New conversation timed out waiting for session admission, returning 429");
+            debug!("New conversation timed out waiting for session admission, returning 429");
             Ok(admission.shed(
                 "session_admission_queue_timeout",
                 "timed out waiting for a conversation slot",
             ))
         }
         Waited::BufferFull => {
-            warn!(
+            debug!(
                 "Request bodies buffered at session admission reached their budget, returning 429"
             );
             Ok(admission.shed(
