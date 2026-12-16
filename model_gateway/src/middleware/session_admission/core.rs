@@ -22,7 +22,7 @@
 //! a slot for the idle timeout.
 //!
 //! A parked request (queued or held) carries a notification handle `T`. Every
-//! operation that admits parked requests pushes `(T, group)` onto a ready
+//! operation that admits parked requests pushes `(T, Grant)` onto a ready
 //! list the caller drains with [`Core::take_ready`].
 
 use std::{
@@ -72,11 +72,10 @@ pub(crate) struct Counters {
     /// New conversations refused because the bodies buffered by the parked
     /// requests reached their budget.
     pub rejected_buffer_full: u64,
-    /// Requests without a key, passed through untouched.
-    pub keyless: u64,
     /// Requests held under overload.
     pub held: u64,
-    /// Held requests let through after waiting the hold limit.
+    /// Held requests let through at the hold limit (with a queued request
+    /// that turns into a hold past it).
     pub hold_forced: u64,
     /// Held requests let through at once because the bodies buffered by the
     /// parked requests reached their budget (a hold is never a refusal).
@@ -96,7 +95,8 @@ pub(crate) struct Snapshot {
 /// What became of an arriving request.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Arrival {
-    /// No key: not this gate's request.
+    /// No key: not this gate's request (the layer counts and passes such a
+    /// request without taking the lock).
     Keyless,
     /// Runs now; its turn counts against the group until [`Core::end_turn`].
     Enter(GroupId),
@@ -108,11 +108,21 @@ pub(crate) enum Arrival {
     QueueFull,
 }
 
+/// A parked request admitted: the group its turn counts against, and
+/// whether it was held when admitted (a queued request may turn into a hold).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Grant {
+    pub group: GroupId,
+    pub held: bool,
+}
+
 /// What a parked request's deadline found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Deadline {
-    /// It was queued: removed and refused.
+    /// It was queued past its queue timeout: removed and refused.
     Rejected,
+    /// It is queued and the queue timeout has not passed: keep waiting.
+    StillQueued,
     /// It is held and the hold limit has not passed: keep waiting.
     StillHeld,
     /// It was held past the hold limit: let through now, its turn counted.
@@ -153,6 +163,9 @@ enum ParkedState {
 struct Parked<T> {
     notify: T,
     state: ParkedState,
+    /// Queued past its hold limit: should it turn into a hold, it runs at
+    /// once (a hold never outlasts the hold limit from the arrival).
+    hold_limit_passed: bool,
 }
 
 pub(crate) struct Core<T> {
@@ -180,7 +193,7 @@ pub(crate) struct Core<T> {
     expired: HashMap<String, u64>,
     expired_order: VecDeque<(String, u64)>,
     expired_generation: u64,
-    ready: Vec<(T, GroupId)>,
+    ready: Vec<(T, Grant)>,
     counters: Counters,
 }
 
@@ -232,8 +245,8 @@ impl<T> Core<T> {
         self.sessions.contains_key(key)
     }
 
-    /// The parked requests admitted since the last call, with their groups.
-    pub(crate) fn take_ready(&mut self) -> Vec<(T, GroupId)> {
+    /// The parked requests admitted since the last call, with their grants.
+    pub(crate) fn take_ready(&mut self) -> Vec<(T, Grant)> {
         std::mem::take(&mut self.ready)
     }
 
@@ -247,7 +260,6 @@ impl<T> Core<T> {
         notify: impl FnOnce() -> T,
     ) -> Arrival {
         let Some(key) = key else {
-            self.counters.keyless += 1;
             return Arrival::Keyless;
         };
         if let Some(&group) = self.sessions.get(key) {
@@ -353,15 +365,31 @@ impl<T> Core<T> {
         self.rebalance(now);
     }
 
-    /// The deadline of parked request `id` passed. `hold_limit_passed` says
-    /// whether a held request has waited its whole hold limit.
-    pub(crate) fn deadline(&mut self, id: u64, hold_limit_passed: bool, now: Instant) -> Deadline {
-        let held_group = match self.parked.get(&id).map(|parked| &parked.state) {
+    /// A deadline of parked request `id` passed: `queue_timeout_passed` and
+    /// `hold_limit_passed` say which of its two, both counted from its
+    /// arrival, have. A queued request is refused past the queue timeout; a
+    /// held one runs past the hold limit. A queued request past its hold
+    /// limit is marked, so it runs at once should it turn into a hold.
+    pub(crate) fn deadline(
+        &mut self,
+        id: u64,
+        queue_timeout_passed: bool,
+        hold_limit_passed: bool,
+        now: Instant,
+    ) -> Deadline {
+        let held_group = match self.parked.get_mut(&id) {
             None => return Deadline::Granted,
-            Some(ParkedState::Queued { .. }) => None,
-            Some(ParkedState::Held { group }) => Some(*group),
+            Some(Parked {
+                state: ParkedState::Held { group },
+                ..
+            }) => Some(*group),
+            Some(parked) => {
+                parked.hold_limit_passed |= hold_limit_passed;
+                None
+            }
         };
         match held_group {
+            None if !queue_timeout_passed => Deadline::StillQueued,
             None => {
                 self.unpark(id);
                 self.counters.rejected_queue_timeout += 1;
@@ -400,12 +428,20 @@ impl<T> Core<T> {
         }
     }
 
-    /// Parked request `id` was cancelled (its client went away).
-    pub(crate) fn cancel(&mut self, id: u64) -> Cancel {
-        if self.unpark(id).is_some() {
-            Cancel::Removed
-        } else {
-            Cancel::Granted
+    /// Parked request `id` was cancelled (its client went away). A held
+    /// request's group that never served a turn and has nothing else in
+    /// flight or held leaves at once, as with [`Core::abandon`].
+    pub(crate) fn cancel(&mut self, id: u64, now: Instant) -> Cancel {
+        match self.unpark(id) {
+            Some(Parked {
+                state: ParkedState::Held { group },
+                ..
+            }) => {
+                self.drop_if_unserved(group, now);
+                Cancel::Removed
+            }
+            Some(_) => Cancel::Removed,
+            None => Cancel::Granted,
         }
     }
 
@@ -447,7 +483,14 @@ impl<T> Core<T> {
     fn park(&mut self, notify: T, state: ParkedState) -> u64 {
         let id = self.next_parked;
         self.next_parked += 1;
-        self.parked.insert(id, Parked { notify, state });
+        self.parked.insert(
+            id,
+            Parked {
+                notify,
+                state,
+                hold_limit_passed: false,
+            },
+        );
         id
     }
 
@@ -624,6 +667,7 @@ impl<T> Core<T> {
             let Some(Parked {
                 notify,
                 state: ParkedState::Queued { key, parent },
+                ..
             }) = self.unpark(id)
             else {
                 continue;
@@ -641,19 +685,20 @@ impl<T> Core<T> {
                 }
             };
             self.start_turn(group, now);
-            self.ready.push((notify, group));
+            self.ready.push((notify, Grant { group, held: false }));
             self.release_riders(&[&key], now);
         }
         self.compact_queue();
         self.release_holds(now);
     }
 
-    /// Admit parked request `id` into `group`: its turn starts and its
+    /// Admit held request `id` into `group`: its turn starts and its
     /// notification goes on the ready list.
-    fn grant_parked(&mut self, id: u64, group: GroupId, now: Instant) {
+    fn grant_held(&mut self, id: u64, group: GroupId, now: Instant) {
         if let Some(parked) = self.unpark(id) {
             self.start_turn(group, now);
-            self.ready.push((parked.notify, group));
+            self.ready
+                .push((parked.notify, Grant { group, held: true }));
         }
     }
 
@@ -707,6 +752,7 @@ impl<T> Core<T> {
             let Some(Parked {
                 notify,
                 state: ParkedState::Queued { key, .. },
+                hold_limit_passed,
             }) = self.unpark(id)
             else {
                 continue;
@@ -714,11 +760,18 @@ impl<T> Core<T> {
             if attach {
                 self.attach(&key, group);
             }
-            if held {
+            if held && hold_limit_passed {
+                // Its hold limit passed while it was queued: a hold of no
+                // time, let through at once.
+                self.counters.held += 1;
+                self.counters.hold_forced += 1;
+                self.start_turn(group, now);
+                self.ready.push((notify, Grant { group, held: true }));
+            } else if held {
                 self.hold_parked(id, notify, group, now);
             } else {
                 self.start_turn(group, now);
-                self.ready.push((notify, group));
+                self.ready.push((notify, Grant { group, held: false }));
             }
             // The rider's key is active now: whoever waits on it rides too.
             self.push_waiters(&key, id, &mut pass, &mut next);
@@ -753,6 +806,7 @@ impl<T> Core<T> {
             Parked {
                 notify,
                 state: ParkedState::Held { group },
+                hold_limit_passed: false,
             },
         );
         self.held_count += 1;
@@ -783,7 +837,7 @@ impl<T> Core<T> {
             .collect();
         releasable.sort_unstable();
         for (id, group) in releasable {
-            self.grant_parked(id, group, now);
+            self.grant_held(id, group, now);
         }
     }
 
@@ -831,11 +885,11 @@ mod tests {
     }
 
     #[test]
-    fn keyless_requests_pass_and_are_counted() {
+    fn keyless_requests_pass() {
         let mut core = core(1);
         let now = Instant::now();
         assert_eq!(core.arrive(None, None, now, || "x"), Arrival::Keyless);
-        assert_eq!(core.counters().keyless, 1);
+        assert_eq!(core.counters(), Counters::default());
         assert_eq!(core.snapshot().active_groups, 0);
     }
 
@@ -932,7 +986,8 @@ mod tests {
         let Arrival::Queued(id) = core.arrive(Some("b"), None, now, || "b") else {
             panic!("expected Queued");
         };
-        assert_eq!(core.deadline(id, false, now), Deadline::Rejected);
+        assert_eq!(core.deadline(id, false, true, now), Deadline::StillQueued);
+        assert_eq!(core.deadline(id, true, true, now), Deadline::Rejected);
         assert_eq!(core.counters().rejected_queue_timeout, 1);
         assert_eq!(core.snapshot().waiting, 0);
         // Its slot in line is gone: the next sweep admits nobody for it.
@@ -952,7 +1007,7 @@ mod tests {
             core.arrive(Some("c"), None, t0, || "c"),
             Arrival::Queued(_)
         ));
-        assert_eq!(core.cancel(b), Cancel::Removed);
+        assert_eq!(core.cancel(b, t0), Cancel::Removed);
         assert_eq!(core.snapshot().waiting, 1);
         core.end_turn(a, t0);
         core.sweep(t0 + Duration::from_secs(300));
@@ -978,8 +1033,8 @@ mod tests {
         core.sweep(t1);
         let ready = core.take_ready();
         assert_eq!(ready.len(), 1);
-        let (_, group_b) = ready[0];
-        assert_eq!(core.cancel(b), Cancel::Granted);
+        let group_b = ready[0].1.group;
+        assert_eq!(core.cancel(b, t1), Cancel::Granted);
         core.abandon(group_b, t1);
         // "b" never ran: its group is gone at once and "c" takes the slot.
         assert!(!core.sessions.contains_key("b"));
@@ -1239,8 +1294,8 @@ mod tests {
             panic!("expected Held");
         };
         // The queue timeout does not apply to a hold.
-        assert_eq!(core.deadline(id, false, now), Deadline::StillHeld);
-        assert_eq!(core.deadline(id, true, now), Deadline::Forced(b));
+        assert_eq!(core.deadline(id, true, false, now), Deadline::StillHeld);
+        assert_eq!(core.deadline(id, true, true, now), Deadline::Forced(b));
         assert_eq!(core.counters().hold_forced, 1);
         assert_eq!(core.snapshot().held, 0);
     }
@@ -1270,7 +1325,7 @@ mod tests {
         let Arrival::Held(id) = core.arrive(Some("b"), None, t0, || "b2") else {
             panic!("expected Held");
         };
-        assert_eq!(core.cancel(id), Cancel::Removed);
+        assert_eq!(core.cancel(id, t0), Cancel::Removed);
         assert_eq!(core.snapshot().held, 0);
         // With no hold left, "b" can expire like any idle group.
         core.sweep(t0 + Duration::from_secs(300));
@@ -1484,7 +1539,7 @@ mod tests {
         core.set_max_active(2, t1);
         let ready = core.take_ready();
         assert_eq!(ready.len(), 1);
-        let (_, a2) = ready[0];
+        let a2 = ready[0].1.group;
         core.abandon(a2, t1);
         assert!(!core.sessions.contains_key("a"));
         assert!(
@@ -1539,7 +1594,7 @@ mod tests {
         core.set_max_active(2, now);
         let ready = core.take_ready();
         assert_eq!(ready.len(), 1);
-        assert_ne!(ready[0].1, root);
+        assert_ne!(ready[0].1.group, root);
         assert_eq!(core.groups[&root].members.len(), 2);
     }
 
@@ -1618,11 +1673,128 @@ mod tests {
             Arrival::Queued(_)
         ));
         assert_eq!(core.waiting_on.len(), 5);
-        assert_eq!(core.cancel(cancelled), Cancel::Removed);
-        assert_eq!(core.deadline(timed_out, false, t0), Deadline::Rejected);
+        assert_eq!(core.cancel(cancelled, t0), Cancel::Removed);
+        assert_eq!(
+            core.deadline(timed_out, true, false, t0),
+            Deadline::Rejected
+        );
         core.end_turn(a, t0);
         core.sweep(t0 + Duration::from_secs(300));
         assert_eq!(ready_labels(&mut core), vec!["d"]);
         assert!(core.waiting_on.is_empty());
+    }
+
+    /// A queued request that turns into a hold (its parent joins a group
+    /// past the bound) is a hold: its grant says so.
+    #[test]
+    fn a_queued_request_turned_into_a_hold_is_granted_as_held() {
+        let mut core = overload_core(2);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.end_turn(b, t0);
+        core.set_max_active(1, t0);
+        assert!(matches!(
+            core.arrive(Some("x"), Some("p"), t0, || "x"),
+            Arrival::Queued(_)
+        ));
+        let Arrival::Held(_) = core.arrive(Some("p"), Some("b"), t0, || "p") else {
+            panic!("expected Held");
+        };
+        assert_eq!((core.snapshot().waiting, core.snapshot().held), (0, 2));
+        core.set_max_active(2, t0);
+        let ready = core.take_ready();
+        assert_eq!(ready.len(), 2);
+        for (_, grant) in ready {
+            assert_eq!(
+                grant,
+                Grant {
+                    group: b,
+                    held: true
+                }
+            );
+        }
+    }
+
+    /// A queued request whose hold limit passed while it waited runs at once
+    /// when it turns into a hold, counted as forced.
+    #[test]
+    fn a_queued_request_past_its_hold_limit_runs_at_once_when_it_turns_into_a_hold() {
+        let mut core = overload_core(2);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.end_turn(b, t0);
+        core.set_max_active(1, t0);
+        let Arrival::Queued(x) = core.arrive(Some("x"), Some("p"), t0, || "x") else {
+            panic!("expected Queued");
+        };
+        // Its hold limit passes, its queue timeout not yet: it keeps waiting.
+        assert_eq!(core.deadline(x, false, true, t0), Deadline::StillQueued);
+        // "p" joins "b"'s group, past the bound: "p" is held, "x" runs.
+        let Arrival::Held(_) = core.arrive(Some("p"), Some("b"), t0, || "p") else {
+            panic!("expected Held");
+        };
+        let ready = core.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, "x");
+        assert_eq!(
+            ready[0].1,
+            Grant {
+                group: b,
+                held: true
+            }
+        );
+        assert_eq!((core.snapshot().waiting, core.snapshot().held), (0, 1));
+        let counters = core.counters();
+        assert_eq!((counters.held, counters.hold_forced), (2, 1));
+        assert_eq!(core.groups[&b].inflight, 1);
+    }
+
+    /// A held request whose client leaves takes a group that never served a
+    /// turn out at once: a new conversation's key is forgotten and its place
+    /// is free for the queue; a reactivated key is remembered again.
+    #[test]
+    fn a_cancelled_hold_of_a_never_served_group_drops_the_group() {
+        let mut core = overload_core(2);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.end_turn(a, t0);
+        // "c" was admitted; its first turn is still running.
+        let c = enter(core.arrive(Some("c"), None, t0, || "c"));
+        core.set_max_active(1, t0);
+        let t1 = t0 + Duration::from_secs(100);
+        let Arrival::Held(held) = core.arrive(Some("c"), None, t1, || "c2") else {
+            panic!("expected Held");
+        };
+        assert!(matches!(
+            core.arrive(Some("n"), None, t1, || "n"),
+            Arrival::Queued(_)
+        ));
+        // The first turn fails: the group stays while its hold waits.
+        core.fail_turn(c, t1);
+        assert!(core.is_active("c"));
+        assert_eq!(core.cancel(held, t1), Cancel::Removed);
+        assert!(!core.is_active("c"));
+        assert!(!core.expired.contains_key("c"));
+        assert_eq!(core.snapshot().active_groups, 1);
+        // "a" expires: "n" takes the place at once.
+        core.sweep(t0 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["n"]);
+
+        // A reactivated key held at the back, cancelled, is remembered again.
+        let mut core = overload_core(1);
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.end_turn(a, t0);
+        let t1 = t0 + Duration::from_secs(300);
+        core.sweep(t1);
+        enter(core.arrive(Some("b"), None, t1, || "b"));
+        let Arrival::Held(held) = core.arrive(Some("a"), None, t1, || "a2") else {
+            panic!("expected Held");
+        };
+        assert_eq!(core.cancel(held, t1), Cancel::Removed);
+        assert!(!core.is_active("a"));
+        assert!(core.expired.contains_key("a"));
+        assert_eq!(core.snapshot().active_groups, 1);
     }
 }

@@ -120,16 +120,24 @@ async fn the_gate_is_off_without_a_bound() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds the lock to show that a keyless request never takes it"
+)]
 async fn a_request_without_a_key_passes_untouched() {
     let admission = gate(&config(1));
     let (app, _) = app(&admission);
     assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
     // The bound is reached, yet keyless requests pass.
     assert_eq!(send(&app, None, None).await, StatusCode::OK);
-    assert_eq!(send(&app, None, None).await, StatusCode::OK);
+    // A keyless request never takes the state machine's lock.
+    {
+        let _locked = admission.core.lock();
+        assert_eq!(send(&app, None, None).await, StatusCode::OK);
+    }
     let status = admission.status();
     assert_eq!(status.active_groups, 1);
-    assert_eq!(admission.core.lock().counters().keyless, 2);
+    assert_eq!(admission.keyless.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
@@ -584,7 +592,7 @@ async fn only_a_post_to_a_turn_route_is_gated() {
     assert_eq!(status.active_sessions, 1);
     assert_eq!(status.waiting, 0);
     assert_eq!(status.pre_first_byte_requests, 0);
-    assert_eq!(admission.core.lock().counters().keyless, 0);
+    assert_eq!(admission.keyless.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -936,4 +944,108 @@ async fn a_queued_body_slower_than_the_hold_limit_is_read_whole() {
         status_and_length(response).await,
         (StatusCode::OK, CHUNK * 4)
     );
+}
+
+/// A queued request that turns into a hold (its parent joins a group ranked
+/// past the bound) runs at the hold limit from its arrival, not at the
+/// queue timeout.
+#[tokio::test(start_paused = true)]
+async fn a_queued_request_turned_into_a_hold_runs_at_the_hold_limit() {
+    let admission = gate(&hold_config(3));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let started = Instant::now();
+    let rider = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("x"), Some("p")).await }
+    });
+    wait_until(&admission, |status| status.waiting == 1).await;
+    // "p" joins "b"'s group, ranked past the bound: "p" and "x" are held.
+    let parent = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("p"), Some("b")).await }
+    });
+    wait_until(&admission, |status| status.waiting == 0 && status.held == 2).await;
+    assert_eq!(rider.await.unwrap(), StatusCode::OK);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(3) && waited < Duration::from_secs(4),
+        "ran after {waited:?}, expected the 3 s hold limit, not the 600 s queue timeout"
+    );
+    assert_eq!(parent.await.unwrap(), StatusCode::OK);
+    assert_eq!(admission.core.lock().counters().hold_forced, 2);
+}
+
+/// A held request whose body is still arriving at the hold limit is not
+/// refused: it runs with what was read, and the rest of its body follows.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_whose_body_outlasts_the_hold_limit_runs_with_its_whole_body() {
+    let admission = gate(&hold_config(3));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let (body_tx, request) = channel_request("b");
+    let held = tokio::spawn(app.clone().oneshot(request));
+    let feed = tokio::spawn(feed_slowly(body_tx, 5));
+    let response = held.await.unwrap().unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * 5)
+    );
+    feed.await.unwrap();
+    let status = admission.status();
+    assert_eq!((status.held, status.buffered_body_bytes), (0, 0));
+    assert_eq!(admission.core.lock().counters().hold_forced, 1);
+}
+
+/// A hold released while its body is still arriving runs as admitted when
+/// the read reaches the hold limit, instead of being refused.
+#[tokio::test(start_paused = true)]
+async fn a_hold_granted_during_a_body_read_past_the_hold_limit_runs() {
+    let admission = gate(&hold_config(3));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let (body_tx, request) = channel_request("b");
+    let held = tokio::spawn(app.clone().oneshot(request));
+    let feed = tokio::spawn(feed_slowly(body_tx, 5));
+    wait_until(&admission, |status| status.held == 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    admission.set_max_active(2);
+    assert_eq!(admission.status().held, 0);
+    let response = held.await.unwrap().unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * 5)
+    );
+    feed.await.unwrap();
+    assert_eq!(admission.core.lock().counters().hold_forced, 0);
+}
+
+/// Timeouts too large to add to the clock wait as if they never end.
+#[tokio::test]
+async fn timeouts_too_large_for_the_clock_do_not_overflow() {
+    let mut config = config(1);
+    config.queue_timeout_secs = u64::MAX;
+    config.hold_timeout_secs = u64::MAX;
+    let admission = SessionAdmission::from_config(&config, u64::MAX, u64::MAX)
+        .unwrap()
+        .unwrap();
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let waiting = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("b"), None).await }
+    });
+    wait_until(&admission, |status| status.waiting == 1).await;
+    // Let the waiter reach its wait before the slot frees.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    admission.sweep(Instant::now() + IDLE);
+    assert_eq!(waiting.await.unwrap(), StatusCode::OK);
 }

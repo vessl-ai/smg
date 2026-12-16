@@ -15,11 +15,13 @@
 //! receive buffer holds the TCP window at zero, and a client that set
 //! TCP_USER_TIMEOUT drops the connection once the wait outlasts it, failing
 //! the turn when it is finally admitted. That read is bounded as the body
-//! watchdog bounds a buffered read (`RequestBodyTimeouts`, each a 408): one
-//! wait on the client by the stall timeout, and the whole read by the
-//! request timeout for a queued new conversation (as if it had entered at
-//! once; a short hold limit does not cut a slow upload) and by the hold limit
-//! below for a held request. The bodies of all parked
+//! watchdog bounds a buffered read (`RequestBodyTimeouts`): one wait on the
+//! client by the stall timeout (a 408), and the whole read by the request
+//! timeout for a queued new conversation (a 408, as if it had entered at
+//! once; a short hold limit does not cut a slow upload). A held request
+//! whose read reaches the hold limit below is not refused: it runs with what
+//! was read followed by the rest of its body, unread, which the route's own
+//! body watchdog then bounds. The bodies of all parked
 //! requests together are bounded by `max_buffered_body_bytes`: past it, a
 //! new conversation gets a 429 `session_admission_buffer_full` and a held
 //! request runs at once (a hold is never a refusal). A body leaves the budget
@@ -35,7 +37,10 @@
 //! Set the hold timeout below the clients' own request timeout, or a held
 //! turn outlives its client and the hold becomes a failure. The queue
 //! timeout and the hold limit count from the request's arrival, so the
-//! time its body took to arrive is part of its wait. The number of held
+//! time its body took to arrive is part of its wait. A queued request that
+//! turns into a hold (its key or parent joins a group past the bound) is
+//! bounded by the same hold limit from its arrival: past it, it runs at
+//! once. The number of held
 //! requests has no bound of its own (holds are not queued; only their bodies
 //! are bounded, by the budget): each is a turn of an admitted conversation,
 //! and the conversations come from the trusted front proxy (below).
@@ -87,7 +92,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
     task::{ready, Context, Poll},
@@ -116,7 +121,7 @@ use tokio::{
 use tower::{Layer, Service};
 use tracing::{debug, warn};
 
-use self::core::{Arrival, Cancel, Core, CoreConfig, Counters, Deadline, GroupId};
+use self::core::{Arrival, Cancel, Core, CoreConfig, Counters, Deadline, Grant, GroupId};
 use super::{
     body_timeout::{
         body_stalled_response, body_timed_out_response, crossed_payload_limit,
@@ -145,6 +150,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// Most conversations in one group: a child past it takes a slot of its own.
 const MAX_GROUP_MEMBERS: usize = 4096;
 
+/// A deadline past any real wait, for a timeout too large to add to a clock.
+const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+
 /// The routes whose POST carries a conversation turn: the only requests the
 /// gate sees.
 const TURN_PATHS: &[&str] = &[
@@ -158,7 +166,7 @@ const TURN_PATHS: &[&str] = &[
 
 /// The state shared by the layer, the sweep and the admin routes.
 pub struct SessionAdmission {
-    core: Mutex<Core<oneshot::Sender<GroupId>>>,
+    core: Mutex<Core<oneshot::Sender<Grant>>>,
     key_header: HeaderName,
     parent_header: HeaderName,
     queue_timeout: Duration,
@@ -168,7 +176,7 @@ pub struct SessionAdmission {
     /// timeout and the request timeout, as for a request that enters at once.
     queued_body_timeouts: RequestBodyTimeouts,
     /// The clocks of a held request's body read: the stall timeout and the
-    /// hold limit.
+    /// hold limit (where the request runs with the rest of its body unread).
     held_body_timeouts: RequestBodyTimeouts,
     /// Most bytes the parked requests' bodies hold in memory together.
     max_buffered_body_bytes: usize,
@@ -177,6 +185,9 @@ pub struct SessionAdmission {
     /// Requests past the gate whose response has sent no body byte yet,
     /// keyless ones included: the load signal ahead of a collapse.
     pre_first_byte: AtomicUsize,
+    /// Requests without a key, passed through untouched. Counted here,
+    /// outside the lock, and published with the other counters.
+    keyless: AtomicU64,
 }
 
 /// The admin view of the gate.
@@ -208,7 +219,8 @@ impl SessionAdmission {
     /// `config.hold_timeout_secs` and `request_timeout_secs`. A parked
     /// request's body read is bounded by `stream_body_stall_timeout_secs`
     /// per wait on the client and, overall, by `request_timeout_secs` for a
-    /// queued new conversation and by the hold limit for a held request.
+    /// queued new conversation; a held request's read ends at the hold
+    /// limit, where it runs with the rest of its body unread.
     pub fn from_config(
         config: &SessionAdmissionConfig,
         request_timeout_secs: u64,
@@ -248,6 +260,7 @@ impl SessionAdmission {
             max_buffered_body_bytes: config.max_buffered_body_bytes,
             buffered_body_bytes: AtomicUsize::new(0),
             pre_first_byte: AtomicUsize::new(0),
+            keyless: AtomicU64::new(0),
         });
         admission.publish_now();
         Ok(Some(admission))
@@ -307,7 +320,7 @@ impl SessionAdmission {
     /// admitted (under the lock, so a cancellation that takes the lock after
     /// finds its notification already sent). The counters are published
     /// when `op` changed them; the gauges wait for the sweep.
-    fn with_core<R>(&self, op: impl FnOnce(&mut Core<oneshot::Sender<GroupId>>) -> R) -> R {
+    fn with_core<R>(&self, op: impl FnOnce(&mut Core<oneshot::Sender<Grant>>) -> R) -> R {
         let (result, changed) = {
             let mut core = self.core.lock();
             let before = core.counters();
@@ -317,13 +330,13 @@ impl SessionAdmission {
                 if ready.is_empty() {
                     break;
                 }
-                for (notify, group) in ready {
+                for (notify, grant) in ready {
                     // A receiver gone without cancelling should not happen
                     // (the waiter cancels under this lock before dropping
                     // it). If it does, nobody will run the turn just counted:
                     // give it back now, which may admit the next in line.
-                    if notify.send(group).is_err() {
-                        core.abandon(group, Instant::now());
+                    if notify.send(grant).is_err() {
+                        core.abandon(grant.group, Instant::now());
                     }
                 }
             }
@@ -333,7 +346,7 @@ impl SessionAdmission {
         // Cumulative values: a write that lands after a newer one cannot
         // lower a counter.
         if let Some(counters) = changed {
-            publish_totals(&counters);
+            publish_totals(&counters, self.keyless.load(Ordering::Relaxed));
         }
         result
     }
@@ -355,7 +368,7 @@ impl SessionAdmission {
         Metrics::set_session_admission_buffered_body_bytes(
             self.buffered_body_bytes.load(Ordering::Relaxed),
         );
-        publish_totals(&counters);
+        publish_totals(&counters, self.keyless.load(Ordering::Relaxed));
     }
 
     /// A request goes past the gate: its turn (of `group`, or of none for a
@@ -388,9 +401,14 @@ impl SessionAdmission {
         (read(&self.key_header), read(&self.parent_header))
     }
 
-    /// Decide on an arriving request.
+    /// Decide on an arriving request. One without a key passes at once,
+    /// counted outside the lock.
     fn arrive(self: &Arc<Self>, headers: &HeaderMap) -> Gate {
         let (key, parent) = self.keys(headers);
+        if key.is_none() {
+            self.keyless.fetch_add(1, Ordering::Relaxed);
+            return Gate::Enter(self.start_request(None));
+        }
         let mut receiver = None;
         let arrival = self.with_core(|core| {
             core.arrive(key, parent, Instant::now(), || {
@@ -439,7 +457,7 @@ impl SessionAdmission {
     }
 }
 
-fn publish_totals(counters: &Counters) {
+fn publish_totals(counters: &Counters, keyless: u64) {
     Metrics::set_session_admission_totals(&SessionAdmissionTotals {
         admitted: counters.admitted,
         attached: counters.attached,
@@ -448,7 +466,7 @@ fn publish_totals(counters: &Counters) {
         rejected_queue_full: counters.rejected_queue_full,
         rejected_queue_timeout: counters.rejected_queue_timeout,
         rejected_buffer_full: counters.rejected_buffer_full,
-        keyless: counters.keyless,
+        keyless,
         held: counters.held,
         hold_forced: counters.hold_forced,
         hold_buffer_forced: counters.hold_buffer_forced,
@@ -516,7 +534,9 @@ impl Permit for Turn {
 struct Parked {
     admission: Arc<SessionAdmission>,
     id: u64,
-    receiver: Option<oneshot::Receiver<GroupId>>,
+    receiver: Option<oneshot::Receiver<Grant>>,
+    /// Held: at its arrival, or since (a queued request that turned into a
+    /// hold). Its wait is recorded as a hold.
     held: bool,
     done: bool,
     /// When it arrived and was parked: its queue timeout, its hold limit
@@ -539,12 +559,17 @@ impl Parked {
         let started = self.since;
         let admission = Arc::clone(&self.admission);
         let id = self.id;
-        let mut deadline = started
-            + if self.held {
-                admission.hold_limit
-            } else {
-                admission.queue_timeout
-            };
+        let queue_deadline = deadline_after(started, admission.queue_timeout);
+        let hold_deadline = deadline_after(started, admission.hold_limit);
+        // A queued request may turn into a hold with no notification (its
+        // key or parent joins a group past the bound): it wakes at the
+        // earlier of its two deadlines, and the state machine says which
+        // one applies.
+        let mut deadline = if self.held {
+            hold_deadline
+        } else {
+            queue_deadline.min(hold_deadline)
+        };
         // The receiver stays in `self` while the wait runs: a wait dropped
         // half-way (the client went away) leaves it to `Drop`, which reads
         // a notification that raced the cancellation and gives the turn back.
@@ -553,25 +578,37 @@ impl Parked {
                 break None;
             };
             match tokio::time::timeout_at(deadline, receiver).await {
-                Ok(Ok(group)) => break Some(group),
+                Ok(Ok(grant)) => {
+                    self.held |= grant.held;
+                    break Some(grant.group);
+                }
                 // The state machine dropped the notification unsent: only at
                 // shutdown. Let the request through.
                 Ok(Err(_)) => break None,
                 Err(_) => {
                     let now = Instant::now();
-                    let hold_limit_passed = now >= started + admission.hold_limit;
-                    match admission.with_core(|core| core.deadline(id, hold_limit_passed, now)) {
+                    let queue_timeout_passed = now >= queue_deadline;
+                    let hold_limit_passed = now >= hold_deadline;
+                    match admission.with_core(|core| {
+                        core.deadline(id, queue_timeout_passed, hold_limit_passed, now)
+                    }) {
                         Deadline::Rejected => {
                             self.done = true;
                             return Waited::QueueTimeout;
                         }
+                        // Still queued past its hold limit: on to the queue
+                        // timeout (should it turn into a hold, it runs at once).
+                        Deadline::StillQueued => deadline = queue_deadline,
                         Deadline::StillHeld => {
                             // A queued request turned into a hold (its parent's
                             // group is past the limit): its bound is the hold limit.
                             self.held = true;
-                            deadline = started + admission.hold_limit;
+                            deadline = hold_deadline;
                         }
-                        Deadline::Forced(group) => break Some(group),
+                        Deadline::Forced(group) => {
+                            self.held = true;
+                            break Some(group);
+                        }
                         // Admitted just now: the notification is already sent.
                         Deadline::Granted => {
                             deadline = Instant::now() + Duration::from_secs(1);
@@ -613,7 +650,7 @@ impl Parked {
                 Waited::Admitted(self.admission.start_request(Some(group)))
             }
             // Admitted already: its notification is in the channel.
-            Deadline::Granted | Deadline::StillHeld => self.wait().await,
+            Deadline::Granted | Deadline::StillQueued | Deadline::StillHeld => self.wait().await,
         }
     }
 }
@@ -661,21 +698,41 @@ enum ParkedBody {
     Complete(Bytes, Buffered),
     /// The budget ran out: the chunks read, and the rest of the body unread.
     OverBudget(Vec<Bytes>, Body),
+    /// A held request's read reached its hold limit: the chunks read, and
+    /// the rest of the body unread.
+    HoldLimit(Vec<Bytes>, Body),
     /// The read failed: the answer to send.
     Failed(Response),
+}
+
+/// `since + after`, or a deadline past any real wait when the sum does not
+/// fit the clock (a timeout set too large to matter).
+fn deadline_after(since: Instant, after: Duration) -> Instant {
+    since
+        .checked_add(after)
+        .unwrap_or_else(|| since + FAR_FUTURE)
+}
+
+/// What was read of a body, followed by the rest of it, unread.
+fn read_then_rest(read: Vec<Bytes>, rest: Body) -> Body {
+    Body::from_stream(
+        stream::iter(read.into_iter().map(Ok::<_, axum::Error>)).chain(rest.into_data_stream()),
+    )
 }
 
 /// Read a parked request's body into memory, under the body watchdog's two
 /// clocks (one wait on the client at most the stall timeout, the whole read,
 /// counted from `since`, at most `timeouts.total()`) and the parked bodies'
-/// budget.
+/// budget. A `held` request's read that reaches the whole-read clock (its
+/// hold limit) is not refused: it ends there, the rest of the body unread.
 async fn read_parked_body(
     admission: &Arc<SessionAdmission>,
     mut body: Body,
     timeouts: RequestBodyTimeouts,
     since: Instant,
+    held: bool,
 ) -> ParkedBody {
-    let deadline = since + timeouts.total();
+    let deadline = deadline_after(since, timeouts.total());
     let mut buffered = Buffered {
         admission: Arc::clone(admission),
         bytes: 0,
@@ -683,11 +740,14 @@ async fn read_parked_body(
     let mut chunks = Vec::new();
     loop {
         let wait_until = match timeouts.stall() {
-            Some(stall) => deadline.min(Instant::now() + stall),
+            Some(stall) => deadline.min(deadline_after(Instant::now(), stall)),
             None => deadline,
         };
         let frame = match tokio::time::timeout_at(wait_until, body.frame()).await {
             Ok(frame) => frame,
+            Err(_) if Instant::now() >= deadline && held => {
+                return ParkedBody::HoldLimit(chunks, body);
+            }
             Err(_) if Instant::now() >= deadline => {
                 return ParkedBody::Failed(body_timed_out_response(timeouts));
             }
@@ -733,16 +793,18 @@ impl Drop for Parked {
         }
         let id = self.id;
         let receiver = self.receiver.take();
-        self.admission.with_core(|core| match core.cancel(id) {
-            Cancel::Removed => {}
-            Cancel::Granted => {
-                // Admitted after all: the notification is in the channel
-                // (sent under the lock this closure holds).
-                if let Some(group) = receiver.and_then(|mut receiver| receiver.try_recv().ok()) {
-                    core.abandon(group, Instant::now());
+        self.admission
+            .with_core(|core| match core.cancel(id, Instant::now()) {
+                Cancel::Removed => {}
+                Cancel::Granted => {
+                    // Admitted after all: the notification is in the channel
+                    // (sent under the lock this closure holds).
+                    if let Some(grant) = receiver.and_then(|mut receiver| receiver.try_recv().ok())
+                    {
+                        core.abandon(grant.group, Instant::now());
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -837,30 +899,31 @@ where
     // payload limit still bounds its size. An early return drops `parked`,
     // which takes it out of the queue or the holds. A queued new
     // conversation's read is bounded as if it had entered at once (the
-    // request timeout), a held request's by its hold limit.
+    // request timeout), a held request's by its hold limit, where it runs.
     let (parts, body) = request.into_parts();
-    let timeouts = if parked.held {
+    let held = parked.held;
+    let timeouts = if held {
         admission.held_body_timeouts
     } else {
         admission.queued_body_timeouts
     };
-    let (body, waited) = match read_parked_body(&admission, body, timeouts, parked.since).await {
-        ParkedBody::Complete(bytes, buffered) => {
-            let waited = parked.wait().await;
-            // The body leaves the budget as the wait ends.
-            drop(buffered);
-            (Body::from(bytes), waited)
-        }
-        ParkedBody::OverBudget(read, rest) => {
+    let (body, waited) =
+        match read_parked_body(&admission, body, timeouts, parked.since, held).await {
+            ParkedBody::Complete(bytes, buffered) => {
+                let waited = parked.wait().await;
+                // The body leaves the budget as the wait ends.
+                drop(buffered);
+                (Body::from(bytes), waited)
+            }
             // What was read goes on ahead of the rest, still unread.
-            let body = Body::from_stream(
-                stream::iter(read.into_iter().map(Ok::<_, axum::Error>))
-                    .chain(rest.into_data_stream()),
-            );
-            (body, parked.over_budget().await)
-        }
-        ParkedBody::Failed(response) => return Ok(response),
-    };
+            ParkedBody::OverBudget(read, rest) => {
+                (read_then_rest(read, rest), parked.over_budget().await)
+            }
+            // Its hold limit has passed: the wait lets it through at once (as
+            // admitted if a grant came during the read, forced otherwise).
+            ParkedBody::HoldLimit(read, rest) => (read_then_rest(read, rest), parked.wait().await),
+            ParkedBody::Failed(response) => return Ok(response),
+        };
     match waited {
         Waited::Admitted(turn) => {
             let mut request = Request::from_parts(parts, body);
