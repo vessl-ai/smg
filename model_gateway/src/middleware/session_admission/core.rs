@@ -203,6 +203,10 @@ pub(crate) struct Core<T> {
     expired_generation: u64,
     ready: Vec<(T, Grant)>,
     counters: Counters,
+    /// Ids put on a pass by [`Core::push_waiters`], so a test can pin that
+    /// work.
+    #[cfg(test)]
+    waiter_pushes: std::cell::Cell<usize>,
 }
 
 impl<T> Core<T> {
@@ -227,6 +231,8 @@ impl<T> Core<T> {
             expired_generation: 0,
             ready: Vec::new(),
             counters: Counters::default(),
+            #[cfg(test)]
+            waiter_pushes: std::cell::Cell::new(0),
         }
     }
 
@@ -743,25 +749,27 @@ impl<T> Core<T> {
             let Some(Parked {
                 notify,
                 state: ParkedState::Queued { key, parent },
-                ..
+                hold_limit_passed,
             }) = self.unpark(id)
             else {
                 continue;
             };
-            let group = match self.rider_group(&key, parent.as_deref()) {
-                Some((group, attach)) => {
-                    if attach {
-                        self.attach(&key, group);
-                    }
-                    group
+            match self.rider_group(&key, parent.as_deref()) {
+                // Not reached in practice: a key made active releases its
+                // riders at once (`release_riders`), and a full group never
+                // regains room. Should it be reached, the request goes in as
+                // a rider does, held if its group ranks past the limit.
+                Some(place) => {
+                    self.admit_rider(id, notify, &key, place, hold_limit_passed, now);
                 }
                 None => {
+                    // A new group within the limit: never held.
                     self.counters.admitted += 1;
-                    self.open_group(&key, now)
+                    let group = self.open_group(&key, now);
+                    self.start_turn(group, now);
+                    self.ready.push((notify, Grant { group, held: false }));
                 }
-            };
-            self.start_turn(group, now);
-            self.ready.push((notify, Grant { group, held: false }));
+            }
             self.release_riders(&[&key], now);
         }
         self.compact_queue();
@@ -825,7 +833,6 @@ impl<T> Core<T> {
             let Some((group, attach)) = self.rider_group(key, parent.as_deref()) else {
                 continue;
             };
-            let held = self.is_held(group);
             let Some(Parked {
                 notify,
                 state: ParkedState::Queued { key, .. },
@@ -834,26 +841,50 @@ impl<T> Core<T> {
             else {
                 continue;
             };
+            self.admit_rider(id, notify, &key, (group, attach), hold_limit_passed, now);
+            // The rider's key just became active: whoever waits on it rides
+            // too. A key active already had its waiters pushed when it became
+            // active (in this call, or a rider of it would not be left), so
+            // pushing them again per rider would only repeat that work, n²
+            // for n queued requests of one key.
             if attach {
-                self.attach(&key, group);
+                self.push_waiters(&key, id, &mut pass, &mut next);
             }
-            if held && hold_limit_passed {
-                // Its hold limit passed while it was queued: a hold of no
-                // time, let through at once.
-                self.counters.held += 1;
-                self.counters.hold_forced += 1;
-                self.start_turn(group, now);
-                self.ready.push((notify, Grant { group, held: true }));
-            } else if held {
-                self.insert_hold(id, notify, group, now);
-            } else {
-                self.start_turn(group, now);
-                self.ready.push((notify, Grant { group, held: false }));
-            }
-            // The rider's key is active now: whoever waits on it rides too.
-            self.push_waiters(&key, id, &mut pass, &mut next);
         }
         self.compact_queue();
+    }
+
+    /// Admit queued request `id`, just unparked, into `group` (where
+    /// [`Core::rider_group`] sends it), attaching its `key` first if
+    /// `attach`: it runs, or is held if the group ranks past the limit under
+    /// overload hold (let through at once if its hold limit passed while it
+    /// was queued).
+    fn admit_rider(
+        &mut self,
+        id: u64,
+        notify: T,
+        key: &str,
+        (group, attach): (GroupId, bool),
+        hold_limit_passed: bool,
+        now: Instant,
+    ) {
+        if attach {
+            self.attach(key, group);
+        }
+        let held = self.is_held(group);
+        if held && hold_limit_passed {
+            // Its hold limit passed while it was queued: a hold of no
+            // time, let through at once.
+            self.counters.held += 1;
+            self.counters.hold_forced += 1;
+            self.start_turn(group, now);
+            self.ready.push((notify, Grant { group, held: true }));
+        } else if held {
+            self.insert_hold(id, notify, group, now);
+        } else {
+            self.start_turn(group, now);
+            self.ready.push((notify, Grant { group, held: false }));
+        }
     }
 
     /// Put the queued ids waiting on `name` into this pass (those behind
@@ -866,6 +897,8 @@ impl<T> Core<T> {
         next: &mut BinaryHeap<Reverse<u64>>,
     ) {
         if let Some(ids) = self.waiting_on.get(name) {
+            #[cfg(test)]
+            self.waiter_pushes.set(self.waiter_pushes.get() + ids.len());
             for &id in ids {
                 if id > position {
                     pass.push(Reverse(id));
@@ -1230,6 +1263,39 @@ mod tests {
         assert_eq!(ready_labels(&mut core), vec!["b1", "b2"]);
         assert_eq!(core.snapshot().waiting, 1);
         assert_eq!(core.counters().admitted, 2);
+    }
+
+    /// Many queued first requests of one conversation ride in arrival order
+    /// once it is admitted, and its waiters are put on a pass once, as the
+    /// key becomes active: a rider whose key was active already adds none,
+    /// so the work stays linear in the riders.
+    #[test]
+    fn many_first_requests_of_one_conversation_ride_in_arrival_order() {
+        const RIDERS: usize = 256;
+        let mut config = config(1);
+        config.queue_size = RIDERS;
+        let mut core: Core<usize> = Core::new(config);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || 0));
+        for label in 1..=RIDERS {
+            assert!(matches!(
+                core.arrive(Some("b"), None, t0, || label),
+                Arrival::Queued(_)
+            ));
+        }
+        core.end_turn(a, t0);
+        core.sweep(t0 + Duration::from_secs(300));
+        let labels: Vec<usize> = core
+            .take_ready()
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(labels, (1..=RIDERS).collect::<Vec<_>>());
+        assert_eq!(core.snapshot().waiting, 0);
+        assert_eq!(core.snapshot().active_groups, 1);
+        assert!(core.waiting_on.is_empty());
+        // The first takes the slot; the other riders are pushed once.
+        assert_eq!(core.waiter_pushes.get(), RIDERS - 1);
     }
 
     #[test]

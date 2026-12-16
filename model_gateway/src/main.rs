@@ -1362,7 +1362,8 @@ struct ServingArgs {
     /// Most bytes the request bodies of the parked requests (new
     /// conversations waiting, requests held) hold in memory together. Past
     /// it a new conversation gets a 429 with Retry-After and a held request
-    /// runs at once. At least --max-payload-size (default 2 GiB)
+    /// runs at once. Each chunk is charged its data plus a per-chunk overhead
+    /// of 64 bytes. At least --max-payload-size (default 2 GiB)
     #[arg(
         long,
         default_value_t = 2_147_483_648,

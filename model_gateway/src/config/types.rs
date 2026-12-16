@@ -734,10 +734,11 @@ pub struct SessionAdmissionConfig {
     /// Most bytes the bodies of the parked requests (new conversations
     /// waiting, requests held) hold in memory together; at least
     /// `max_payload_size`. Past it a new conversation gets a 429 and a held
-    /// request runs at once. A body leaves this budget when its wait ends
-    /// but may still wait, in memory, in the request-level admission queue:
-    /// the bodies held are bounded by this budget plus that queue's size
-    /// times `max_payload_size`.
+    /// request runs at once. Each chunk of a body is charged its data plus a
+    /// fixed per-chunk overhead (64 bytes). A body leaves this budget when
+    /// its wait ends but may still wait, in memory, in the request-level
+    /// admission queue: the bodies held are bounded by this budget plus that
+    /// queue's size times `max_payload_size`.
     pub max_buffered_body_bytes: usize,
 }
 

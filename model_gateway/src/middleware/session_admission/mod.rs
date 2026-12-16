@@ -35,10 +35,17 @@
 //! the route's own body watchdog then bounds. The bodies of all parked
 //! requests together are bounded by `max_buffered_body_bytes`: past it, a
 //! new conversation gets a 429 `session_admission_buffer_full` and a held
-//! request runs at once (a hold is never a refusal). A body leaves the budget
-//! when its wait ends, but it may still sit in memory in the request-level
-//! admission's queue behind this gate; the bodies the router holds are
-//! bounded by the budget plus that queue's size times the payload limit.
+//! request runs at once (a hold is never a refusal). Each chunk kept is
+//! charged its data plus a fixed overhead ([`PARKED_CHUNK_OVERHEAD`]), so a
+//! body sent in tiny chunks cannot hold many times the budget. A body at the
+//! payload limit fits a budget that exceeds the limit by its chunks'
+//! overhead (the default budget is four times the default limit); one sent
+//! in chunks so small that the overhead crosses the budget is over the
+//! budget like any other body, which is the bound intended. A body leaves
+//! the budget when its wait ends, but it may still sit in memory in the
+//! request-level admission's queue behind this gate; the bodies the router
+//! holds are bounded by the budget plus that queue's size times the payload
+//! limit.
 //!
 //! A held request waits at most the hold limit, the smaller of
 //! `hold_timeout_secs` and the request timeout; then it runs even though its
@@ -178,6 +185,13 @@ const MAX_GROUP_MEMBERS: usize = 4096;
 /// A deadline past any real wait, for a timeout too large to add to a clock.
 const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
 
+/// What each chunk of a parked body costs against `max_buffered_body_bytes`
+/// beyond its data: the `Bytes` handle kept for it (32 bytes) and the slack
+/// of the `Vec` that holds the handles as it grows. Without it, a body sent
+/// as many tiny chunks (one-byte HTTP/1 chunks, tiny h2 DATA frames) would
+/// hold many times the budget in memory before it crossed the budget.
+const PARKED_CHUNK_OVERHEAD: usize = 64;
+
 /// The routes whose POST carries a conversation turn: the only requests the
 /// gate sees.
 const TURN_PATHS: &[&str] = &[
@@ -203,9 +217,10 @@ pub struct SessionAdmission {
     /// The clocks of a held request's body read: the stall timeout and the
     /// hold limit (where the request runs with the rest of its body unread).
     held_body_timeouts: RequestBodyTimeouts,
-    /// Most bytes the parked requests' bodies hold in memory together.
+    /// Most bytes the parked requests' bodies hold in memory together, each
+    /// chunk charged its data plus [`PARKED_CHUNK_OVERHEAD`].
     max_buffered_body_bytes: usize,
-    /// Bytes the parked requests' bodies hold now.
+    /// Bytes the parked requests' bodies are charged now.
     buffered_body_bytes: AtomicUsize,
     /// Requests past the gate whose response has sent no body byte yet,
     /// keyless ones included: the load signal ahead of a collapse.
@@ -233,7 +248,7 @@ pub struct SessionAdmissionStatus {
     /// Requests held under overload.
     pub held: usize,
     /// Bytes of request bodies the parked requests (waiting or held) hold
-    /// in memory.
+    /// in memory, each chunk charged its data plus a fixed overhead.
     pub buffered_body_bytes: usize,
     /// Requests past the gate (keyless ones included) whose response has
     /// sent no body byte yet.
@@ -744,7 +759,8 @@ impl Parked {
 }
 
 /// The bytes of one parked request's body held in memory, counted against
-/// `max_buffered_body_bytes` until dropped.
+/// `max_buffered_body_bytes` until dropped (each chunk's data plus
+/// [`PARKED_CHUNK_OVERHEAD`]: what is added is what the drop releases).
 struct Buffered {
     admission: Arc<SessionAdmission>,
     bytes: usize,
@@ -848,7 +864,7 @@ async fn read_parked_body(
                 let Ok(data) = frame.into_data() else {
                     continue;
                 };
-                let counted = buffered.add(data.len());
+                let counted = buffered.add(data.len().saturating_add(PARKED_CHUNK_OVERHEAD));
                 chunks.push(data);
                 if !counted {
                     return ParkedBody::OverBudget(chunks, body);

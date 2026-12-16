@@ -916,7 +916,7 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_session_admission_buffered_body_bytes",
-        "Conversation-level admission: bytes of request bodies held in memory by parked requests (new conversations waiting, requests held), bounded by the budget"
+        "Conversation-level admission: bytes of request bodies held in memory by parked requests (new conversations waiting, requests held), each chunk charged its data plus a fixed overhead, bounded by the budget"
     );
     describe_gauge!(
         "smg_session_admission_pre_first_byte_requests",

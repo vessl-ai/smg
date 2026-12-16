@@ -121,6 +121,9 @@ async fn a_third_conversation_waits_until_the_first_expires() {
     let ctx = AppTestContext::new_with_config(gated_config(), vec![mock()]).await;
     let app = ctx.create_app();
 
+    // c1's last activity (the end of its turn) is no earlier than this, so
+    // c1 cannot expire before a second past it, however slow the machine.
+    let c1_started = Instant::now();
     assert_eq!(turn(app.clone(), "c1").await, StatusCode::OK);
     assert_eq!(turn(app.clone(), "c2").await, StatusCode::OK);
 
@@ -143,7 +146,6 @@ async fn a_third_conversation_waits_until_the_first_expires() {
         }
     });
 
-    let started = Instant::now();
     let third = tokio::spawn({
         let app = app.clone();
         async move { turn(app, "c3").await }
@@ -162,9 +164,9 @@ async fn a_third_conversation_waits_until_the_first_expires() {
         .expect("c3's task");
     assert_eq!(status, StatusCode::OK);
     assert!(
-        started.elapsed() >= Duration::from_millis(700),
+        c1_started.elapsed() >= Duration::from_secs(1),
         "c3 got in before c1 could have expired: {:?}",
-        started.elapsed()
+        c1_started.elapsed()
     );
     let (_, view) = admin(app.clone(), "GET", None).await;
     assert_eq!(view["waiting"], 0);

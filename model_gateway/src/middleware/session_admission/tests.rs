@@ -586,7 +586,7 @@ async fn a_queued_request_has_its_body_read_while_it_waits() {
     assert_eq!(admission.status().waiting, 1);
     // The whole body is held, and counted, while the request waits.
     wait_until(&admission, |status| {
-        status.buffered_body_bytes == CHUNK * CHUNKS
+        status.buffered_body_bytes == (CHUNK + PARKED_CHUNK_OVERHEAD) * CHUNKS
     })
     .await;
     admission.sweep(Instant::now() + IDLE);
@@ -844,6 +844,69 @@ async fn a_held_request_over_the_body_budget_runs_at_once_with_its_whole_body() 
     let counters = admission.core.lock().counters();
     assert_eq!(counters.hold_buffer_forced, 1);
     assert_eq!(counters.hold_forced, 0);
+}
+
+/// A parked body is charged its data plus a fixed overhead per chunk kept,
+/// so a body sent in tiny chunks counts for the handles it holds, and the
+/// whole charge is released as its wait ends.
+#[tokio::test]
+async fn a_parked_body_in_tiny_chunks_is_charged_per_chunk_and_released() {
+    const TINY: usize = 1000;
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let (body_tx, request) = channel_request("b");
+    let waiting = tokio::spawn(app.clone().oneshot(request));
+    wait_until(&admission, |status| status.waiting == 1).await;
+    let feed = async {
+        for _ in 0..TINY {
+            body_tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), feed)
+        .await
+        .expect("the parked request's body is read while it waits");
+    drop(body_tx);
+    wait_until(&admission, |status| {
+        status.buffered_body_bytes == TINY * (1 + PARKED_CHUNK_OVERHEAD)
+    })
+    .await;
+    admission.sweep(Instant::now() + IDLE);
+    let response = waiting.await.unwrap().unwrap();
+    assert_eq!(status_and_length(response).await, (StatusCode::OK, TINY));
+    assert_eq!(admission.status().buffered_body_bytes, 0);
+}
+
+/// A body whose data fits the budget but whose tiny chunks, with their
+/// overhead, do not is over the budget like any other.
+#[tokio::test]
+async fn tiny_chunks_whose_overhead_crosses_the_budget_are_over_it() {
+    const TINY: usize = 200;
+    // Far above the 200 bytes of data, half of what the chunks are charged.
+    let admission = gate(&budget_config(1, TINY * (1 + PARKED_CHUNK_OVERHEAD) / 2));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let (body_tx, request) = channel_request("b");
+    let refused = tokio::spawn(app.clone().oneshot(request));
+    let feed = tokio::spawn(async move {
+        for _ in 0..TINY {
+            if body_tx.send(Ok(Bytes::from_static(b"x"))).await.is_err() {
+                break;
+            }
+        }
+    });
+    let response = tokio::time::timeout(Duration::from_secs(5), refused)
+        .await
+        .expect("refused without waiting for a slot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], "session_admission_buffer_full");
+    feed.await.unwrap();
+    let status = admission.status();
+    assert_eq!(status.waiting, 0);
+    assert_eq!(status.buffered_body_bytes, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1119,7 +1182,7 @@ async fn a_queued_body_slower_than_the_hold_limit_is_read_whole() {
     let waiting = tokio::spawn(app.clone().oneshot(request));
     feed_slowly(body_tx, 4).await;
     wait_until(&admission, |status| {
-        status.waiting == 1 && status.buffered_body_bytes == CHUNK * 4
+        status.waiting == 1 && status.buffered_body_bytes == (CHUNK + PARKED_CHUNK_OVERHEAD) * 4
     })
     .await;
     assert!(!waiting.is_finished());
