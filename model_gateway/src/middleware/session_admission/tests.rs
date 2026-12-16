@@ -18,7 +18,7 @@ use super::*;
 use crate::{
     config::SessionAdmissionConfig,
     middleware::{
-        body_timeout::REQUEST_BODY_TOO_LARGE,
+        body_timeout::{REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE},
         test_support::{echo_route, json_of, ECHO_PATH},
         HttpMetricsLayer, RequestBodyLimitLayer,
     },
@@ -26,6 +26,13 @@ use crate::{
 };
 
 const IDLE: Duration = Duration::from_secs(330);
+
+/// A turn route (the gate sees it): the echo handler is mounted here.
+const CHAT: &str = "/v1/chat/completions";
+/// A turn route answering a stream the test feeds.
+const STREAM: &str = "/generate";
+/// A turn route whose handler refuses every request with 503.
+const REFUSING: &str = "/v1/completions";
 
 fn config(max_active: usize) -> SessionAdmissionConfig {
     SessionAdmissionConfig {
@@ -35,12 +42,14 @@ fn config(max_active: usize) -> SessionAdmissionConfig {
 }
 
 fn gate(config: &SessionAdmissionConfig) -> Arc<SessionAdmission> {
-    SessionAdmission::from_config(config, 1800)
+    SessionAdmission::from_config(config, 1800, 300)
         .expect("valid config")
         .expect("enabled")
 }
 
-/// The echo route and a one-shot streaming route under the gate and the edge.
+/// Under the gate and the edge: the echo route on a turn path (and a GET on
+/// the same path), a one-shot streaming turn route, a turn route that
+/// refuses with 503, and the echo route on a path that carries no turn.
 fn app(admission: &Arc<SessionAdmission>) -> (Router, mpsc::Sender<Result<Bytes, Infallible>>) {
     let (frame_tx, frame_rx) = mpsc::channel(4);
     let frame_rx = Arc::new(StdMutex::new(Some(frame_rx)));
@@ -53,8 +62,13 @@ fn app(admission: &Arc<SessionAdmission>) -> (Router, mpsc::Sender<Result<Bytes,
         async move { Body::from_stream(ReceiverStream::new(rx)) }
     };
     let router = Router::new()
+        .route(CHAT, echo_route().get(|| async { "polled" }))
         .route(ECHO_PATH, echo_route())
-        .route("/stream", post(stream))
+        .route(STREAM, post(stream))
+        .route(
+            REFUSING,
+            post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "refused") }),
+        )
         .layer(SessionAdmissionLayer::new(Arc::clone(admission)))
         .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
     (router, frame_tx)
@@ -75,7 +89,7 @@ fn request(path: &str, key: Option<&str>, parent: Option<&str>) -> Request<Body>
 async fn send(app: &Router, key: Option<&str>, parent: Option<&str>) -> StatusCode {
     let response = app
         .clone()
-        .oneshot(request(ECHO_PATH, key, parent))
+        .oneshot(request(CHAT, key, parent))
         .await
         .unwrap();
     let status = response.status();
@@ -95,7 +109,7 @@ async fn wait_until(admission: &SessionAdmission, check: impl Fn(&SessionAdmissi
 
 #[tokio::test]
 async fn the_gate_is_off_without_a_bound() {
-    assert!(SessionAdmission::from_config(&config(0), 1800)
+    assert!(SessionAdmission::from_config(&config(0), 1800, 300)
         .unwrap()
         .is_none());
 }
@@ -163,7 +177,7 @@ async fn a_full_queue_answers_429_with_retry_after() {
     wait_until(&admission, |status| status.waiting == 1).await;
     let response = app
         .clone()
-        .oneshot(request(ECHO_PATH, Some("c"), None))
+        .oneshot(request(CHAT, Some("c"), None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -183,7 +197,7 @@ async fn a_queue_timeout_answers_429_with_its_own_code() {
     // Paused time runs ahead to the queue timeout while "b" waits.
     let response = app
         .clone()
-        .oneshot(request(ECHO_PATH, Some("b"), None))
+        .oneshot(request(CHAT, Some("b"), None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -219,7 +233,7 @@ async fn a_streaming_turn_keeps_its_group_active_until_the_body_ends() {
     let (app, frame_tx) = app(&admission);
     let response = app
         .clone()
-        .oneshot(request("/stream", Some("a"), None))
+        .oneshot(request(STREAM, Some("a"), None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -238,7 +252,7 @@ async fn a_dropped_stream_ends_the_turn() {
     let (app, _frame_tx) = app(&admission);
     let response = app
         .clone()
-        .oneshot(request("/stream", Some("a"), None))
+        .oneshot(request(STREAM, Some("a"), None))
         .await
         .unwrap();
     drop(response);
@@ -291,7 +305,9 @@ async fn a_held_request_runs_after_the_request_timeout_instead_of_failing() {
     let mut config = config(2);
     config.overload_hold = true;
     // The hold limit is the request timeout: 3 s here.
-    let admission = SessionAdmission::from_config(&config, 3).unwrap().unwrap();
+    let admission = SessionAdmission::from_config(&config, 3, 300)
+        .unwrap()
+        .unwrap();
     let (app, _) = app(&admission);
     assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
     assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
@@ -369,7 +385,7 @@ async fn requests_count_as_before_their_first_byte_until_the_first_body_frame() 
     // A keyless streaming request counts too.
     let response = app
         .clone()
-        .oneshot(request("/stream", None, None))
+        .oneshot(request(STREAM, None, None))
         .await
         .unwrap();
     assert_eq!(admission.status().pre_first_byte_requests, 1);
@@ -378,7 +394,7 @@ async fn requests_count_as_before_their_first_byte_until_the_first_body_frame() 
         .await
         .unwrap();
     let mut body = response.into_body();
-    let _ = http_body_util::BodyExt::frame(&mut body).await;
+    let _ = BodyExt::frame(&mut body).await;
     assert_eq!(admission.status().pre_first_byte_requests, 0);
     drop(frame_tx);
     drop(body);
@@ -391,7 +407,7 @@ async fn a_response_dropped_before_its_first_byte_leaves_the_count() {
     let (app, _frame_tx) = app(&admission);
     let response = app
         .clone()
-        .oneshot(request("/stream", Some("a"), None))
+        .oneshot(request(STREAM, Some("a"), None))
         .await
         .unwrap();
     assert_eq!(admission.status().pre_first_byte_requests, 1);
@@ -424,7 +440,7 @@ fn channel_request(key: &str) -> (mpsc::Sender<Result<Bytes, Infallible>>, Reque
     let (body_tx, body_rx) = mpsc::channel(1);
     let request = Request::builder()
         .method("POST")
-        .uri(ECHO_PATH)
+        .uri(CHAT)
         .header("x-session-id", key)
         .body(Body::from_stream(ReceiverStream::new(body_rx)))
         .unwrap();
@@ -465,6 +481,11 @@ async fn a_queued_request_has_its_body_read_while_it_waits() {
     feed_while_parked(body_tx).await;
     assert!(!waiting.is_finished());
     assert_eq!(admission.status().waiting, 1);
+    // The whole body is held, and counted, while the request waits.
+    wait_until(&admission, |status| {
+        status.buffered_body_bytes == CHUNK * CHUNKS
+    })
+    .await;
     admission.sweep(Instant::now() + IDLE);
     let response = waiting.await.unwrap().unwrap();
     assert_eq!(
@@ -472,6 +493,7 @@ async fn a_queued_request_has_its_body_read_while_it_waits() {
         (StatusCode::OK, CHUNK * CHUNKS)
     );
     assert_eq!(admission.status().waiting, 0);
+    assert_eq!(admission.status().buffered_body_bytes, 0);
 }
 
 #[tokio::test]
@@ -507,7 +529,7 @@ async fn a_parked_body_over_the_payload_limit_answers_413_and_leaves_the_queue()
     // No declared length: the limit cuts the read, not the edge's check.
     let request = Request::builder()
         .method("POST")
-        .uri(ECHO_PATH)
+        .uri(CHAT)
         .header("x-session-id", "b")
         .body(Body::from(vec![b'x'; CHUNK * 2]))
         .unwrap();
@@ -521,4 +543,231 @@ async fn a_parked_body_over_the_payload_limit_answers_413_and_leaves_the_queue()
     let status = admission.status();
     assert_eq!(status.waiting, 0);
     assert_eq!(status.active_groups, 1);
+}
+
+#[tokio::test]
+async fn only_a_post_to_a_turn_route_is_gated() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    // The bound is full, yet a GET of a turn path and a POST to a path that
+    // carries no turn pass at once, with a new key, and are not counted.
+    let poll = Request::builder()
+        .method("GET")
+        .uri(CHAT)
+        .header("x-session-id", "b")
+        .body(Body::empty())
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(poll))
+        .await
+        .expect("a GET is not gated")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.clone().oneshot(request(ECHO_PATH, Some("c"), None)),
+    )
+    .await
+    .expect("a POST to a route without a turn is not gated")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = admission.status();
+    assert_eq!(status.active_groups, 1);
+    assert_eq!(status.active_sessions, 1);
+    assert_eq!(status.waiting, 0);
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert_eq!(admission.core.lock().counters().keyless, 0);
+}
+
+#[tokio::test]
+async fn a_new_conversation_refused_downstream_gives_its_slot_back_at_once() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    let response = app
+        .clone()
+        .oneshot(request(REFUSING, Some("a"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(response);
+    // "a" never served a turn: its group is gone without the idle timeout.
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0);
+    assert_eq!(status.active_sessions, 0);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    // A served conversation keeps its slot through a refused turn.
+    let response = app
+        .clone()
+        .oneshot(request(REFUSING, Some("b"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(response);
+    assert_eq!(admission.status().active_groups, 1);
+}
+
+/// The receiver of a granted request gone without a cancellation: the turn
+/// the grant counted is given back at once and the slot goes on.
+#[tokio::test]
+async fn a_grant_nobody_receives_is_given_back() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_static("b"));
+    let Gate::Park(mut parked) = admission.arrive(&headers) else {
+        panic!("expected the request to park");
+    };
+    // Lose the receiver without cancelling.
+    drop(parked.receiver.take());
+    parked.done = true;
+    drop(parked);
+    assert_eq!(admission.status().waiting, 1);
+    let next = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("c"), None).await }
+    });
+    wait_until(&admission, |status| status.waiting == 2).await;
+    admission.sweep(Instant::now() + IDLE);
+    // "b" got the slot, nobody took the grant: "c" runs in its place.
+    assert_eq!(next.await.unwrap(), StatusCode::OK);
+    let core = admission.core.lock();
+    assert!(!core.is_active("b"));
+    assert!(core.is_active("c"));
+}
+
+/// The race: a request granted while its body is still being read, whose
+/// client then leaves, gives the slot to the next in line.
+#[tokio::test]
+async fn a_request_granted_during_its_body_read_and_then_cancelled_gives_the_slot_back() {
+    let admission = gate(&config(1));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let (body_tx, request) = channel_request("b");
+    let granted = tokio::spawn(app.clone().oneshot(request));
+    wait_until(&admission, |status| status.waiting == 1).await;
+    // Part of the body: the read waits for the rest.
+    body_tx
+        .send(Ok(Bytes::from(vec![b'x'; CHUNK])))
+        .await
+        .unwrap();
+    let next = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("c"), None).await }
+    });
+    wait_until(&admission, |status| status.waiting == 2).await;
+    // "a" expires: "b", first in line, is granted while its body is unread.
+    admission.sweep(Instant::now() + IDLE);
+    wait_until(&admission, |status| status.waiting == 1).await;
+    assert!(admission.core.lock().is_active("b"));
+    assert!(!granted.is_finished());
+    granted.abort();
+    let _ = granted.await;
+    // "b" never ran: its group leaves at once and "c" takes the slot.
+    assert_eq!(next.await.unwrap(), StatusCode::OK);
+    let status = admission.status();
+    assert_eq!(status.active_groups, 1);
+    assert_eq!(status.buffered_body_bytes, 0);
+    assert!(!admission.core.lock().is_active("b"));
+    drop(body_tx);
+}
+
+fn budget_config(max_active: usize, budget: usize) -> SessionAdmissionConfig {
+    let mut config = config(max_active);
+    config.max_buffered_body_bytes = budget;
+    config
+}
+
+#[tokio::test]
+async fn a_new_conversation_over_the_body_budget_answers_429() {
+    let admission = gate(&budget_config(1, CHUNK * 4));
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let request = Request::builder()
+        .method("POST")
+        .uri(CHAT)
+        .header("x-session-id", "b")
+        .body(Body::from(vec![b'x'; CHUNK * 8]))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(request))
+        .await
+        .expect("refused without waiting for a slot")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "2");
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], "session_admission_buffer_full");
+    let status = admission.status();
+    assert_eq!(status.waiting, 0);
+    assert_eq!(status.buffered_body_bytes, 0);
+    assert_eq!(admission.core.lock().counters().rejected_buffer_full, 1);
+}
+
+#[tokio::test]
+async fn a_held_request_over_the_body_budget_runs_at_once_with_its_whole_body() {
+    let mut config = budget_config(2, CHUNK * 5 / 2);
+    config.overload_hold = true;
+    let admission = gate(&config);
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
+    admission.set_max_active(1);
+    let (body_tx, request) = channel_request("b");
+    let held = tokio::spawn(app.clone().oneshot(request));
+    wait_until(&admission, |status| status.held == 1).await;
+    // The third chunk crosses the budget: the request runs, and the rest of
+    // its body follows what was read.
+    let feed = tokio::spawn(async move {
+        for _ in 0..CHUNKS {
+            body_tx
+                .send(Ok(Bytes::from(vec![b'x'; CHUNK])))
+                .await
+                .unwrap();
+        }
+    });
+    let response = tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .expect("the hold is released, not refused")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * CHUNKS)
+    );
+    feed.await.unwrap();
+    let status = admission.status();
+    assert_eq!(status.held, 0);
+    assert_eq!(status.buffered_body_bytes, 0);
+    let counters = admission.core.lock().counters();
+    assert_eq!(counters.hold_buffer_forced, 1);
+    assert_eq!(counters.hold_forced, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_body_that_stalls_answers_408_and_leaves_the_queue() {
+    let admission = SessionAdmission::from_config(&config(1), 1800, 5)
+        .unwrap()
+        .unwrap();
+    let (app, _) = app(&admission);
+    assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
+    let (body_tx, request) = channel_request("b");
+    body_tx
+        .send(Ok(Bytes::from_static(b"{\"partial\":")))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    // Paused time runs ahead to the stall timeout while the body waits.
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
+        "ended after {waited:?}, expected the 5 s stall timeout"
+    );
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], REQUEST_BODY_STALLED);
+    let status = admission.status();
+    assert_eq!(status.waiting, 0);
+    assert_eq!(status.buffered_body_bytes, 0);
+    drop(body_tx);
 }

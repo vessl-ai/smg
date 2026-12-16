@@ -1216,6 +1216,7 @@ impl CliArgs {
                 queue_size: self.serving.session_admission_queue_size,
                 overload_hold: self.serving.session_admission_overload_hold,
                 retry_after_secs: self.serving.session_admission_retry_after_secs,
+                max_buffered_body_bytes: self.serving.session_admission_max_buffered_body_bytes,
             })
             .priority_scheduler_enabled(self.serving.priority_scheduler_enabled)
             .priority_scheduler_default_max_class(

@@ -1316,8 +1316,10 @@ pub fn build_apps(
     };
     // The conversation-level gate, when configured: between tenant
     // resolution and the request-level admission, so a new conversation it
-    // parks holds no request permit while it waits, and on the typed
-    // inference routes only (the routes that carry conversation turns).
+    // parks holds no request permit while it waits. It sits on the typed
+    // routes and gates only a POST that carries a conversation turn (chat
+    // completions, completions, responses create, messages, interactions,
+    // generate); every other request there passes it untouched.
     let session_admission = app_state
         .context
         .session_admission

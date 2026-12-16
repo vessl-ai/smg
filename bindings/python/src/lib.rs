@@ -687,6 +687,7 @@ struct Router {
     session_admission_idle_timeout_secs: u64,
     session_admission_key_header: String,
     session_admission_max_active: usize,
+    session_admission_max_buffered_body_bytes: usize,
     session_admission_overload_hold: bool,
     session_admission_parent_header: String,
     session_admission_queue_size: usize,
@@ -1355,6 +1356,7 @@ impl Router {
                 queue_size: self.session_admission_queue_size,
                 overload_hold: self.session_admission_overload_hold,
                 retry_after_secs: self.session_admission_retry_after_secs,
+                max_buffered_body_bytes: self.session_admission_max_buffered_body_bytes,
             })
             .priority_scheduler_enabled(self.priority_scheduler_enabled)
             .priority_scheduler_default_max_class(self.priority_scheduler_default_max_class.clone())
@@ -1693,6 +1695,7 @@ impl Router {
         session_admission_idle_timeout_secs = 330,
         session_admission_key_header = String::from("x-session-id"),
         session_admission_max_active = 0,
+        session_admission_max_buffered_body_bytes = 2_147_483_648,
         session_admission_overload_hold = false,
         session_admission_parent_header = String::from("x-parent-session-id"),
         session_admission_queue_size = 4096,
@@ -1927,6 +1930,7 @@ impl Router {
         session_admission_idle_timeout_secs: u64,
         session_admission_key_header: String,
         session_admission_max_active: usize,
+        session_admission_max_buffered_body_bytes: usize,
         session_admission_overload_hold: bool,
         session_admission_parent_header: String,
         session_admission_queue_size: usize,
@@ -2213,6 +2217,7 @@ impl Router {
             session_admission_idle_timeout_secs,
             session_admission_key_header,
             session_admission_max_active,
+            session_admission_max_buffered_body_bytes,
             session_admission_overload_hold,
             session_admission_parent_header,
             session_admission_queue_size,

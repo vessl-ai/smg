@@ -524,6 +524,7 @@ impl AppContextBuilder {
         let session_admission = SessionAdmission::from_config(
             &router_config.session_admission,
             router_config.request_timeout_secs,
+            router_config.stream_body_stall_timeout_secs,
         )
         .map_err(AppContextBuildError::InvalidConfig)?;
         if let Some(admission) = &session_admission {

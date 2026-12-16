@@ -915,6 +915,10 @@ pub(crate) fn init_metrics() {
         "Conversation-level admission: requests held under overload (their group ranks past the bound)"
     );
     describe_gauge!(
+        "smg_session_admission_buffered_body_bytes",
+        "Conversation-level admission: bytes of request bodies held in memory by parked requests (new conversations waiting, requests held), bounded by the budget"
+    );
+    describe_gauge!(
         "smg_session_admission_pre_first_byte_requests",
         "Conversation-level admission: requests past the gate (keyless ones included) whose response has sent no body byte yet"
     );
@@ -928,7 +932,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_rejected_total",
-        "Conversation-level admission: new conversations refused with 429, by reason (queue_full, queue_timeout)"
+        "Conversation-level admission: new conversations refused with 429, by reason (queue_full, queue_timeout, buffer_full)"
     );
     describe_counter!(
         "smg_session_admission_keyless_requests_total",
@@ -940,7 +944,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_hold_forced_total",
-        "Conversation-level admission: held requests let through after waiting the request timeout"
+        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: waited the request timeout; buffer_full: the parked bodies reached their budget)"
     );
     describe_histogram!(
         "smg_session_admission_queue_wait_duration_seconds",
@@ -1958,9 +1962,11 @@ pub struct SessionAdmissionTotals {
     pub expired: u64,
     pub rejected_queue_full: u64,
     pub rejected_queue_timeout: u64,
+    pub rejected_buffer_full: u64,
     pub keyless: u64,
     pub held: u64,
     pub hold_forced: u64,
+    pub hold_buffer_forced: u64,
 }
 
 /// A streamed request the gateway aborted at the engine because its own
@@ -2241,6 +2247,11 @@ impl Metrics {
         gauge!("smg_session_admission_pre_first_byte_requests").set(count as f64);
     }
 
+    /// Bytes of request bodies the conversation gate's parked requests hold.
+    pub fn set_session_admission_buffered_body_bytes(bytes: usize) {
+        gauge!("smg_session_admission_buffered_body_bytes").set(bytes as f64);
+    }
+
     /// The conversation gate's cumulative counts, published as totals (the
     /// gate keeps them; one gate per process).
     pub fn set_session_admission_totals(totals: &SessionAdmissionTotals) {
@@ -2255,12 +2266,18 @@ impl Metrics {
         for (reason, total) in [
             ("queue_full", totals.rejected_queue_full),
             ("queue_timeout", totals.rejected_queue_timeout),
+            ("buffer_full", totals.rejected_buffer_full),
         ] {
             counter!("smg_session_admission_rejected_total", "reason" => reason).absolute(total);
         }
         counter!("smg_session_admission_keyless_requests_total").absolute(totals.keyless);
         counter!("smg_session_admission_held_requests_total").absolute(totals.held);
-        counter!("smg_session_admission_hold_forced_total").absolute(totals.hold_forced);
+        for (reason, total) in [
+            ("hold_limit", totals.hold_forced),
+            ("buffer_full", totals.hold_buffer_forced),
+        ] {
+            counter!("smg_session_admission_hold_forced_total", "reason" => reason).absolute(total);
+        }
     }
 
     /// How long an admitted new conversation waited for its slot.

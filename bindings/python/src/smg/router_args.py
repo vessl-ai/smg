@@ -644,6 +644,7 @@ class RouterArgs:
     session_admission_idle_timeout_secs: int = 330
     session_admission_key_header: str = "x-session-id"
     session_admission_max_active: int = 0
+    session_admission_max_buffered_body_bytes: int = 2147483648
     session_admission_overload_hold: bool = False
     session_admission_parent_header: str = "x-parent-session-id"
     session_admission_queue_size: int = 4096
@@ -2406,6 +2407,17 @@ class RouterArgs:
             type=int,
             default=RouterArgs.session_admission_retry_after_secs,
             help="Retry-After seconds on the gate's 429 responses.",
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-max-buffered-body-bytes",
+            type=int,
+            default=RouterArgs.session_admission_max_buffered_body_bytes,
+            help=(
+                "Most bytes the request bodies of the parked requests (new conversations"
+                " waiting, requests held) hold in memory together. Past it a new"
+                " conversation gets a 429 with Retry-After and a held request runs at"
+                " once (default 2 GiB)."
+            ),
         )
 
         # Priority scheduler configuration

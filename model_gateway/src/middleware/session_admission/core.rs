@@ -15,11 +15,20 @@
 //! `max_active` (in admission order) are held until the group's rank falls
 //! within the limit; a request already running is never touched.
 //!
+//! A group has at most `max_group_members` members: a child past that is a
+//! conversation of its own (it takes a slot, or waits for one). A group that
+//! never served a turn leaves at once when its only request is abandoned or
+//! fails (see [`Core::fail_turn`]), so a refused first request does not keep
+//! a slot for the idle timeout.
+//!
 //! A parked request (queued or held) carries a notification handle `T`. Every
 //! operation that admits parked requests pushes `(T, group)` onto a ready
 //! list the caller drains with [`Core::take_ready`].
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, BinaryHeap, HashMap, VecDeque},
+};
 
 use tokio::time::{Duration, Instant};
 
@@ -40,6 +49,9 @@ pub(crate) struct CoreConfig {
     pub overload_hold: bool,
     /// How many expired keys are remembered for reactivation.
     pub expired_memory: usize,
+    /// Most members (conversations) in one group (at least 2); a child past
+    /// it is handled as a new conversation.
+    pub max_group_members: usize,
 }
 
 /// Cumulative counts since start.
@@ -57,12 +69,18 @@ pub(crate) struct Counters {
     pub rejected_queue_full: u64,
     /// New conversations refused after waiting the queue timeout.
     pub rejected_queue_timeout: u64,
+    /// New conversations refused because the bodies buffered by the parked
+    /// requests reached their budget.
+    pub rejected_buffer_full: u64,
     /// Requests without a key, passed through untouched.
     pub keyless: u64,
     /// Requests held under overload.
     pub held: u64,
     /// Held requests let through after waiting the hold limit.
     pub hold_forced: u64,
+    /// Held requests let through at once because the bodies buffered by the
+    /// parked requests reached their budget (a hold is never a refusal).
+    pub hold_buffer_forced: u64,
 }
 
 /// The state at one instant, for the admin view and the gauges.
@@ -120,8 +138,11 @@ struct Group {
     /// Requests of this group held under overload.
     holds: u32,
     last_activity: Instant,
-    /// A turn of this group has ended at least once.
+    /// A turn of this group has ended without failing at least once.
     served: bool,
+    /// Opened by a remembered expired key coming back: if it leaves unserved,
+    /// its key is remembered again.
+    reactivated: bool,
 }
 
 enum ParkedState {
@@ -147,6 +168,10 @@ pub(crate) struct Core<T> {
     /// no longer queued is skipped.
     queue: VecDeque<u64>,
     parked: HashMap<u64, Parked<T>>,
+    /// The queued requests by the names they wait on (their own key and
+    /// their parent's), so a key made active finds its riders without a scan
+    /// of the queue.
+    waiting_on: HashMap<String, BTreeSet<u64>>,
     queued_count: usize,
     held_count: usize,
     /// Remembered expired keys with the generation of their entry in
@@ -162,6 +187,7 @@ pub(crate) struct Core<T> {
 impl<T> Core<T> {
     pub(crate) fn new(mut config: CoreConfig) -> Self {
         config.max_active = config.max_active.max(1);
+        config.max_group_members = config.max_group_members.max(2);
         Self {
             config,
             next_group: 1,
@@ -171,6 +197,7 @@ impl<T> Core<T> {
             order: BTreeSet::new(),
             queue: VecDeque::new(),
             parked: HashMap::new(),
+            waiting_on: HashMap::new(),
             queued_count: 0,
             held_count: 0,
             expired: HashMap::new(),
@@ -199,6 +226,12 @@ impl<T> Core<T> {
         self.config.overload_hold
     }
 
+    /// Whether `key` is an active conversation.
+    #[cfg(test)]
+    pub(crate) fn is_active(&self, key: &str) -> bool {
+        self.sessions.contains_key(key)
+    }
+
     /// The parked requests admitted since the last call, with their groups.
     pub(crate) fn take_ready(&mut self) -> Vec<(T, GroupId)> {
         std::mem::take(&mut self.ready)
@@ -222,21 +255,24 @@ impl<T> Core<T> {
         }
         if let Some(parent) = parent.filter(|parent| *parent != key) {
             if let Some(&group) = self.sessions.get(parent) {
-                self.attach(key, group);
-                self.release_riders(now);
-                return self.enter_or_hold(group, now, notify);
-            }
-            if self.expired.contains_key(parent) {
+                // A full group takes no more members: the child goes on as a
+                // conversation of its own.
+                if self.has_room(group) {
+                    self.attach(key, group);
+                    self.release_riders(&[key], now);
+                    return self.enter_or_hold(group, now, notify);
+                }
+            } else if self.expired.contains_key(parent) {
                 // The parent's conversation is back, through its child.
                 let group = self.reactivate(parent, now);
                 self.attach(key, group);
-                self.release_riders(now);
+                self.release_riders(&[parent, key], now);
                 return self.enter_or_hold(group, now, notify);
             }
         }
         if self.expired.contains_key(key) {
             let group = self.reactivate(key, now);
-            self.release_riders(now);
+            self.release_riders(&[key], now);
             return self.enter_or_hold(group, now, notify);
         }
         // A new conversation: a slot if one is free and nobody waits ahead.
@@ -256,6 +292,7 @@ impl<T> Core<T> {
                 parent: parent.map(str::to_owned),
             },
         );
+        self.index_waiter(id, key, parent);
         self.queue.push_back(id);
         self.queued_count += 1;
         Arrival::Queued(id)
@@ -267,6 +304,19 @@ impl<T> Core<T> {
             entry.inflight = entry.inflight.saturating_sub(1);
             entry.last_activity = now;
             entry.served = true;
+        }
+    }
+
+    /// A turn of `group` ended with a failure (refused or failed downstream
+    /// before it was served). A group that never served a turn and has
+    /// nothing else in flight or held leaves at once, as with
+    /// [`Core::abandon`]; any other group goes on as after [`Core::end_turn`],
+    /// without counting the turn as served.
+    pub(crate) fn fail_turn(&mut self, group: GroupId, now: Instant) {
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.inflight = entry.inflight.saturating_sub(1);
+            entry.last_activity = now;
+            self.drop_if_unserved(group, now);
         }
     }
 
@@ -327,6 +377,29 @@ impl<T> Core<T> {
         }
     }
 
+    /// The bodies buffered by the parked requests reached their budget while
+    /// parked request `id` was reading its own. A queued request is refused;
+    /// a held one runs now, its turn counted (a hold is never a refusal).
+    pub(crate) fn over_budget(&mut self, id: u64, now: Instant) -> Deadline {
+        let held_group = match self.parked.get(&id).map(|parked| &parked.state) {
+            None => return Deadline::Granted,
+            Some(ParkedState::Queued { .. }) => None,
+            Some(ParkedState::Held { group }) => Some(*group),
+        };
+        self.unpark(id);
+        match held_group {
+            None => {
+                self.counters.rejected_buffer_full += 1;
+                Deadline::Rejected
+            }
+            Some(group) => {
+                self.counters.hold_buffer_forced += 1;
+                self.start_turn(group, now);
+                Deadline::Forced(group)
+            }
+        }
+    }
+
     /// Parked request `id` was cancelled (its client went away).
     pub(crate) fn cancel(&mut self, id: u64) -> Cancel {
         if self.unpark(id).is_some() {
@@ -337,22 +410,38 @@ impl<T> Core<T> {
     }
 
     /// A request admitted from parking never ran: give its turn back. A group
-    /// opened for it alone and never served leaves at once, without being
-    /// remembered, and its slot goes to the next in the queue.
+    /// opened for it alone and never served leaves at once and its slot goes
+    /// to the next in the queue (a reactivated group's key is remembered
+    /// again, so its next turn is active again at once).
     pub(crate) fn abandon(&mut self, group: GroupId, now: Instant) {
-        let Some(entry) = self.groups.get_mut(&group) else {
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.inflight = entry.inflight.saturating_sub(1);
+            self.drop_if_unserved(group, now);
+        }
+    }
+
+    /// Remove `group` if it is one conversation that never served a turn and
+    /// has nothing in flight or held, then hand its slot on. A group opened
+    /// by a reactivated key puts that key back among the remembered expired
+    /// keys; a new conversation's key is forgotten.
+    fn drop_if_unserved(&mut self, group: GroupId, now: Instant) {
+        let Some(entry) = self.groups.get(&group) else {
             return;
         };
-        entry.inflight = entry.inflight.saturating_sub(1);
-        if entry.inflight == 0 && entry.holds == 0 && !entry.served && entry.members.len() == 1 {
-            if let Some(removed) = self.groups.remove(&group) {
-                self.order.remove(&group);
-                for member in removed.members {
-                    self.sessions.remove(&member);
+        if entry.inflight != 0 || entry.holds != 0 || entry.served || entry.members.len() != 1 {
+            return;
+        }
+        if let Some(removed) = self.groups.remove(&group) {
+            self.order.remove(&group);
+            let reactivated = removed.reactivated;
+            for member in removed.members {
+                self.sessions.remove(&member);
+                if reactivated {
+                    self.remember_expired(member);
                 }
             }
-            self.rebalance(now);
         }
+        self.rebalance(now);
     }
 
     fn park(&mut self, notify: T, state: ParkedState) -> u64 {
@@ -362,15 +451,18 @@ impl<T> Core<T> {
         id
     }
 
-    /// Remove parked request `id`, keeping the counts and the group's hold
-    /// count right; `None` when it is not parked.
+    /// Remove parked request `id`, keeping the counts, the waiting index and
+    /// the group's hold count right; `None` when it is not parked.
     fn unpark(&mut self, id: u64) -> Option<Parked<T>> {
         let parked = self.parked.remove(&id)?;
-        match parked.state {
-            ParkedState::Queued { .. } => self.queued_count -= 1,
+        match &parked.state {
+            ParkedState::Queued { key, parent } => {
+                self.queued_count -= 1;
+                self.unindex_waiter(id, key, parent.as_deref());
+            }
             ParkedState::Held { group } => {
                 self.held_count -= 1;
-                if let Some(entry) = self.groups.get_mut(&group) {
+                if let Some(entry) = self.groups.get_mut(group) {
                     entry.holds = entry.holds.saturating_sub(1);
                 }
             }
@@ -389,6 +481,7 @@ impl<T> Core<T> {
                 holds: 0,
                 last_activity: now,
                 served: false,
+                reactivated: false,
             },
         );
         self.order.insert(id);
@@ -399,7 +492,57 @@ impl<T> Core<T> {
     fn reactivate(&mut self, key: &str, now: Instant) -> GroupId {
         self.expired.remove(key);
         self.counters.reactivated += 1;
-        self.open_group(key, now)
+        let group = self.open_group(key, now);
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.reactivated = true;
+        }
+        group
+    }
+
+    /// Whether `group` takes one more member.
+    fn has_room(&self, group: GroupId) -> bool {
+        self.groups
+            .get(&group)
+            .is_some_and(|entry| entry.members.len() < self.config.max_group_members)
+    }
+
+    /// Where a queued request goes now: the group of its own key, or that of
+    /// its parent (to attach to, if the group has room); `None` while neither
+    /// is active.
+    fn rider_group(&self, key: &str, parent: Option<&str>) -> Option<(GroupId, bool)> {
+        if let Some(&group) = self.sessions.get(key) {
+            return Some((group, false));
+        }
+        parent
+            .and_then(|parent| self.sessions.get(parent).copied())
+            .filter(|&group| self.has_room(group))
+            .map(|group| (group, true))
+    }
+
+    /// Index queued request `id` under its key and its parent's key.
+    fn index_waiter(&mut self, id: u64, key: &str, parent: Option<&str>) {
+        for name in std::iter::once(key).chain(parent.filter(|parent| *parent != key)) {
+            match self.waiting_on.get_mut(name) {
+                Some(ids) => {
+                    ids.insert(id);
+                }
+                None => {
+                    self.waiting_on
+                        .insert(name.to_owned(), BTreeSet::from([id]));
+                }
+            }
+        }
+    }
+
+    fn unindex_waiter(&mut self, id: u64, key: &str, parent: Option<&str>) {
+        for name in std::iter::once(key).chain(parent.filter(|parent| *parent != key)) {
+            if let Some(ids) = self.waiting_on.get_mut(name) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.waiting_on.remove(name);
+                }
+            }
+        }
     }
 
     fn attach(&mut self, key: &str, group: GroupId) {
@@ -475,32 +618,31 @@ impl<T> Core<T> {
             let Some(id) = self.queue.pop_front() else {
                 break;
             };
+            if !self.is_queued(id) {
+                continue;
+            }
             let Some(Parked {
+                notify,
                 state: ParkedState::Queued { key, parent },
-                ..
-            }) = self.parked.get(&id)
+            }) = self.unpark(id)
             else {
                 continue;
             };
-            let (key, parent) = (key.clone(), parent.clone());
-            let group = match self.sessions.get(&key) {
-                Some(&group) => group,
-                None => match parent
-                    .as_deref()
-                    .and_then(|p| self.sessions.get(p).copied())
-                {
-                    Some(group) => {
+            let group = match self.rider_group(&key, parent.as_deref()) {
+                Some((group, attach)) => {
+                    if attach {
                         self.attach(&key, group);
-                        group
                     }
-                    None => {
-                        self.counters.admitted += 1;
-                        self.open_group(&key, now)
-                    }
-                },
+                    group
+                }
+                None => {
+                    self.counters.admitted += 1;
+                    self.open_group(&key, now)
+                }
             };
-            self.grant_parked(id, group, now);
-            self.release_riders(now);
+            self.start_turn(group, now);
+            self.ready.push((notify, group));
+            self.release_riders(&[&key], now);
         }
         self.compact_queue();
         self.release_holds(now);
@@ -515,57 +657,109 @@ impl<T> Core<T> {
         }
     }
 
+    fn is_queued(&self, id: u64) -> bool {
+        matches!(
+            self.parked.get(&id),
+            Some(Parked {
+                state: ParkedState::Queued { .. },
+                ..
+            })
+        )
+    }
+
     /// Queued requests whose own key or parent became active ride along into
     /// that group, without a slot of their own (held instead if the group is
-    /// past the limit under overload).
-    fn release_riders(&mut self, now: Instant) {
+    /// past the limit under overload). `names` are the keys just made active.
+    ///
+    /// The riders go in the order passes over the queue would take them (a
+    /// rider whose name became active ahead of it in this pass rides in the
+    /// same pass, one behind it in the next), but only the entries waiting
+    /// on a name made active are visited, through the waiting index.
+    fn release_riders(&mut self, names: &[&str], now: Instant) {
+        if self.queued_count == 0 {
+            return;
+        }
+        let mut pass = BinaryHeap::new();
+        let mut next = BinaryHeap::new();
+        for name in names {
+            self.push_waiters(name, 0, &mut pass, &mut next);
+        }
         loop {
-            let mut moved = false;
-            let ids: Vec<u64> = self.queue.iter().copied().collect();
-            for id in ids {
-                let Some(Parked {
-                    state: ParkedState::Queued { key, parent },
-                    ..
-                }) = self.parked.get(&id)
-                else {
-                    continue;
-                };
-                let (key, parent) = (key.clone(), parent.clone());
-                let group = if let Some(&group) = self.sessions.get(&key) {
-                    group
-                } else if let Some(group) = parent
-                    .as_deref()
-                    .and_then(|p| self.sessions.get(p).copied())
-                {
-                    self.attach(&key, group);
-                    group
-                } else {
-                    continue;
-                };
-                moved = true;
-                if self.is_held(group) {
-                    self.convert_to_hold(id, group, now);
-                } else {
-                    self.grant_parked(id, group, now);
+            let Some(Reverse(id)) = pass.pop() else {
+                if next.is_empty() {
+                    break;
                 }
+                std::mem::swap(&mut pass, &mut next);
+                continue;
+            };
+            // An id indexed under both its names may come twice.
+            let Some(Parked {
+                state: ParkedState::Queued { key, parent },
+                ..
+            }) = self.parked.get(&id)
+            else {
+                continue;
+            };
+            let Some((group, attach)) = self.rider_group(key, parent.as_deref()) else {
+                continue;
+            };
+            let held = self.is_held(group);
+            let Some(Parked {
+                notify,
+                state: ParkedState::Queued { key, .. },
+            }) = self.unpark(id)
+            else {
+                continue;
+            };
+            if attach {
+                self.attach(&key, group);
             }
-            if !moved {
-                break;
+            if held {
+                self.hold_parked(id, notify, group, now);
+            } else {
+                self.start_turn(group, now);
+                self.ready.push((notify, group));
             }
+            // The rider's key is active now: whoever waits on it rides too.
+            self.push_waiters(&key, id, &mut pass, &mut next);
         }
         self.compact_queue();
     }
 
-    fn convert_to_hold(&mut self, id: u64, group: GroupId, now: Instant) {
-        if let Some(parked) = self.parked.get_mut(&id) {
-            parked.state = ParkedState::Held { group };
-            self.queued_count -= 1;
-            self.held_count += 1;
-            self.counters.held += 1;
-            if let Some(entry) = self.groups.get_mut(&group) {
-                entry.holds += 1;
-                entry.last_activity = now;
+    /// Put the queued ids waiting on `name` into this pass (those behind
+    /// `position` in the queue) or the next (those ahead of it).
+    fn push_waiters(
+        &self,
+        name: &str,
+        position: u64,
+        pass: &mut BinaryHeap<Reverse<u64>>,
+        next: &mut BinaryHeap<Reverse<u64>>,
+    ) {
+        if let Some(ids) = self.waiting_on.get(name) {
+            for &id in ids {
+                if id > position {
+                    pass.push(Reverse(id));
+                } else {
+                    next.push(Reverse(id));
+                }
             }
+        }
+    }
+
+    /// Park request `id` (taken out of the queue) as a hold of `group`.
+    fn hold_parked(&mut self, id: u64, notify: T, group: GroupId, now: Instant) {
+        self.parked.insert(
+            id,
+            Parked {
+                notify,
+                state: ParkedState::Held { group },
+            },
+        );
+        self.held_count += 1;
+        self.counters.held += 1;
+        if let Some(entry) = self.groups.get_mut(&group) {
+            entry.holds += 1;
+            entry.last_activity = now;
         }
     }
 
@@ -596,16 +790,9 @@ impl<T> Core<T> {
     /// Drop the queue's stale ids once they outnumber the live ones.
     fn compact_queue(&mut self) {
         if self.queue.len() > 2 * self.queued_count + 64 {
-            let parked = &self.parked;
-            self.queue.retain(|id| {
-                matches!(
-                    parked.get(id),
-                    Some(Parked {
-                        state: ParkedState::Queued { .. },
-                        ..
-                    })
-                )
-            });
+            let mut queue = std::mem::take(&mut self.queue);
+            queue.retain(|&id| self.is_queued(id));
+            self.queue = queue;
         }
     }
 }
@@ -621,6 +808,7 @@ mod tests {
             queue_size: 4,
             overload_hold: false,
             expired_memory: 1024,
+            max_group_members: 4096,
         }
     }
 
@@ -1224,5 +1412,217 @@ mod tests {
             core.arrive(Some("n2"), None, t0, || "n2"),
             Arrival::QueueFull
         );
+    }
+
+    /// A new conversation whose only turn failed leaves at once and its slot
+    /// goes to the next in line; a served group keeps its slot.
+    #[test]
+    fn a_failed_first_turn_gives_the_slot_back() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        assert!(matches!(
+            core.arrive(Some("b"), None, t0, || "b"),
+            Arrival::Queued(_)
+        ));
+        core.fail_turn(a, t0);
+        assert!(!core.sessions.contains_key("a"));
+        assert!(
+            !core.expired.contains_key("a"),
+            "a new key is not remembered"
+        );
+        assert_eq!(ready_labels(&mut core), vec!["b"]);
+        let b = *core.sessions.get("b").unwrap();
+        core.end_turn(b, t0);
+        // "b" was served: a failed turn later keeps its group.
+        enter(core.arrive(Some("b"), None, t0, || "b2"));
+        core.fail_turn(b, t0);
+        assert_eq!(core.snapshot().active_groups, 1);
+        assert!(core.sessions.contains_key("b"));
+    }
+
+    /// A failed turn leaves the group while another turn runs, and a group
+    /// with two members is never dropped by it.
+    #[test]
+    fn a_failed_turn_keeps_a_busy_or_shared_group() {
+        let mut core = core(2);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        enter(core.arrive(Some("a"), None, t0, || "a2"));
+        core.fail_turn(a, t0);
+        assert!(core.sessions.contains_key("a"), "a second turn still runs");
+        core.fail_turn(a, t0);
+        assert!(
+            !core.sessions.contains_key("a"),
+            "no turn of it ever served"
+        );
+        let r = enter(core.arrive(Some("r"), None, t0, || "r"));
+        enter(core.arrive(Some("r-child"), Some("r"), t0, || "c"));
+        core.fail_turn(r, t0);
+        core.fail_turn(r, t0);
+        assert!(core.sessions.contains_key("r"));
+    }
+
+    /// A reactivated conversation whose turn fails, or whose request is
+    /// abandoned, is remembered again: its next turn does not wait.
+    #[test]
+    fn a_reactivated_group_dropped_unserved_is_remembered_again() {
+        let mut config = config(1);
+        config.overload_hold = true;
+        let mut core: Core<&'static str> = Core::new(config);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.end_turn(a, t0);
+        let t1 = t0 + Duration::from_secs(300);
+        core.sweep(t1);
+        let b = enter(core.arrive(Some("b"), None, t1, || "b"));
+        // "a" comes back past the limit and is held; its hold is released
+        // and the request then abandoned.
+        let Arrival::Held(_) = core.arrive(Some("a"), None, t1, || "a2") else {
+            panic!("expected Held");
+        };
+        core.set_max_active(2, t1);
+        let ready = core.take_ready();
+        assert_eq!(ready.len(), 1);
+        let (_, a2) = ready[0];
+        core.abandon(a2, t1);
+        assert!(!core.sessions.contains_key("a"));
+        assert!(
+            core.expired.contains_key("a"),
+            "abandoned: remembered again"
+        );
+        core.set_max_active(1, t1);
+        // Back once more, at the limit: active again at once, past it.
+        let a3 = match core.arrive(Some("a"), None, t1, || "a3") {
+            Arrival::Held(_) => *core.sessions.get("a").unwrap(),
+            Arrival::Enter(group) => group,
+            other => panic!("expected the key to be active again, got {other:?}"),
+        };
+        assert_eq!(core.counters().reactivated, 2);
+        // Without overload hold, a failed turn does the same.
+        let mut core = self::core(1);
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        core.end_turn(a, t0);
+        core.sweep(t1);
+        enter(core.arrive(Some("b"), None, t1, || "b"));
+        let a2 = enter(core.arrive(Some("a"), None, t1, || "a2"));
+        core.fail_turn(a2, t1);
+        assert!(!core.sessions.contains_key("a"));
+        assert!(core.expired.contains_key("a"), "failed: remembered again");
+        assert!(matches!(
+            core.arrive(Some("a"), None, t1, || "a3"),
+            Arrival::Enter(_)
+        ));
+        let _ = (b, a3);
+    }
+
+    /// A group takes at most `max_group_members`; a child past it is a new
+    /// conversation, which waits for a slot like any other.
+    #[test]
+    fn a_full_group_takes_no_more_children() {
+        let mut config = config(1);
+        config.max_group_members = 2;
+        let mut core: Core<&'static str> = Core::new(config);
+        let now = Instant::now();
+        let root = enter(core.arrive(Some("root"), None, now, || "r"));
+        assert_eq!(
+            enter(core.arrive(Some("c1"), Some("root"), now, || "c1")),
+            root
+        );
+        assert!(matches!(
+            core.arrive(Some("c2"), Some("root"), now, || "c2"),
+            Arrival::Queued(_)
+        ));
+        // A member's next turn still passes.
+        assert_eq!(enter(core.arrive(Some("c1"), None, now, || "c1")), root);
+        // Admitted later, "c2" opens a group of its own.
+        core.set_max_active(2, now);
+        let ready = core.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_ne!(ready[0].1, root);
+        assert_eq!(core.groups[&root].members.len(), 2);
+    }
+
+    #[test]
+    fn over_the_body_budget_a_queued_request_is_refused_and_a_hold_runs() {
+        let mut core = overload_core(2);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.end_turn(b, t0);
+        core.set_max_active(1, t0);
+        let Arrival::Queued(queued) = core.arrive(Some("n"), None, t0, || "n") else {
+            panic!("expected Queued");
+        };
+        let Arrival::Held(held) = core.arrive(Some("b"), None, t0, || "b2") else {
+            panic!("expected Held");
+        };
+        assert_eq!(core.over_budget(queued, t0), Deadline::Rejected);
+        assert_eq!(core.over_budget(held, t0), Deadline::Forced(b));
+        assert_eq!(core.over_budget(held, t0), Deadline::Granted);
+        let counters = core.counters();
+        assert_eq!(counters.rejected_buffer_full, 1);
+        assert_eq!(counters.hold_buffer_forced, 1);
+        assert_eq!(counters.hold_forced, 0);
+        let snapshot = core.snapshot();
+        assert_eq!((snapshot.waiting, snapshot.held), (0, 0));
+        assert_eq!(core.groups[&b].inflight, 1);
+        assert!(core.waiting_on.is_empty());
+    }
+
+    /// Riders go in the order passes over the queue take them: a rider made
+    /// eligible by one ahead of it in the queue rides in the same pass, one
+    /// made eligible by one behind it in the next.
+    #[test]
+    fn riders_ride_in_queue_pass_order() {
+        let mut config = config(1);
+        config.queue_size = 8;
+        let mut core: Core<&'static str> = Core::new(config);
+        let now = Instant::now();
+        enter(core.arrive(Some("a"), None, now, || "a"));
+        for (key, parent, label) in [
+            ("x", "p", "x"),
+            ("y", "x", "y"),
+            ("v", "p", "v"),
+            ("w", "z", "w"),
+            ("z", "y", "z"),
+        ] {
+            assert!(matches!(
+                core.arrive(Some(key), Some(parent), now, || label),
+                Arrival::Queued(_)
+            ));
+        }
+        core.remember_expired("p".to_owned());
+        enter(core.arrive(Some("p"), None, now, || "p"));
+        // Pass one: x (p), y (x, ahead of it), v (p), z (y, ahead of it);
+        // pass two: w, whose parent z rode behind it.
+        assert_eq!(ready_labels(&mut core), vec!["x", "y", "v", "z", "w"]);
+        assert_eq!(core.snapshot().waiting, 0);
+        assert!(core.waiting_on.is_empty());
+    }
+
+    /// The waiting index follows every way out of the queue.
+    #[test]
+    fn the_waiting_index_is_emptied_as_the_queue_empties() {
+        let mut core = core(1);
+        let t0 = Instant::now();
+        let a = enter(core.arrive(Some("a"), None, t0, || "a"));
+        let Arrival::Queued(cancelled) = core.arrive(Some("b"), Some("q"), t0, || "b") else {
+            panic!("expected Queued");
+        };
+        let Arrival::Queued(timed_out) = core.arrive(Some("c"), None, t0, || "c") else {
+            panic!("expected Queued");
+        };
+        assert!(matches!(
+            core.arrive(Some("d"), Some("d-parent"), t0, || "d"),
+            Arrival::Queued(_)
+        ));
+        assert_eq!(core.waiting_on.len(), 5);
+        assert_eq!(core.cancel(cancelled), Cancel::Removed);
+        assert_eq!(core.deadline(timed_out, false, t0), Deadline::Rejected);
+        core.end_turn(a, t0);
+        core.sweep(t0 + Duration::from_secs(300));
+        assert_eq!(ready_labels(&mut core), vec!["d"]);
+        assert!(core.waiting_on.is_empty());
     }
 }

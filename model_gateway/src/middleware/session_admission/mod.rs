@@ -14,7 +14,32 @@
 //! the client's socket drains: left unread, a body larger than the server's
 //! receive buffer holds the TCP window at zero, and a client that set
 //! TCP_USER_TIMEOUT drops the connection once the wait outlasts it, failing
-//! the turn when it is finally admitted.
+//! the turn when it is finally admitted. That read is bounded as the body
+//! watchdog bounds a buffered read (`RequestBodyTimeouts`: the stall timeout
+//! and the request timeout, each a 408), and the bodies of all parked
+//! requests together are bounded by `max_buffered_body_bytes`: past it, a
+//! new conversation gets a 429 `session_admission_buffer_full` and a held
+//! request runs at once (a hold is never a refusal).
+//!
+//! Only a turn is gated: a POST to one of [`TURN_PATHS`]. Every other
+//! request on the stack (reads, cancels and deletes of stored responses,
+//! the conversations API, token counting, embeddings, rerank, ...) passes
+//! untouched and is not counted.
+//!
+//! Trust boundary: the conversation key and the parent key are taken as
+//! given. They are meant to come from a trusted front proxy, not from end
+//! users; keeping one tenant's keys apart from another's (namespacing them)
+//! is that proxy's job. A group takes at most [`MAX_GROUP_MEMBERS`]
+//! members, so a parent header cannot grow one group without bound; a child
+//! past it is handled as a new conversation.
+//!
+//! A turn ends when its response body ends or is dropped. A WASM `OnResponse`
+//! hook that rebuilds the response drops the original body at the response
+//! head, so behind such a hook the turn ends there (as the request-level
+//! admission permit does). A turn whose response is not a success (a refusal
+//! by the request-level admission, a handler error) does not count as
+//! serving its group: a group that never served a turn leaves at once, so a
+//! refused new conversation does not keep its slot for the idle timeout.
 //!
 //! The rules live in [`core`], a state machine with no clock and no lock;
 //! this module holds it behind a mutex, parks the requests it queues or
@@ -41,10 +66,15 @@ use std::{
 use axum::{
     body::Body,
     extract::Request,
-    http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
 };
-use futures_util::future::BoxFuture;
+use bytes::Bytes;
+use futures_util::{
+    future::BoxFuture,
+    stream::{self, StreamExt},
+};
+use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use serde::Serialize;
@@ -58,7 +88,10 @@ use tracing::{debug, warn};
 
 use self::core::{Arrival, Cancel, Core, CoreConfig, Counters, Deadline, GroupId, Snapshot};
 use super::{
-    body_timeout::{crossed_payload_limit, request_body_too_large_response, REQUEST_BODY_TIMEOUT},
+    body_timeout::{
+        body_stalled_response, body_timed_out_response, crossed_payload_limit,
+        request_body_too_large_response, RequestBodyTimeouts,
+    },
     edge_body::{BodyDuties, Permit},
     tenant_resolution::restamp_accepted_at,
 };
@@ -79,6 +112,20 @@ const EXPIRED_MEMORY: usize = 65_536;
 /// How often idle groups are expired and freed slots handed to the queue.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Most conversations in one group: a child past it takes a slot of its own.
+const MAX_GROUP_MEMBERS: usize = 4096;
+
+/// The routes whose POST carries a conversation turn: the only requests the
+/// gate sees.
+const TURN_PATHS: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/interactions",
+    "/generate",
+];
+
 /// The state shared by the layer, the sweep and the admin routes.
 pub struct SessionAdmission {
     core: Mutex<Core<oneshot::Sender<GroupId>>>,
@@ -87,6 +134,12 @@ pub struct SessionAdmission {
     queue_timeout: Duration,
     hold_limit: Duration,
     retry_after: HeaderValue,
+    /// The clocks of a parked request's body read: the body watchdog's.
+    body_timeouts: RequestBodyTimeouts,
+    /// Most bytes the parked requests' bodies hold in memory together.
+    max_buffered_body_bytes: usize,
+    /// Bytes the parked requests' bodies hold now.
+    buffered_body_bytes: AtomicUsize,
     /// Requests past the gate whose response has sent no body byte yet,
     /// keyless ones included: the load signal ahead of a collapse.
     pre_first_byte: AtomicUsize,
@@ -106,6 +159,9 @@ pub struct SessionAdmissionStatus {
     pub waiting: usize,
     /// Requests held under overload.
     pub held: usize,
+    /// Bytes of request bodies the parked requests (waiting or held) hold
+    /// in memory.
+    pub buffered_body_bytes: usize,
     /// Requests past the gate (keyless ones included) whose response has
     /// sent no body byte yet.
     pub pre_first_byte_requests: usize,
@@ -114,10 +170,13 @@ pub struct SessionAdmissionStatus {
 
 impl SessionAdmission {
     /// The gate for `config`, or `None` when it is off (`max_active` 0).
-    /// `request_timeout_secs` bounds how long a held request waits.
+    /// `request_timeout_secs` bounds how long a held request waits; it and
+    /// `stream_body_stall_timeout_secs` bound a parked request's body read,
+    /// as they bound a buffered read elsewhere.
     pub fn from_config(
         config: &SessionAdmissionConfig,
         request_timeout_secs: u64,
+        stream_body_stall_timeout_secs: u64,
     ) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled() {
             return Ok(None);
@@ -132,6 +191,7 @@ impl SessionAdmission {
             queue_size: config.queue_size,
             overload_hold: config.overload_hold,
             expired_memory: EXPIRED_MEMORY,
+            max_group_members: MAX_GROUP_MEMBERS,
         });
         let admission = Arc::new(Self {
             core: Mutex::new(core),
@@ -140,6 +200,12 @@ impl SessionAdmission {
             queue_timeout: Duration::from_secs(config.queue_timeout_secs),
             hold_limit: Duration::from_secs(request_timeout_secs),
             retry_after: HeaderValue::from(config.retry_after_secs),
+            body_timeouts: RequestBodyTimeouts::new(
+                stream_body_stall_timeout_secs,
+                request_timeout_secs,
+            ),
+            max_buffered_body_bytes: config.max_buffered_body_bytes,
+            buffered_body_bytes: AtomicUsize::new(0),
             pre_first_byte: AtomicUsize::new(0),
         });
         admission.publish_now();
@@ -176,6 +242,7 @@ impl SessionAdmission {
             active_sessions: snapshot.active_sessions,
             waiting: snapshot.waiting,
             held: snapshot.held,
+            buffered_body_bytes: self.buffered_body_bytes.load(Ordering::Relaxed),
             pre_first_byte_requests: self.pre_first_byte.load(Ordering::Relaxed),
             overload_hold: core.overload_hold(),
         }
@@ -187,9 +254,12 @@ impl SessionAdmission {
         self.with_core(|core| core.set_max_active(max_active, Instant::now()));
     }
 
-    /// Expire the idle groups and hand their slots on.
+    /// Expire the idle groups and hand their slots on. The gauges kept
+    /// outside the state machine are published here too, so one left stale
+    /// by two racing updates is right again within a sweep.
     pub(crate) fn sweep(&self, now: Instant) {
         self.with_core(|core| core.sweep(now));
+        self.publish_counts();
     }
 
     /// Run `op` on the state machine, notify every parked request it
@@ -199,11 +269,20 @@ impl SessionAdmission {
         let (result, snapshot, counters) = {
             let mut core = self.core.lock();
             let result = op(&mut core);
-            for (notify, group) in core.take_ready() {
-                // A receiver gone without cancelling cannot happen (the
-                // waiter cancels under this lock before dropping it); if it
-                // did, its turn would be released by the idle timeout.
-                let _ = notify.send(group);
+            loop {
+                let ready = core.take_ready();
+                if ready.is_empty() {
+                    break;
+                }
+                for (notify, group) in ready {
+                    // A receiver gone without cancelling should not happen
+                    // (the waiter cancels under this lock before dropping
+                    // it). If it does, nobody will run the turn just counted:
+                    // give it back now, which may admit the next in line.
+                    if notify.send(group).is_err() {
+                        core.abandon(group, Instant::now());
+                    }
+                }
             }
             (result, core.snapshot(), core.counters())
         };
@@ -217,7 +296,15 @@ impl SessionAdmission {
             (core.snapshot(), core.counters())
         };
         publish(&snapshot, &counters);
+        self.publish_counts();
+    }
+
+    /// The gauges of the counts kept outside the state machine.
+    fn publish_counts(&self) {
         Metrics::set_session_admission_pre_first_byte(self.pre_first_byte.load(Ordering::Relaxed));
+        Metrics::set_session_admission_buffered_body_bytes(
+            self.buffered_body_bytes.load(Ordering::Relaxed),
+        );
     }
 
     /// A request goes past the gate: its turn (of `group`, or of none for a
@@ -230,6 +317,7 @@ impl SessionAdmission {
             admission: Arc::clone(self),
             group,
             before_first_byte: true,
+            failed: false,
         }
     }
 
@@ -277,6 +365,7 @@ impl SessionAdmission {
                 receiver: Some(receiver),
                 held: false,
                 done: false,
+                since: Instant::now(),
             }),
             (Arrival::Held(id), Some(receiver)) => Gate::Park(Parked {
                 admission: Arc::clone(self),
@@ -284,6 +373,7 @@ impl SessionAdmission {
                 receiver: Some(receiver),
                 held: true,
                 done: false,
+                since: Instant::now(),
             }),
             // A parked arrival always made its channel.
             (Arrival::Queued(_) | Arrival::Held(_), None) => Gate::Enter(self.start_request(None)),
@@ -314,9 +404,11 @@ fn publish(snapshot: &Snapshot, counters: &Counters) {
         expired: counters.expired,
         rejected_queue_full: counters.rejected_queue_full,
         rejected_queue_timeout: counters.rejected_queue_timeout,
+        rejected_buffer_full: counters.rejected_buffer_full,
         keyless: counters.keyless,
         held: counters.held,
         hold_forced: counters.hold_forced,
+        hold_buffer_forced: counters.hold_buffer_forced,
     });
 }
 
@@ -339,6 +431,8 @@ pub(crate) struct Turn {
     admission: Arc<SessionAdmission>,
     group: Option<GroupId>,
     before_first_byte: bool,
+    /// The response is not a success: the turn did not serve its group.
+    failed: bool,
 }
 
 impl Drop for Turn {
@@ -347,8 +441,14 @@ impl Drop for Turn {
             self.admission.first_byte_out();
         }
         if let Some(group) = self.group {
-            self.admission
-                .with_core(|core| core.end_turn(group, Instant::now()));
+            let failed = self.failed;
+            self.admission.with_core(|core| {
+                if failed {
+                    core.fail_turn(group, Instant::now());
+                } else {
+                    core.end_turn(group, Instant::now());
+                }
+            });
         }
     }
 }
@@ -374,12 +474,16 @@ struct Parked {
     receiver: Option<oneshot::Receiver<GroupId>>,
     held: bool,
     done: bool,
+    /// When it was parked.
+    since: Instant,
 }
 
 /// How a parked request's wait ended.
 enum Waited {
     Admitted(Turn),
     QueueTimeout,
+    /// A new conversation refused: the parked bodies reached their budget.
+    BufferFull,
 }
 
 impl Parked {
@@ -441,6 +545,136 @@ impl Parked {
         // Without a group the request runs outside the gate's count.
         Waited::Admitted(admission.start_request(outcome))
     }
+
+    /// The parked bodies reached their budget while this request read its
+    /// own ([`Core::over_budget`]): a new conversation is refused, a held
+    /// request runs now, one admitted meanwhile runs as admitted.
+    async fn over_budget(mut self) -> Waited {
+        let id = self.id;
+        match self
+            .admission
+            .with_core(|core| core.over_budget(id, Instant::now()))
+        {
+            Deadline::Rejected => {
+                self.done = true;
+                Waited::BufferFull
+            }
+            Deadline::Forced(group) => {
+                self.done = true;
+                Metrics::record_session_admission_hold_wait(self.since.elapsed());
+                Waited::Admitted(self.admission.start_request(Some(group)))
+            }
+            // Admitted already: its notification is in the channel.
+            Deadline::Granted | Deadline::StillHeld => self.wait().await,
+        }
+    }
+}
+
+/// The bytes of one parked request's body held in memory, counted against
+/// `max_buffered_body_bytes` until dropped.
+struct Buffered {
+    admission: Arc<SessionAdmission>,
+    bytes: usize,
+}
+
+impl Buffered {
+    /// Count `len` more bytes; `false`, with nothing counted, when they
+    /// would cross the budget.
+    fn add(&mut self, len: usize) -> bool {
+        let budget = self.admission.max_buffered_body_bytes;
+        let counted = self.admission.buffered_body_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |held| held.checked_add(len).filter(|total| *total <= budget),
+        );
+        match counted {
+            Ok(held) => {
+                self.bytes += len;
+                Metrics::set_session_admission_buffered_body_bytes(held + len);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for Buffered {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let held = self
+                .admission
+                .buffered_body_bytes
+                .fetch_sub(self.bytes, Ordering::Relaxed)
+                - self.bytes;
+            Metrics::set_session_admission_buffered_body_bytes(held);
+        }
+    }
+}
+
+/// A parked request's body, read before it waits.
+enum ParkedBody {
+    /// Read whole; its bytes count against the budget until the wait ends.
+    Complete(Bytes, Buffered),
+    /// The budget ran out: the chunks read, and the rest of the body unread.
+    OverBudget(Vec<Bytes>, Body),
+    /// The read failed: the answer to send.
+    Failed(Response),
+}
+
+/// Read a parked request's body into memory, under the body watchdog's two
+/// clocks (one wait on the client at most the stall timeout, the whole read
+/// at most the request timeout) and the parked bodies' budget.
+async fn read_parked_body(admission: &Arc<SessionAdmission>, mut body: Body) -> ParkedBody {
+    let timeouts = admission.body_timeouts;
+    let deadline = Instant::now() + timeouts.total();
+    let mut buffered = Buffered {
+        admission: Arc::clone(admission),
+        bytes: 0,
+    };
+    let mut chunks = Vec::new();
+    loop {
+        let wait_until = match timeouts.stall() {
+            Some(stall) => deadline.min(Instant::now() + stall),
+            None => deadline,
+        };
+        let frame = match tokio::time::timeout_at(wait_until, body.frame()).await {
+            Ok(frame) => frame,
+            Err(_) if Instant::now() >= deadline => {
+                return ParkedBody::Failed(body_timed_out_response(timeouts));
+            }
+            Err(_) => return ParkedBody::Failed(body_stalled_response(timeouts)),
+        };
+        match frame {
+            None => break,
+            Some(Ok(frame)) => {
+                // Trailers are dropped, as a buffered read drops them.
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                let counted = buffered.add(data.len());
+                chunks.push(data);
+                if !counted {
+                    return ParkedBody::OverBudget(chunks, body);
+                }
+            }
+            Some(Err(error)) if crossed_payload_limit(&error) => {
+                return ParkedBody::Failed(request_body_too_large_response());
+            }
+            Some(Err(error)) => {
+                warn!(%error, "Parked request's body could not be read; ending the request");
+                return ParkedBody::Failed(create_error(
+                    StatusCode::BAD_REQUEST,
+                    "request_body_read_failed",
+                    "The request body could not be read",
+                ));
+            }
+        }
+    }
+    let bytes = match chunks.len() {
+        1 => chunks.pop().unwrap_or_default(),
+        _ => Bytes::from(chunks.concat()),
+    };
+    ParkedBody::Complete(bytes, buffered)
 }
 
 impl Drop for Parked {
@@ -507,6 +741,11 @@ where
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
+        if !is_turn(&request) {
+            return SessionAdmissionFuture::Bypass {
+                inner: self.inner.call(request),
+            };
+        }
         match self.admission.arrive(request.headers()) {
             Gate::Enter(turn) => SessionAdmissionFuture::Admitted {
                 inner: self.inner.call(request),
@@ -529,6 +768,12 @@ where
     }
 }
 
+/// Whether `request` carries a conversation turn: a POST to one of
+/// [`TURN_PATHS`].
+fn is_turn(request: &Request<Body>) -> bool {
+    request.method() == Method::POST && TURN_PATHS.contains(&request.uri().path())
+}
+
 /// The wait of a parked request, then the route, or the refusal.
 async fn run_after_wait<S>(
     mut route: S,
@@ -540,41 +785,29 @@ where
 {
     let admission = Arc::clone(&parked.admission);
     // Read the body before the wait (see the module docs). The edge's
-    // payload limit still bounds its size, and the hold limit (the request
-    // timeout) bounds the read, as the body watchdog bounds a buffered read.
-    // An early return drops `parked`, which takes it out of the queue or the
-    // holds.
+    // payload limit still bounds its size. An early return drops `parked`,
+    // which takes it out of the queue or the holds.
     let (parts, body) = request.into_parts();
-    let read = tokio::time::timeout(admission.hold_limit, axum::body::to_bytes(body, usize::MAX));
-    let bytes = match read.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) if crossed_payload_limit(&error) => {
-            return Ok(request_body_too_large_response());
+    let (body, waited) = match read_parked_body(&admission, body).await {
+        ParkedBody::Complete(bytes, buffered) => {
+            let waited = parked.wait().await;
+            // The body leaves the budget as the wait ends.
+            drop(buffered);
+            (Body::from(bytes), waited)
         }
-        Ok(Err(error)) => {
-            warn!(%error, "Parked request's body could not be read; ending the request");
-            return Ok(create_error(
-                StatusCode::BAD_REQUEST,
-                "request_body_read_failed",
-                "The request body could not be read",
-            ));
-        }
-        Err(_) => {
-            let timeout_secs = admission.hold_limit.as_secs();
-            warn!(
-                timeout_secs,
-                "Parked request's body still incomplete at the request timeout; ending the request"
+        ParkedBody::OverBudget(read, rest) => {
+            // What was read goes on ahead of the rest, still unread.
+            let body = Body::from_stream(
+                stream::iter(read.into_iter().map(Ok::<_, axum::Error>))
+                    .chain(rest.into_data_stream()),
             );
-            return Ok(create_error(
-                StatusCode::REQUEST_TIMEOUT,
-                REQUEST_BODY_TIMEOUT,
-                format!("Request body was not complete after {timeout_secs} seconds"),
-            ));
+            (body, parked.over_budget().await)
         }
+        ParkedBody::Failed(response) => return Ok(response),
     };
-    let mut request = Request::from_parts(parts, Body::from(bytes));
-    match parked.wait().await {
+    match waited {
         Waited::Admitted(turn) => {
+            let mut request = Request::from_parts(parts, body);
             // The bound ahead of worker selection counts from here.
             restamp_accepted_at(request.extensions_mut());
             let Ok(mut response) = route.call(request).await;
@@ -588,22 +821,34 @@ where
                 "timed out waiting for a conversation slot",
             ))
         }
+        Waited::BufferFull => {
+            warn!(
+                "Request bodies buffered at session admission reached their budget, returning 429"
+            );
+            Ok(admission.shed(
+                "session_admission_buffer_full",
+                "too many request bodies are buffered by requests waiting for admission",
+            ))
+        }
     }
 }
 
-/// The turn on the response: held until the body ends or is dropped.
-fn hand_turn(response: &mut Response, turn: Turn) {
+/// The turn on the response: held until the body ends or is dropped. A
+/// response that is not a success marks the turn failed.
+fn hand_turn(response: &mut Response, mut turn: Turn) {
+    turn.failed = !response.status().is_success();
     BodyDuties::hand(response, |duties| {
         duties.session = Some(Box::new(turn));
     });
 }
 
 pin_project! {
-    /// The gate's future: the route's own future when the request runs at
-    /// once (keyless included), the boxed wait when it is parked, the
-    /// refusal when it is shed.
+    /// The gate's future: the route's own future when the request is not a
+    /// turn (untouched) or runs at once (keyless included), the boxed wait
+    /// when it is parked, the refusal when it is shed.
     #[project = SessionAdmissionProj]
     pub enum SessionAdmissionFuture<F> {
+        Bypass { #[pin] inner: F },
         Admitted { #[pin] inner: F, turn: Option<Turn> },
         Parked { #[pin] inner: BoxFuture<'static, Result<Response, Infallible>> },
         Shed { response: Option<Response> },
@@ -618,6 +863,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.project() {
+            SessionAdmissionProj::Bypass { inner } => inner.poll(cx),
             SessionAdmissionProj::Admitted { inner, turn } => {
                 let Ok(mut response) = ready!(inner.poll(cx));
                 if let Some(turn) = turn.take() {

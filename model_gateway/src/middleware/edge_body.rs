@@ -18,9 +18,12 @@
 //! layers that keep them. A layer between a producer and the edge that
 //! builds the response again from scratch (the WASM middleware's reject and
 //! modify phases do, with `Response::builder()`) drops the duties handed so
-//! far with the old response: the permit and the keep-alive end there, as
-//! their in-body wrappers did when such a layer drained the old body, and
-//! the span closes with the head (`BodyDuties`' drop). A layer that
+//! far with the old response: the permit, the conversation gate's turn and
+//! the keep-alive end there, as their in-body wrappers did when such a layer
+//! drained the old body, and the span closes with the head (`BodyDuties`'
+//! drop). Behind a WASM `OnResponse` module that rebuilds the response, the
+//! request-level permit and the conversation turn are therefore released at
+//! the response head, not at the body's end. A layer that
 //! replaces the body but keeps the parts (the Messages error envelope) keeps
 //! them.
 //!
@@ -72,8 +75,10 @@ pub(crate) struct BodyDuties {
     /// The admission permit: the token bucket's or the priority scheduler's.
     pub(crate) permit: Option<Box<dyn Permit>>,
     /// The conversation gate's running turn (`session_admission`): released
-    /// with the body, as the permit is; told of the handler's first data
-    /// frame (a keep-alive frame does not count) and never refuses it.
+    /// with the body, as the permit is (at the response head behind a layer
+    /// that rebuilds the response, see the module docs); told of the
+    /// handler's first data frame (a keep-alive frame does not count) and
+    /// never refuses it.
     pub(crate) session: Option<Box<dyn Permit>>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,

@@ -477,6 +477,10 @@ class Router:
             past the bound while more groups than it are active. Default: False
         session_admission_retry_after_secs: Retry-After seconds on the gate's 429s.
             Default: 2
+        session_admission_max_buffered_body_bytes: Most bytes the bodies of the
+            parked requests (new conversations waiting, requests held) hold in
+            memory together; past it a new conversation gets a 429 and a held
+            request runs at once. Default: 2147483648 (2 GiB)
         cors_allowed_origins: Exact origins a browser may call the gateway from, or
             ['*'] alone for any origin. An empty list sends no CORS headers (no
             cross-origin allowance). Default: []

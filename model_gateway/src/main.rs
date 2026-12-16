@@ -1348,6 +1348,17 @@ struct ServingArgs {
     #[arg(long, default_value_t = 2, help_heading = "Session Admission")]
     session_admission_retry_after_secs: u64,
 
+    /// Most bytes the request bodies of the parked requests (new
+    /// conversations waiting, requests held) hold in memory together. Past
+    /// it a new conversation gets a 429 with Retry-After and a held request
+    /// runs at once (default 2 GiB)
+    #[arg(
+        long,
+        default_value_t = 2_147_483_648,
+        help_heading = "Session Admission"
+    )]
+    session_admission_max_buffered_body_bytes: usize,
+
     // ==================== Priority Scheduler ====================
     /// Enable the priority-aware admission scheduler. When unset (default),
     /// the legacy concurrency-limit middleware stays wired.

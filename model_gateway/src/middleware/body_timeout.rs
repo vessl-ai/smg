@@ -70,14 +70,61 @@ pub struct RequestBodyTimeouts {
 
 impl RequestBodyTimeouts {
     pub fn from_config(config: &RouterConfig) -> Self {
+        Self::new(
+            config.stream_body_stall_timeout_secs,
+            config.request_timeout_secs,
+        )
+    }
+
+    /// The two clocks from their settings: a stall timeout of 0 disables the
+    /// stall watchdog.
+    pub(crate) fn new(stall_secs: u64, total_secs: u64) -> Self {
         Self {
-            stall: match config.stream_body_stall_timeout_secs {
+            stall: match stall_secs {
                 0 => None,
                 secs => Some(Duration::from_secs(secs)),
             },
-            total: Duration::from_secs(config.request_timeout_secs),
+            total: Duration::from_secs(total_secs),
         }
     }
+
+    /// Longest single wait on the client; `None` when the stall watchdog is off.
+    pub(super) fn stall(&self) -> Option<Duration> {
+        self.stall
+    }
+
+    /// Longest read overall.
+    pub(super) fn total(&self) -> Duration {
+        self.total
+    }
+}
+
+/// The 408 of a body whose client made no progress for the stall timeout.
+pub(super) fn body_stalled_response(timeouts: RequestBodyTimeouts) -> Response {
+    let timeout_secs = timeouts.stall.map_or(0, |stall| stall.as_secs());
+    warn!(
+        timeout_secs,
+        "Request body stalled waiting on the client; ending the request"
+    );
+    create_error(
+        StatusCode::REQUEST_TIMEOUT,
+        REQUEST_BODY_STALLED,
+        format!("No request body bytes arrived from the client for {timeout_secs} seconds"),
+    )
+}
+
+/// The 408 of a body still incomplete at the request timeout.
+pub(super) fn body_timed_out_response(timeouts: RequestBodyTimeouts) -> Response {
+    let timeout_secs = timeouts.total.as_secs();
+    warn!(
+        timeout_secs,
+        "Request body still incomplete at the request timeout; ending the request"
+    );
+    create_error(
+        StatusCode::REQUEST_TIMEOUT,
+        REQUEST_BODY_TIMEOUT,
+        format!("Request body was not complete after {timeout_secs} seconds"),
+    )
 }
 
 /// `request` with its body under the two clocks, and the flag the read's end
@@ -97,30 +144,8 @@ fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body
 /// inner service's own, or the 408 / 413 the read's end calls for.
 fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response) -> Response {
     match outcome.load(Ordering::Acquire) {
-        STALLED => {
-            let timeout_secs = timeouts.stall.map_or(0, |stall| stall.as_secs());
-            warn!(
-                timeout_secs,
-                "Request body stalled waiting on the client; ending the request"
-            );
-            create_error(
-                StatusCode::REQUEST_TIMEOUT,
-                REQUEST_BODY_STALLED,
-                format!("No request body bytes arrived from the client for {timeout_secs} seconds"),
-            )
-        }
-        TIMED_OUT => {
-            let timeout_secs = timeouts.total.as_secs();
-            warn!(
-                timeout_secs,
-                "Request body still incomplete at the request timeout; ending the request"
-            );
-            create_error(
-                StatusCode::REQUEST_TIMEOUT,
-                REQUEST_BODY_TIMEOUT,
-                format!("Request body was not complete after {timeout_secs} seconds"),
-            )
-        }
+        STALLED => body_stalled_response(timeouts),
+        TIMED_OUT => body_timed_out_response(timeouts),
         TOO_LARGE => request_body_too_large_response(),
         _ => response,
     }

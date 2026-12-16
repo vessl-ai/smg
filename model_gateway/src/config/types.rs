@@ -722,6 +722,10 @@ pub struct SessionAdmissionConfig {
     pub overload_hold: bool,
     /// The `Retry-After` seconds on the gate's 429s.
     pub retry_after_secs: u64,
+    /// Most bytes the bodies of the parked requests (new conversations
+    /// waiting, requests held) hold in memory together. Past it a new
+    /// conversation gets a 429 and a held request runs at once.
+    pub max_buffered_body_bytes: usize,
 }
 
 impl Default for SessionAdmissionConfig {
@@ -735,6 +739,7 @@ impl Default for SessionAdmissionConfig {
             queue_size: 4096,
             overload_hold: false,
             retry_after_secs: 2,
+            max_buffered_body_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }
