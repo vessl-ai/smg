@@ -93,6 +93,10 @@ async fn admin(app: axum::Router, method: &str, body: Option<Value>) -> (StatusC
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test infrastructure: every spawned task is awaited or aborted before the test ends"
+)]
 async fn a_third_conversation_waits_until_the_first_expires() {
     let ctx = AppTestContext::new_with_config(gated_config(), vec![mock(19190)]).await;
     let app = ctx.create_app();
