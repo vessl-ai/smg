@@ -2076,7 +2076,7 @@ mod tests {
     /// forced FIFO when it turns into a hold, and runs at once when the
     /// forced cap has room, counted as forced.
     #[test]
-    fn a_queued_request_past_its_hold_limit_runs_at_once_when_it_turns_into_a_hold() {
+    fn a_queued_request_past_its_hold_limit_enters_the_forced_fifo_when_it_turns_into_a_hold() {
         let mut core = overload_core(2);
         let t0 = Instant::now();
         enter(core.arrive(Some("a"), None, t0, || "a"));
@@ -2110,6 +2110,74 @@ mod tests {
         let counters = core.counters();
         assert_eq!((counters.held, counters.hold_forced), (1, 1));
         assert_eq!(core.groups[&b].inflight, 2);
+    }
+
+    /// The same request, the forced cap full when it turns into a hold: it
+    /// stays in the forced FIFO, a later hold-limit deadline leaves it held,
+    /// and at its request timeout it runs past the cap, taking no place
+    /// under it; its group then has a request running, so the group's other
+    /// hold runs too.
+    #[test]
+    fn a_queued_request_past_its_hold_limit_waits_in_a_full_forced_fifo() {
+        let mut core = overload_core(3);
+        let t0 = Instant::now();
+        enter(core.arrive(Some("a"), None, t0, || "a"));
+        let b = enter(core.arrive(Some("b"), None, t0, || "b"));
+        core.end_turn(b, t0);
+        let c = enter(core.arrive(Some("c"), None, t0, || "c"));
+        core.end_turn(c, t0);
+        core.set_max_active(1, t0);
+        assert_eq!(core.snapshot().max_forced_running, 1);
+        // A hold of "c" reaches its hold limit and fills the forced cap.
+        let y = held(core.arrive(Some("c"), None, t0, || "y"));
+        assert_eq!(core.deadline(y, false, true, false, t0), Deadline::Granted);
+        assert_eq!(ready_labels(&mut core), vec!["y"]);
+        assert_eq!(core.snapshot().forced_running, 1);
+        let Arrival::Queued(x) = core.arrive(Some("x"), Some("p"), t0, || "x") else {
+            panic!("expected Queued");
+        };
+        assert_eq!(
+            core.deadline(x, false, true, false, t0),
+            Deadline::StillQueued
+        );
+        // "p" joins "b"'s group, past the bound and with nothing running: it
+        // is held, and "x" rides along into the forced FIFO, where it waits.
+        let p = held(core.arrive(Some("p"), Some("b"), t0, || "p"));
+        assert!(core.take_ready().is_empty());
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.waiting,
+                snapshot.held,
+                snapshot.forced_waiting,
+                snapshot.forced_running
+            ),
+            (0, 2, 1, 1)
+        );
+        assert_hold_index(&core);
+        assert_eq!(
+            core.deadline(x, false, true, false, t0),
+            Deadline::StillHeld
+        );
+        assert_eq!(
+            core.deadline(p, false, false, false, t0),
+            Deadline::StillHeld
+        );
+        assert_eq!(core.deadline(x, false, true, true, t0), Deadline::Forced(b));
+        assert_eq!(ready_labels(&mut core), vec!["p"]);
+        let counters = core.counters();
+        assert_eq!((counters.hold_forced, counters.hold_timeout_forced), (1, 1));
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.held,
+                snapshot.forced_waiting,
+                snapshot.forced_running
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(core.groups[&b].inflight, 2);
+        assert_hold_index(&core);
     }
 
     /// A held request whose client leaves takes a group that never served a
