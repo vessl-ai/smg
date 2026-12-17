@@ -730,8 +730,10 @@ pub struct SessionAdmissionConfig {
     /// `request_timeout_secs`); then it enters the forced FIFO, which lets
     /// it run even though its group still ranks past the bound, under
     /// `max_forced_running`; one whose body is still arriving runs at once
-    /// instead, taking a forced place even past that cap. Keep it below the
-    /// clients' own request timeout.
+    /// instead, taking a forced place even past that cap. A held request
+    /// can wait up to `request_timeout_secs` in all (the hold limit, then
+    /// the forced FIFO), so keep the request timeout below the clients' own
+    /// timeout, or the forced cap large enough for the forced turns to drain.
     pub hold_timeout_secs: u64,
     /// Most turns let through from the forced FIFO (held requests past the
     /// hold limit) running at once; each forced turn that ends lets the

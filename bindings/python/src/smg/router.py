@@ -479,7 +479,10 @@ class Router:
             rank (capped by request_timeout_secs) before it enters the forced FIFO
             and runs anyway, under session_admission_max_forced_running (one whose
             body is still arriving runs at once instead, taking a forced place
-            even past that cap); keep it below the clients' request timeout.
+            even past that cap). A held request can wait up to
+            request_timeout_secs in all (the hold limit, then the forced FIFO), so
+            keep the request timeout below the clients' own timeout, or the forced
+            cap large enough for the forced turns to drain.
             Default: 300
         session_admission_max_forced_running: Most held requests let through at
             the hold limit running at once (the forced FIFO lets the next through,

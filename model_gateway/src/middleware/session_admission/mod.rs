@@ -70,9 +70,12 @@
 //! request waits at most the request timeout from its arrival in all, and
 //! the cap only holds back what reaches the hold limit before the request
 //! timeout (a hold timeout at or past the request timeout leaves no time
-//! for the cap). Set the hold timeout below the clients' own request
-//! timeout, or a held turn outlives its client and the hold becomes a
-//! failure. The queue timeout, the hold limit and the request timeout
+//! for the cap). So a held turn outlives a client whose own timeout is
+//! below the request timeout whenever the forced FIFO is long: for a hold
+//! never to become a failure, keep the request timeout below the clients'
+//! own timeout, or the forced cap large enough for the forced turns to
+//! drain in time (a hold timeout below the clients' timeout is not enough
+//! by itself). The queue timeout, the hold limit and the request timeout
 //! count from the request's arrival, so the time its body took to arrive
 //! is part of its wait. A queued request that turns into a hold (its key or
 //! parent joins a group past the bound) is bounded by the same hold limit

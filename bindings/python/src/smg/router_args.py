@@ -2421,7 +2421,10 @@ class RouterArgs:
                 " though its group still ranks past the bound, under"
                 " --session-admission-max-forced-running (a hold is never a refusal). One"
                 " whose body is still arriving then runs at once instead, taking a forced"
-                " place even past that cap. Set it below the clients' own request timeout."
+                " place even past that cap. A held request can wait up to --request-timeout-secs"
+                " in all (the hold limit, then the forced FIFO), so keep the request timeout"
+                " below the clients' own timeout, or the forced cap large enough for the forced"
+                " turns to drain."
             ),
         )
         session_admission_group.add_argument(
