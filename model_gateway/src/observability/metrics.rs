@@ -920,7 +920,11 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_session_admission_forced_running",
-        "Conversation-level admission: turns let through from the forced FIFO whose turn has not ended (at most the forced cap, unless the cap fell meanwhile)"
+        "Conversation-level admission: forced turns not ended yet, let through from the forced FIFO or at the hold limit with their body still being read (at most smg_session_admission_max_forced_running, unless the cap fell meanwhile or such a body read took a turn past it)"
+    );
+    describe_gauge!(
+        "smg_session_admission_max_forced_running",
+        "Conversation-level admission: the forced cap in force, the most forced turns the forced FIFO lets run at once (set, or max(1, ceil(max_active / 10)) following the bound)"
     );
     describe_gauge!(
         "smg_session_admission_buffered_body_bytes",
@@ -960,7 +964,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_hold_forced_total",
-        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: reached the hold limit, then let through from the forced FIFO under the forced cap; request_timeout: waited the request timeout, let through past the forced cap; buffer_full: the parked bodies reached their budget)"
+        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: reached the hold limit, then let through from the forced FIFO under the forced cap, or at once past it with its body still being read; request_timeout: waited the request timeout, let through past the forced cap; buffer_full: the parked bodies reached their budget)"
     );
     describe_histogram!(
         "smg_session_admission_queue_wait_duration_seconds",
@@ -2247,6 +2251,10 @@ impl Metrics {
 
     /// The conversation gate's state (`middleware::session_admission`),
     /// published by its once-a-second sweep.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one value per gauge, named one by one as the gauges are"
+    )]
     pub fn set_session_admission_gauges(
         max_active: usize,
         active_groups: usize,
@@ -2255,6 +2263,7 @@ impl Metrics {
         held: usize,
         forced_waiting: usize,
         forced_running: usize,
+        max_forced_running: usize,
     ) {
         gauge!("smg_session_admission_max_active").set(max_active as f64);
         gauge!("smg_session_admission_active_groups").set(active_groups as f64);
@@ -2263,6 +2272,7 @@ impl Metrics {
         gauge!("smg_session_admission_held").set(held as f64);
         gauge!("smg_session_admission_forced_waiting").set(forced_waiting as f64);
         gauge!("smg_session_admission_forced_running").set(forced_running as f64);
+        gauge!("smg_session_admission_max_forced_running").set(max_forced_running as f64);
     }
 
     /// Requests past the conversation gate whose response has sent no body

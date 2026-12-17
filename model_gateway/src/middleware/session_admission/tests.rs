@@ -443,8 +443,11 @@ async fn overload_hold_runs_the_subagent_of_a_running_turn_past_the_bound() {
     assert_eq!(held.await.unwrap(), StatusCode::OK);
 }
 
+/// A request timeout below the hold timeout is the hold limit: the held
+/// turn reaches it, enters the forced FIFO and runs there as a forced turn
+/// (the cap has room), not through the request-timeout pass past the cap.
 #[tokio::test(start_paused = true)]
-async fn a_held_request_runs_after_the_request_timeout_instead_of_failing() {
+async fn a_held_request_runs_as_a_forced_turn_at_a_hold_limit_equal_to_the_request_timeout() {
     let mut config = config(2);
     config.overload_hold = true;
     // The hold limit is the request timeout: 3 s here.
@@ -458,7 +461,8 @@ async fn a_held_request_runs_after_the_request_timeout_instead_of_failing() {
     // Paused time runs ahead to the hold limit; the turn is let through.
     assert_eq!(send(&app, Some("b"), None).await, StatusCode::OK);
     assert_eq!(admission.status().held, 0);
-    assert_eq!(admission.core.lock().counters().hold_forced, 1);
+    let counters = admission.core.lock().counters();
+    assert_eq!((counters.hold_forced, counters.hold_timeout_forced), (1, 0));
 }
 
 #[tokio::test]
@@ -1532,4 +1536,61 @@ async fn a_forced_grant_that_never_runs_frees_its_place_under_the_cap() {
         (status.held, status.forced_waiting, status.forced_running),
         (0, 0, 0)
     );
+}
+
+/// A held request whose body is still arriving at its hold limit does not
+/// wait in the forced FIFO with its body half read: it runs at once even
+/// with the forced cap full, taking a forced place past the cap, and its
+/// chunks stay charged to the body budget until it runs.
+#[tokio::test(start_paused = true)]
+async fn a_slow_body_at_the_hold_limit_runs_at_once_past_a_full_forced_cap() {
+    let (admission, app) = forced_gate(&["a", "b", "c"], Some(1), 1800).await;
+    // "b" reaches the hold limit and takes the only place under the cap.
+    let b = hanging(&app, "b");
+    wait_until(&admission, |status| status.held == 1).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    wait_until(&admission, |status| {
+        status.held == 0 && status.forced_running == 1
+    })
+    .await;
+    // "c" is held, its body arriving over 6 s, past its 3 s hold limit.
+    let (body_tx, request) = channel_request("c");
+    let c = tokio::spawn(app.clone().oneshot(request));
+    let feed = tokio::spawn(feed_slowly(body_tx, 6));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let status = admission.status();
+    assert_eq!((status.held, status.forced_running), (1, 1));
+    assert!(
+        status.buffered_body_bytes > 0,
+        "the chunks read so far are charged to the budget"
+    );
+    // Past its hold limit it runs, a second forced turn over the cap of 1,
+    // while the rest of its body is still arriving; its charge is released.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let status = admission.status();
+    assert_eq!(
+        (
+            status.held,
+            status.forced_waiting,
+            status.forced_running,
+            status.max_forced_running,
+            status.buffered_body_bytes
+        ),
+        (0, 0, 2, 1, 0)
+    );
+    assert!(!feed.is_finished());
+    let response = c.await.unwrap().unwrap();
+    assert_eq!(
+        status_and_length(response).await,
+        (StatusCode::OK, CHUNK * 6)
+    );
+    feed.await.unwrap();
+    let counters = admission.core.lock().counters();
+    assert_eq!((counters.hold_forced, counters.hold_timeout_forced), (2, 0));
+    // "c"'s turn ended and gave its forced place back; "b"'s still runs.
+    wait_until(&admission, |status| status.forced_running == 1).await;
+    b.abort();
+    let _ = b.await;
+    wait_until(&admission, |status| status.forced_running == 0).await;
+    assert_eq!(admission.status().buffered_body_bytes, 0);
 }

@@ -30,9 +30,10 @@
 //! are behind the trusted front proxy (below), so a client that trickles its
 //! body to hold a queue place is outside what this layer defends against. A
 //! request held at its arrival whose read reaches the hold limit below is not
-//! refused: it runs with what was read followed by the rest of its body,
-//! unread, which the route's own body watchdog then bounds. The bodies of all
-//! parked requests together are bounded by `max_buffered_body_bytes`: past
+//! refused: it runs at once (as a forced turn, below) with what was read
+//! followed by the rest of its body, unread, which the route's own body
+//! watchdog then bounds. The bodies of all parked requests together are
+//! bounded by `max_buffered_body_bytes`: past
 //! it, a new conversation gets a 429 `session_admission_buffer_full` and a
 //! held request runs at once (a hold is never a refusal). Each chunk kept is
 //! charged its data plus a fixed overhead ([`PARKED_CHUNK_OVERHEAD`]), so a
@@ -79,8 +80,14 @@
 //! timeout, a 408 past either), not the hold limit, so a slow upload of
 //! such a request can outlast its hold limit and then enters the forced
 //! FIFO as soon as the read ends. A request held at its arrival whose read
-//! reaches the hold limit enters the forced FIFO with the rest of its body
-//! unread. The number of held requests has no bound of its own (holds are
+//! reaches the hold limit does not enter the forced FIFO: it runs at once,
+//! as the body budget lets a hold run, and for the same reason (what was
+//! read would wait in memory and the rest unread, stalling the client's
+//! upload). It still counts as let through at the hold limit, and its turn
+//! takes a place under the forced cap while it runs, so later turns of the
+//! forced FIFO wait for it; `forced_running` may then exceed the cap for a
+//! while. The chunks it read stay charged to the body budget until it
+//! runs. The number of held requests has no bound of its own (holds are
 //! not queued; only their bodies are bounded, by the budget): each is a
 //! turn of an admitted conversation, and the conversations come from the
 //! trusted front proxy (below).
@@ -235,7 +242,8 @@ pub struct SessionAdmission {
     /// timeout and the request timeout, as for a request that enters at once.
     queued_body_timeouts: RequestBodyTimeouts,
     /// The clocks of a held request's body read: the stall timeout and the
-    /// hold limit (where the request runs with the rest of its body unread).
+    /// hold limit (where the request runs at once, as a forced turn, with
+    /// the rest of its body unread).
     held_body_timeouts: RequestBodyTimeouts,
     /// Most bytes the parked requests' bodies hold in memory together, each
     /// chunk charged its data plus [`PARKED_CHUNK_OVERHEAD`].
@@ -293,7 +301,8 @@ impl SessionAdmission {
     /// request's body read is bounded by `stream_body_stall_timeout_secs`
     /// per wait on the client and, overall, by `request_timeout_secs` for a
     /// queued new conversation; a held request's read ends at the hold
-    /// limit, where it runs with the rest of its body unread.
+    /// limit, where it runs at once, as a forced turn past the forced cap if
+    /// need be, with the rest of its body unread.
     pub fn from_config(
         config: &SessionAdmissionConfig,
         request_timeout_secs: u64,
@@ -445,6 +454,7 @@ impl SessionAdmission {
             snapshot.held,
             snapshot.forced_waiting,
             snapshot.forced_running,
+            snapshot.max_forced_running,
         );
         Metrics::set_session_admission_pre_first_byte(self.pre_first_byte.load(Ordering::Relaxed));
         Metrics::set_session_admission_buffered_body_bytes(
@@ -476,7 +486,8 @@ impl SessionAdmission {
     /// request without a key) counts as before its first byte until the
     /// response's first body frame, and as failed until its response head
     /// is handed on ([`hand_turn`]). A `forced` turn (let through from the
-    /// forced FIFO) holds its place under the forced cap until it ends.
+    /// forced FIFO, or at the hold limit with its body still being read)
+    /// holds its place under the forced cap until it ends.
     fn start_request(self: &Arc<Self>, group: Option<GroupId>, forced: bool) -> Turn {
         self.pre_first_byte.fetch_add(1, Ordering::Relaxed);
         Turn {
@@ -621,8 +632,9 @@ enum Gate {
 pub(crate) struct Turn {
     admission: Arc<SessionAdmission>,
     group: Option<GroupId>,
-    /// Let through from the forced FIFO: its end frees a place under the
-    /// forced cap.
+    /// A forced turn (let through from the forced FIFO, or at the hold
+    /// limit with its body still being read): its end frees a place under
+    /// the forced cap.
     forced: bool,
     before_first_byte: bool,
     /// The turn did not serve its group: set until the response head is
@@ -842,6 +854,25 @@ impl Parked {
             Deadline::Granted | Deadline::StillQueued | Deadline::StillHeld => self.wait().await,
         }
     }
+
+    /// A held request's hold limit passed while it read its own body
+    /// ([`Core::hold_limit_mid_body`]): it runs now as a forced turn, past
+    /// the forced cap if need be; one admitted meanwhile runs as admitted.
+    async fn hold_limit_mid_body(mut self) -> Waited {
+        let id = self.id;
+        match self
+            .admission
+            .with_core(|core| core.hold_limit_mid_body(id, Instant::now()))
+        {
+            Some(group) => {
+                self.done = true;
+                Metrics::record_session_admission_hold_wait(self.since.elapsed());
+                Waited::Admitted(self.admission.start_request(Some(group), true))
+            }
+            // Admitted already: its notification is in the channel.
+            None => self.wait().await,
+        }
+    }
 }
 
 /// The bytes of one parked request's body held in memory, counted against
@@ -888,9 +919,10 @@ enum ParkedBody {
     Complete(Body, Buffered),
     /// The budget ran out: the chunks read, and the rest of the body unread.
     OverBudget(Vec<Bytes>, Body),
-    /// A held request's read reached its hold limit: the chunks read, and
-    /// the rest of the body unread.
-    HoldLimit(Vec<Bytes>, Body),
+    /// A held request's read reached its hold limit: the chunks read (their
+    /// bytes count against the budget until the request runs), and the rest
+    /// of the body unread.
+    HoldLimit(Vec<Bytes>, Body, Buffered),
     /// The read failed: the answer to send.
     Failed(Response),
 }
@@ -946,7 +978,7 @@ async fn read_parked_body(
         let frame = match tokio::time::timeout_at(wait_until, body.frame()).await {
             Ok(frame) => frame,
             Err(_) if Instant::now() >= deadline && held => {
-                return ParkedBody::HoldLimit(chunks, body);
+                return ParkedBody::HoldLimit(chunks, body, buffered);
             }
             Err(_) if Instant::now() >= deadline => {
                 return ParkedBody::Failed(body_timed_out_response(timeouts));
@@ -1144,7 +1176,7 @@ where
     // which takes it out of the queue or the holds. A queued new
     // conversation's read is bounded as if it had entered at once (the
     // request timeout), a request held at its arrival by its hold limit,
-    // where it runs. A queued request that turns into a hold during the
+    // where it runs at once. A queued request that turns into a hold during the
     // read keeps the queued bound until the read ends; its hold limit
     // applies from the wait (see the module docs).
     let (parts, body) = request.into_parts();
@@ -1166,9 +1198,15 @@ where
             ParkedBody::OverBudget(read, rest) => {
                 (read_then_rest(read, rest), parked.over_budget().await)
             }
-            // Its hold limit has passed: the wait puts it in the forced FIFO
-            // at once (or runs it as admitted if a grant came during the read).
-            ParkedBody::HoldLimit(read, rest) => (read_then_rest(read, rest), parked.wait().await),
+            // Its hold limit has passed with its body still arriving: it runs
+            // at once as a forced turn (or as admitted if a grant came during
+            // the read), not in the forced FIFO; what was read leaves the
+            // budget as it runs.
+            ParkedBody::HoldLimit(read, rest, buffered) => {
+                let waited = parked.hold_limit_mid_body().await;
+                drop(buffered);
+                (read_then_rest(read, rest), waited)
+            }
             ParkedBody::Failed(response) => return Ok(response),
         };
     match waited {

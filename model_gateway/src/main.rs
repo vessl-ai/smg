@@ -1354,7 +1354,9 @@ struct ServingArgs {
     /// --request-timeout-secs); then it enters the forced FIFO and runs even
     /// though its group still ranks past the bound, under
     /// --session-admission-max-forced-running (a hold is never a refusal).
-    /// Set it below the clients' own request timeout
+    /// One whose body is still arriving then runs at once instead, taking a
+    /// forced place even past that cap. Set it below the clients' own
+    /// request timeout
     #[arg(long, default_value_t = 300, help_heading = "Session Admission")]
     session_admission_hold_timeout_secs: u64,
 
@@ -1363,9 +1365,11 @@ struct ServingArgs {
     /// next through. Holds of one overload reach the limit together, and let
     /// through at once they would overload the saturated engine again. A
     /// request waits there at most --request-timeout-secs from its arrival,
-    /// then runs past the cap. Unset (default): max(1, ceil(K / 10)) for the
-    /// current --session-admission-max-active K, following run-time changes;
-    /// when set, at least 1
+    /// then runs past the cap. A held request whose body is still arriving
+    /// at the hold limit runs at once and counts as one of them, so they may
+    /// exceed the cap for a while. Unset (default): max(1, ceil(K / 10)) for
+    /// the current --session-admission-max-active K, following run-time
+    /// changes; when set, at least 1
     #[arg(long, help_heading = "Session Admission")]
     session_admission_max_forced_running: Option<usize>,
 

@@ -27,7 +27,11 @@
 //! leaves it as any hold leaves: released when its group ranks within the
 //! limit or has a request running (not counted against the cap), cancelled,
 //! let through by the body budget, or let through past the cap once the
-//! caller says its request timeout passed (see [`Core::deadline`]).
+//! caller says its request timeout passed (see [`Core::deadline`]). A held
+//! request whose body is still being read at its hold limit does not enter
+//! the forced FIFO: it runs at once as a forced turn, taking a place under
+//! the forced cap even when the cap is full (see
+//! [`Core::hold_limit_mid_body`]).
 //!
 //! A group has at most `max_group_members` members: a child past that is a
 //! conversation of its own (it takes a slot, or waits for one). A group that
@@ -94,7 +98,8 @@ pub(crate) struct Counters {
     pub held: u64,
     /// Held requests let through from the forced FIFO, which they entered
     /// at the hold limit (with a queued request that turns into a hold past
-    /// it), under the forced cap.
+    /// it), under the forced cap; and held requests let through at once at
+    /// the hold limit with their body still being read, over the cap.
     pub hold_forced: u64,
     /// Held requests let through past the forced cap because their request
     /// timeout passed while they waited (a hold is never a refusal).
@@ -115,7 +120,9 @@ pub(crate) struct Snapshot {
     pub held: usize,
     /// Held requests past their hold limit, waiting in the forced FIFO.
     pub forced_waiting: usize,
-    /// Turns let through from the forced FIFO and not ended yet.
+    /// Forced turns not ended yet: let through from the forced FIFO, or at
+    /// the hold limit with their body still being read (which may take it
+    /// past the cap for a while).
     pub forced_running: usize,
     /// The forced cap now.
     pub max_forced_running: usize,
@@ -238,7 +245,9 @@ pub(crate) struct Core<T> {
     /// The forced FIFO: held requests past their hold limit, in arrival
     /// order (their ids). Each is still a hold of its group.
     forced_waiting: BTreeSet<u64>,
-    /// Turns let through from the forced FIFO whose turn has not ended.
+    /// Forced turns that have not ended: let through from the forced FIFO,
+    /// or at the hold limit with their body still being read
+    /// ([`Core::hold_limit_mid_body`], which may take it past the cap).
     forced_running: usize,
     /// Remembered expired keys with the generation of their entry in
     /// `expired_order`, so a key forgotten and remembered again is not
@@ -397,8 +406,9 @@ impl<T> Core<T> {
         }
     }
 
-    /// A turn let through from the forced FIFO ended by any path, or never
-    /// ran (called with [`Core::end_turn`], [`Core::fail_turn`] or
+    /// A forced turn (let through from the forced FIFO, or by
+    /// [`Core::hold_limit_mid_body`]) ended by any path, or never ran
+    /// (called with [`Core::end_turn`], [`Core::fail_turn`] or
     /// [`Core::abandon`] for its group): its place under the forced cap goes
     /// to the oldest request in the forced FIFO.
     pub(crate) fn end_forced(&mut self, now: Instant) {
@@ -515,6 +525,30 @@ impl<T> Core<T> {
                 Deadline::Forced(group)
             }
         }
+    }
+
+    /// Held request `id` reached its hold limit while the caller was still
+    /// reading its body. It does not wait in the forced FIFO: the part read
+    /// is held in memory and the rest of the body unread, so the wait would
+    /// cost memory and stall its client's upload. It runs now as a forced
+    /// turn: counted as let through at the hold limit, and taking a place
+    /// under the forced cap even when the cap is full (`forced_running` may
+    /// exceed the cap until it ends, and the forced FIFO waits for it), so
+    /// the caller ends it with [`Core::end_forced`]. Returns its group, or
+    /// `None` when it is no longer held (admitted during the read: its
+    /// notification is on its way).
+    pub(crate) fn hold_limit_mid_body(&mut self, id: u64, now: Instant) -> Option<GroupId> {
+        let group = match self.parked.get(&id).map(|parked| &parked.state) {
+            Some(ParkedState::Held { group }) => *group,
+            // Only a request held at its arrival reads its body under the
+            // hold limit, and a hold never turns back into a queued request.
+            Some(ParkedState::Queued { .. }) | None => return None,
+        };
+        self.unpark(id);
+        self.counters.hold_forced += 1;
+        self.forced_running += 1;
+        self.start_turn(group, now);
+        Some(group)
     }
 
     /// Parked request `id` was cancelled (its client went away). A held
