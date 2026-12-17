@@ -722,9 +722,10 @@ pub struct SessionAdmissionConfig {
     pub queue_size: usize,
     /// While more groups than `max_active` are active, hold the new requests
     /// of the groups admitted after the first `max_active` until their rank
-    /// falls within the bound (bounded by `hold_timeout_secs`, then by
-    /// `max_forced_running`). A group with a request running has its new
-    /// requests run instead.
+    /// falls within the bound (at most `hold_timeout_secs` for its rank, then
+    /// in the forced FIFO under `max_forced_running`; at most
+    /// `request_timeout_secs` from its arrival in all). A group with a request
+    /// running has its new requests run instead.
     pub overload_hold: bool,
     /// Longest a held request waits for its rank (capped by
     /// `request_timeout_secs`); then it enters the forced FIFO, which lets

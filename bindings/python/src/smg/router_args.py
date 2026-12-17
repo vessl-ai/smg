@@ -2407,8 +2407,9 @@ class RouterArgs:
                 " --session-admission-max-active until their rank falls within the bound"
                 " (running requests are untouched, and a group with a request running has"
                 " its new requests run too; a hold waits for its rank at most"
-                " --session-admission-hold-timeout-secs, then runs under"
-                " --session-admission-max-forced-running)."
+                " --session-admission-hold-timeout-secs, then waits in the forced FIFO under"
+                " --session-admission-max-forced-running; at most --request-timeout-secs from"
+                " its arrival in all)."
             ),
         )
         session_admission_group.add_argument(

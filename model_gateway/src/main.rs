@@ -1345,8 +1345,9 @@ struct ServingArgs {
     /// --session-admission-max-active until their rank falls within the
     /// bound (running requests are untouched, and a group with a request
     /// running has its new requests run too; a hold waits for its rank at
-    /// most --session-admission-hold-timeout-secs, then runs under
-    /// --session-admission-max-forced-running)
+    /// most --session-admission-hold-timeout-secs, then waits in the forced
+    /// FIFO under --session-admission-max-forced-running; at most
+    /// --request-timeout-secs from its arrival in all)
     #[arg(long, help_heading = "Session Admission")]
     session_admission_overload_hold: bool,
 
