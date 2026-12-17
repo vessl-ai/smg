@@ -989,8 +989,9 @@ fn hold_config(hold_timeout_secs: u64) -> SessionAdmissionConfig {
     config
 }
 
-/// The hold timeout, below the request timeout, bounds a hold: the turn runs
-/// once it is reached although its group still ranks past the bound.
+/// The hold timeout, below the request timeout, bounds a hold's wait for its
+/// rank: the turn runs once it is reached (the forced cap has room) although
+/// its group still ranks past the bound.
 #[tokio::test(start_paused = true)]
 async fn a_held_turn_runs_at_the_hold_timeout_while_its_group_still_ranks_past_the_bound() {
     let admission = gate(&hold_config(3));
@@ -1186,9 +1187,10 @@ async fn feed_slowly(body_tx: mpsc::Sender<Result<Bytes, Infallible>>, chunks: u
 }
 
 /// The hold limit counts from the arrival: a body that takes 2 s to arrive
-/// leaves 1 s of a 3 s hold, not another 3 s.
+/// leaves 1 s of a 3 s hold, not another 3 s (the forced cap has room, so
+/// the request runs at its hold limit).
 #[tokio::test(start_paused = true)]
-async fn a_held_request_with_a_slow_body_waits_the_hold_limit_in_all() {
+async fn a_held_request_with_a_slow_body_reaches_the_hold_limit_from_its_arrival() {
     let admission = gate(&hold_config(3));
     let (app, _) = app(&admission);
     assert_eq!(send(&app, Some("a"), None).await, StatusCode::OK);
