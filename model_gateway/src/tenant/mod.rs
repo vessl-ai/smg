@@ -2,7 +2,7 @@
 
 use std::{
     fmt::{self, Write as _},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, LazyLock},
 };
 
@@ -33,6 +33,7 @@ impl TenantIdentity {
         match self {
             Self::Authenticated(id) => prefixed_key("auth:", &id),
             Self::Header(id) => prefixed_key("header:", &id),
+            Self::IpAddress(IpAddr::V4(addr)) => ipv4_key(addr),
             Self::IpAddress(addr) => prefixed_key("ip:", &addr),
             Self::Anonymous => ANONYMOUS_TENANT_KEY.clone(),
             Self::Explicit(key) => TenantKey::from(key),
@@ -54,6 +55,38 @@ fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
         }
     }
     TenantKey::from(format!("{prefix}{id}"))
+}
+
+/// The longest key of an IPv4 caller: `ip:` and four three-digit octets.
+const IPV4_KEY_LEN: usize = "ip:255.255.255.255".len();
+
+/// `ip:<a.b.c.d>`, the text [`prefixed_key`] writes for the address, with
+/// the octets laid out as digits by hand: every request that names no tenant
+/// takes this key, and the format machinery cost about twice the rest of it.
+fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
+    let mut text = [0u8; IPV4_KEY_LEN];
+    text[..3].copy_from_slice(b"ip:");
+    let mut len = 3;
+    for (i, octet) in addr.octets().into_iter().enumerate() {
+        if i > 0 {
+            text[len] = b'.';
+            len += 1;
+        }
+        if octet >= 100 {
+            text[len] = b'0' + octet / 100;
+            len += 1;
+        }
+        if octet >= 10 {
+            text[len] = b'0' + octet / 10 % 10;
+            len += 1;
+        }
+        text[len] = b'0' + octet % 10;
+        len += 1;
+    }
+    match std::str::from_utf8(&text[..len]) {
+        Ok(text) => TenantKey::new(text),
+        Err(_) => prefixed_key("ip:", &addr),
+    }
 }
 
 /// A fixed-capacity text buffer on the stack, written through [`fmt::Write`];
@@ -98,17 +131,58 @@ pub use smg_external_router::tenant::{storage_tenant, RouteRequestMeta, TenantKe
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPlaneCaller {
     tenant_key: TenantKey,
+    named_tenant_id: Option<Arc<str>>,
 }
 
 impl DataPlaneCaller {
     #[must_use]
     pub fn new(tenant_key: TenantKey) -> Self {
-        Self { tenant_key }
+        Self {
+            tenant_key,
+            named_tenant_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_named_tenant(tenant_key: TenantKey, tenant_id: Arc<str>) -> Self {
+        Self {
+            tenant_key,
+            named_tenant_id: Some(tenant_id),
+        }
     }
 
     #[must_use]
     pub fn tenant_key(&self) -> &TenantKey {
         &self.tenant_key
+    }
+
+    #[must_use]
+    pub fn named_tenant_id(&self) -> Option<&Arc<str>> {
+        self.named_tenant_id.as_ref()
+    }
+}
+
+/// The configured tenant ID of a caller authenticated with a per-tenant API
+/// key (`tenant_api_keys`), carried as a [`RouteRequestMeta`] extension for
+/// bounded-cardinality tenant observability. Absent for shared `--api-key`,
+/// header, IP, and anonymous callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedTenantId(Arc<str>);
+
+impl AuthenticatedTenantId {
+    #[must_use]
+    pub fn new(id: Arc<str>) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn arc(&self) -> &Arc<str> {
+        &self.0
     }
 }
 
@@ -123,33 +197,23 @@ pub fn canonical_tenant_key(identity: TenantIdentity) -> TenantKey {
     identity.into_key()
 }
 
-/// Whether `key` is a form [`TenantIdentity::into_key`] can actually
-/// produce for a *serving-path* request — i.e. one of `auth:<non-empty>`,
-/// `header:<non-empty>`, `ip:<valid address>`, or exactly `anonymous`.
-///
-/// Deliberately excludes [`TenantIdentity::Explicit`]'s raw, unprefixed
-/// form: that variant is only ever constructed by
-/// [`resolve_admin_target_tenant_key`] for admin routes, never by
-/// [`middleware::tenant_resolution`](crate::middleware::tenant_resolution)'s
-/// serving-path resolver. Any consumer that only ever looks keys up
-/// against serving-path-resolved tenants (e.g. rate-limit policy) can use
-/// this to catch a key that can never match a real request instead of
-/// silently never applying.
+/// Whether `key` has a serving request's form (`auth:<id>`, `header:<value>`,
+/// `ip:<address>` or `anonymous`). Only admin routes take explicit keys.
+/// Callers must check header trust separately.
 #[must_use]
 pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
     if key == "anonymous" {
         return true;
     }
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= MAX_TENANT_ID_LEN && id.trim() == id;
     if let Some(id) = key.strip_prefix("auth:") {
-        return !id.is_empty();
+        return valid_id(id);
     }
     if let Some(id) = key.strip_prefix("header:") {
         // Must match what a real header can decode to: trimmed, and
         // within HeaderValue::to_str()'s alphabet (HTAB or 0x20..=0x7E --
         // verified empirically; non-ASCII always fails to_str()).
-        return !id.is_empty()
-            && id.trim() == id
-            && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
+        return valid_id(id) && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
     }
     if let Some(addr) = key.strip_prefix("ip:") {
         // Must round-trip: parse() accepts non-canonical forms (e.g.
@@ -159,6 +223,17 @@ pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
             .is_ok_and(|parsed| parsed.to_string() == addr);
     }
     false
+}
+
+/// Whether `key` is of the form a request resolves to by the tenant header
+/// alone (`header:<id>`). The serving path builds that form only where
+/// `tenant_resolution.trust_tenant_header` is set, so a start check that
+/// reads keys an operator wrote refuses one of this form while the header
+/// is not trusted: the rate limit's file and a policy spec's
+/// `match.tenant` ask this one test.
+#[must_use]
+pub fn is_header_tenant_key(key: &str) -> bool {
+    key.starts_with("header:")
 }
 
 #[inline]
@@ -193,100 +268,5 @@ pub fn resolve_admin_target_tenant_id(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_forms_accepted() {
-        assert!(is_canonical_serving_tenant_key("anonymous"));
-        assert!(is_canonical_serving_tenant_key("auth:team-red"));
-        assert!(is_canonical_serving_tenant_key("header:team-red"));
-        assert!(is_canonical_serving_tenant_key("ip:127.0.0.1"));
-        assert!(is_canonical_serving_tenant_key("ip:::1"));
-    }
-
-    #[test]
-    fn non_canonical_forms_rejected() {
-        // Unprefixed (Explicit-only, admin-not-serving-path form).
-        assert!(!is_canonical_serving_tenant_key("team-red"));
-        // Empty id after a valid prefix.
-        assert!(!is_canonical_serving_tenant_key("auth:"));
-        assert!(!is_canonical_serving_tenant_key("header:"));
-        // Padded id -- the header value is always trimmed first.
-        assert!(!is_canonical_serving_tenant_key("header: team-red"));
-        assert!(!is_canonical_serving_tenant_key("header:team-red "));
-        // Outside to_str()'s alphabet.
-        assert!(!is_canonical_serving_tenant_key("header:héllo"));
-        assert!(!is_canonical_serving_tenant_key("header:team\u{1}red"));
-        // Not a real IP address.
-        assert!(!is_canonical_serving_tenant_key("ip:not-an-ip"));
-        // Parseable but non-canonical: expanded/uppercase IPv6 never
-        // matches the compressed lowercase form `into_key()` produces.
-        assert!(!is_canonical_serving_tenant_key(
-            "ip:2001:0DB8:0000:0000:0000:0000:0000:0001"
-        ));
-        // Unknown prefix.
-        assert!(!is_canonical_serving_tenant_key("tenant:team-red"));
-        assert!(!is_canonical_serving_tenant_key(""));
-    }
-
-    /// Stored records are scoped to the identities the gateway vouches for;
-    /// an address or an anonymous caller is no tenant.
-    #[test]
-    fn storage_tenant_is_the_canonical_key_of_a_vouched_identity_only() {
-        let tenant_of = |identity: TenantIdentity| {
-            storage_tenant(&RouteRequestMeta::new(canonical_tenant_key(identity)))
-        };
-        assert_eq!(
-            tenant_of(TenantIdentity::Authenticated(Arc::from("team-red"))).as_deref(),
-            Some("auth:team-red")
-        );
-        assert_eq!(
-            tenant_of(TenantIdentity::Header(Arc::from("team-red"))).as_deref(),
-            Some("header:team-red")
-        );
-        assert_eq!(
-            tenant_of(TenantIdentity::IpAddress("127.0.0.1".parse().unwrap())),
-            None
-        );
-        assert_eq!(tenant_of(TenantIdentity::Anonymous), None);
-    }
-
-    /// A text past the stack buffer takes the two-step path and reads the
-    /// same as the one-allocation path.
-    #[test]
-    fn a_key_past_the_stack_buffer_keeps_its_form() {
-        let long = "x".repeat(300);
-        let key = TenantIdentity::Header(Arc::from(long.as_str())).into_key();
-        assert_eq!(key.as_str(), format!("header:{long}"));
-        assert!(is_canonical_serving_tenant_key(key.as_str()));
-        let short = TenantIdentity::Header(Arc::from("team-red")).into_key();
-        assert_eq!(short.as_str(), "header:team-red");
-    }
-
-    #[test]
-    fn stack_text_refuses_a_write_past_its_capacity_and_keeps_what_it_had() {
-        let mut text = StackText::<8>::default();
-        assert!(text.write_str("abcd").is_ok());
-        assert!(text.write_str("efghi").is_err());
-        assert_eq!(text.as_str(), Some("abcd"));
-        assert!(text.write_str("efgh").is_ok());
-        assert_eq!(text.as_str(), Some("abcdefgh"));
-    }
-
-    #[test]
-    fn matches_what_tenant_identity_actually_produces() {
-        assert!(is_canonical_serving_tenant_key(
-            canonical_tenant_key(TenantIdentity::Authenticated(Arc::from("team-red"))).as_str()
-        ));
-        assert!(is_canonical_serving_tenant_key(
-            canonical_tenant_key(TenantIdentity::Header(Arc::from("team-red"))).as_str()
-        ));
-        assert!(is_canonical_serving_tenant_key(
-            canonical_tenant_key(TenantIdentity::IpAddress("127.0.0.1".parse().unwrap())).as_str()
-        ));
-        assert!(is_canonical_serving_tenant_key(
-            canonical_tenant_key(TenantIdentity::Anonymous).as_str()
-        ));
-    }
-}
+#[path = "../../tests/unit/tenant/tests.rs"]
+mod tests;

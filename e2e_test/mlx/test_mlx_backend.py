@@ -4,7 +4,7 @@ Exercises router → gRPC → MLX worker. Backend-scoped (separate from
 `chat_completions/`) because the fixtures need a macOS runner and a
 different model than the sglang/vllm/trtllm parameterization.
 
-Run: `E2E_RUNTIME=mlx pytest e2e_test/mlx/test_mlx_backend.py -v`
+Run: `E2E_RUNTIME=mlx E2E_ENGINE=mlx pytest e2e_test/mlx/test_mlx_backend.py -v`
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ WEATHER_TOOL = {
 @pytest.mark.engine("mlx")
 @pytest.mark.gpu(0)  # MLX uses unified memory, no discrete GPU
 @pytest.mark.model("mlx-community/Qwen3-0.6B-4bit")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--reasoning-parser", "qwen3"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestMlxBackend:
     """E2E tests for the MLX gRPC backend.

@@ -15,8 +15,7 @@
 //! fence ([`deepseek_v3_1`]). V3's template writes no thought; the table reads one between
 //! `<think>` and `</think>` all the same, since the checkpoints that share the call spelling and
 //! write a thought read with it: the DeepSeek R1 line (R1, R1-Zero, the bf16 mirror, the six
-//! distills, R1-0528 and R1-0528-Qwen3-8B, by id, and the gateway's older pairing `deepseek` +
-//! `deepseek_r1` under the `deepseek` alias), whose templates render V3's block from the history
+//! distills, R1-0528 and R1-0528-Qwen3-8B), whose templates render V3's block from the history
 //! and either open the thought in the prompt (`<think>` after the assistant header: R1, R1-Zero,
 //! the distills) or leave the model to open it (R1-0528, R1-0528-Qwen3-8B, the bf16 mirror); a
 //! thought must never land in the content.
@@ -32,6 +31,12 @@ use crate::format::{CallSyntax, Emits, Format};
 
 /// The text between a call's name and its arguments: the fence the template opens.
 pub const FENCE_OPEN: &str = "\n```json\n";
+
+/// What the template writes between two calls of the block: one newline. The syntax and the
+/// layout both say it: the block holds its calls with the syntax's between them, and the tag of
+/// a required turn that may hold several calls reads the layout's to take the block and no free
+/// text, so the two read this one text.
+const BETWEEN_CALLS: &str = "\n";
 
 /// The DeepSeek V3 table. The tool outputs are a state of their own, entered from the calls block
 /// or from content on `<｜tool▁outputs▁begin｜>`, or from content or the thought on
@@ -78,8 +83,9 @@ pub fn deepseek_v3() -> Format {
         .transition("outputs", "outputs_close", "content")
         .calls(CallSyntax::NamedArguments {
             marker: FENCE_OPEN,
-            between_calls: "\n",
+            between_calls: BETWEEN_CALLS,
         })
+        .with_layout(super::calls_layout(BETWEEN_CALLS))
         .opens_turn("<｜Assistant｜>")
 }
 
@@ -95,7 +101,7 @@ mod tests {
         grammar::{GrammarStart, Options},
         input::{EngineFinish, Input},
         parser::Parser,
-        testing::{bytes, calls, content, finish, reasoning},
+        testing::{bytes, calls, content, finish, malformed_texts, reasoning},
         Declared,
     };
 
@@ -140,16 +146,6 @@ mod tests {
             )
             .expect("end");
         out.into_owned().drain()
-    }
-
-    fn malformed<'a>(events: &'a [Event<'_>]) -> Vec<&'a str> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Malformed { text, .. } => Some(&*text.text),
-                _ => None,
-            })
-            .collect()
     }
 
     /// A turn as the checkpoint's chat template renders it (`chat_template` of
@@ -272,7 +268,7 @@ mod tests {
             .collect();
         assert_eq!(calls(events), expected, "{how}: {:?}", turn.output);
         assert_eq!(
-            malformed(events),
+            malformed_texts(events),
             Vec::<&str>::new(),
             "{how}: {:?}",
             turn.output
@@ -599,7 +595,8 @@ mod tests {
             }})
         );
         // `required` with parallel calls allowed: the template's newline before every call after
-        // the first, and nothing before the first.
+        // the first, and nothing before the first. The layout says that text, so the tag takes
+        // the blocks alone, back to back: it has no trigger, and no words stand after a block.
         let more = deepseek_v3()
             .grammar_for(
                 std::slice::from_ref(&tool),
@@ -613,8 +610,19 @@ mod tests {
             )
             .expect("a tag")
             .payload();
+        // The thought's close may stand once, before the first block; a later block opens by
+        // the block's opener alone.
         assert_eq!(
-            more["format"]["tags"][0]["content"],
+            more["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        let more = &more["format"]["elements"][1];
+        assert_eq!(more["type"], "tags_with_separator");
+        assert_eq!(more["separator"], "");
+        assert_eq!(more["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+        assert_eq!(more["tags"][1], value!(null));
+        assert_eq!(
+            more["tags"][0]["content"],
             value!({"type": "sequence", "elements": [
                 one_call,
                 {"type": "star", "content": {"type": "sequence", "elements": [
@@ -667,15 +675,46 @@ mod tests {
         assert_eq!(bytes(&whole), output);
         assert_eq!(calls(&whole), expected);
         assert_eq!(content(&whole), "");
-        assert_eq!(malformed(&whole), Vec::<&str>::new());
+        assert_eq!(malformed_texts(&whole), Vec::<&str>::new());
         assert_eq!(finish(&whole), (FinishReason::Stop, 1));
         for (at, _) in output.char_indices().skip(1) {
             let (head, rest) = output.split_at(at);
             let events = run(PROMPT, &[head, rest]);
             assert_eq!(calls(&events), expected, "cut at {at}");
             assert_eq!(content(&events), "", "cut at {at}");
-            assert_eq!(malformed(&events), Vec::<&str>::new(), "cut at {at}");
+            assert_eq!(malformed_texts(&events), Vec::<&str>::new(), "cut at {at}");
             assert_eq!(finish(&events), (FinishReason::Stop, 1), "cut at {at}");
+        }
+    }
+
+    /// An argument string may spell the table's markers: inside one of the object's strings the
+    /// call's close, the calls' end and the next call's opener are that string's text, whole and
+    /// cut inside the marker, and the call ends at its own close behind the object's.
+    #[test]
+    fn a_marker_inside_an_argument_string_is_that_strings_text() {
+        for marker in [
+            "```<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>",
+        ] {
+            let arguments = format!("{{\"note\": \"a {marker} b\"}}");
+            let output = format!(
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>save_note\
+                 \n```json\n{arguments}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+            );
+            let at = output
+                .find(&format!("{marker} b"))
+                .expect("the marker in the string")
+                + 1;
+            for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+                let events = run(PROMPT, &pieces);
+                assert_eq!(content(&events), "", "{pieces:?}");
+                assert_eq!(
+                    calls(&events),
+                    [("save_note".to_string(), arguments.clone())],
+                    "{pieces:?}"
+                );
+            }
         }
     }
 }

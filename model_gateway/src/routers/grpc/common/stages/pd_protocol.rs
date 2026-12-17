@@ -8,8 +8,13 @@
 //! the four axes in one place — the exhaustive match below turns a skipped
 //! decision into a compile error instead of an audit of scattered
 //! `== RuntimeType::X` checks.
+//!
+//! The encode handoff's form is the worker crate's word for the runtime
+//! ([`encode_handoff`], an exhaustive match of its own): the table takes it,
+//! and so does a controller's reading of a worker it found, so one rule
+//! states the form for both.
 
-use crate::worker::RuntimeType;
+use smg_worker::{identity::basic::RuntimeType, pd::encode::encode_handoff};
 
 /// Shape of the disaggregated dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,30 +52,18 @@ pub(crate) enum DpPlacement {
     /// The engine honors the per-request `data_parallel_rank` pin field, set
     /// on each side from its selected dp-aware virtual worker.
     PinField,
-    /// The room encodes the prefill rank so TokenSpeed's decode receiver can
-    /// locate its KV source. Each request also carries its selected rank pin;
-    /// TokenSpeed must support PD pins to honor independent decode placement.
+    /// The room encodes the prefill rank: the prefill engine places a request
+    /// by its room's residue, a rank pin yielding to it, and the decode
+    /// receiver locates its KV source there. Each request also carries its
+    /// selected rank pin; an engine must support PD pins to honor independent
+    /// decode placement.
     RoomResidue,
 }
 
-/// How an encode worker's output reaches the prefill side under EPD.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EncodeHandoff {
-    /// The gateway mints one bootstrap room per encode item and carries it
-    /// in the prefill request; the encode job is dispatched beside the
-    /// prefill/decode pair and the prefill side pulls the embedding at the
-    /// room. The encoder is reached by its RPC (a gRPC encode worker) or by
-    /// the encode frame of an encode server on the ZMQ lane (TokenSpeed).
-    Rendezvous,
-    /// The encoder answers first, with the prompt's expanded identity and
-    /// the transfer handles; the prefill side consumes a pixel-less prompt
-    /// that names them. A push connector also needs the consumer replica's
-    /// address and gateway-minted transfer ids, which the gateway releases
-    /// when the prefill side never takes them (vLLM's EC connectors). The
-    /// handoff is bound to the replica it reserved on, so an attempt that
-    /// encoded is never replayed on another pair.
-    Push,
-}
+/// How an encode worker's output reaches the prefill side under EPD: the
+/// worker crate's three forms. What each form asks of this gateway stands
+/// over the table ([`PdProtocol::for_runtime`]).
+pub(crate) use smg_worker::pd::encode::EncodeHandoff;
 
 /// PD disaggregation protocol for one runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,25 +78,44 @@ pub(crate) struct PdProtocol {
 impl PdProtocol {
     /// The PD protocol table. `None` means the runtime does not support PD
     /// disaggregated mode.
+    ///
+    /// The `encode` column is the worker crate's word for the runtime. What
+    /// each of its forms asks of this gateway:
+    ///
+    /// - `PreparedInput`: SGLang E-local processing and native transfer,
+    ///   followed by P layout export.
+    /// - `Rendezvous`: the gateway mints one bootstrap room per encode item
+    ///   and carries it in the prefill request; the encode job is dispatched
+    ///   beside the prefill/decode pair and the prefill side pulls the
+    ///   embedding at the room. The encoder is reached by its RPC (a gRPC
+    ///   encode worker) or by the encode frame of an encode server on the
+    ///   ZMQ lane (TokenSpeed).
+    /// - `Push`: the encoder answers first, with the prompt's expanded
+    ///   identity and the transfer handles; the prefill side consumes a
+    ///   pixel-less prompt that names them. A push connector also needs the
+    ///   consumer replica's address and gateway-minted transfer ids, which
+    ///   the gateway releases when the prefill side never takes them (vLLM's
+    ///   EC connectors). The handoff is bound to the replica it reserved on,
+    ///   so an attempt that encoded is never replayed on another pair.
     pub(crate) fn for_runtime(runtime: RuntimeType) -> Option<Self> {
         match runtime {
             RuntimeType::Sglang => Some(Self {
                 dispatch: PdDispatch::Parallel,
                 rendezvous: PdRendezvous::SglangBootstrap,
-                dp_placement: DpPlacement::PinField,
-                encode: None,
+                dp_placement: DpPlacement::RoomResidue,
+                encode: encode_handoff(runtime),
             }),
             RuntimeType::Vllm => Some(Self {
                 dispatch: PdDispatch::Sequential,
                 rendezvous: PdRendezvous::None,
                 dp_placement: DpPlacement::PinField,
-                encode: Some(EncodeHandoff::Push),
+                encode: encode_handoff(runtime),
             }),
             RuntimeType::TokenSpeed => Some(Self {
                 dispatch: PdDispatch::Parallel,
                 rendezvous: PdRendezvous::KvBootstrapRoom,
                 dp_placement: DpPlacement::RoomResidue,
-                encode: Some(EncodeHandoff::Rendezvous),
+                encode: encode_handoff(runtime),
             }),
             RuntimeType::Trtllm
             | RuntimeType::Mlx
@@ -121,41 +133,5 @@ impl PdProtocol {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pd_protocol_table_rows() {
-        let sglang = PdProtocol::for_runtime(RuntimeType::Sglang).unwrap();
-        assert_eq!(sglang.dispatch, PdDispatch::Parallel);
-        assert_eq!(sglang.rendezvous, PdRendezvous::SglangBootstrap);
-        assert_eq!(sglang.dp_placement, DpPlacement::PinField);
-        assert_eq!(sglang.encode, None);
-
-        let vllm = PdProtocol::for_runtime(RuntimeType::Vllm).unwrap();
-        assert_eq!(vllm.dispatch, PdDispatch::Sequential);
-        assert_eq!(vllm.rendezvous, PdRendezvous::None);
-        assert_eq!(vllm.dp_placement, DpPlacement::PinField);
-        assert_eq!(vllm.encode, Some(EncodeHandoff::Push));
-
-        let tokenspeed = PdProtocol::for_runtime(RuntimeType::TokenSpeed).unwrap();
-        assert_eq!(tokenspeed.dispatch, PdDispatch::Parallel);
-        assert_eq!(tokenspeed.rendezvous, PdRendezvous::KvBootstrapRoom);
-        assert_eq!(tokenspeed.dp_placement, DpPlacement::RoomResidue);
-        assert_eq!(tokenspeed.encode, Some(EncodeHandoff::Rendezvous));
-
-        for runtime in [
-            RuntimeType::Trtllm,
-            RuntimeType::Mlx,
-            RuntimeType::Generic,
-            RuntimeType::External,
-            RuntimeType::Unspecified,
-        ] {
-            assert!(
-                PdProtocol::for_runtime(runtime).is_none(),
-                "{runtime} must not claim PD support"
-            );
-            assert_eq!(PdProtocol::encode_handoff(runtime), None);
-        }
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/pd_protocol/tests.rs"]
+mod tests;

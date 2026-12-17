@@ -19,6 +19,7 @@ mod types;
 
 // Internal tests module with full access to private types
 #[cfg(test)]
+#[path = "../tests/unit/tests/mod.rs"]
 mod tests;
 
 // Re-export commonly used types
@@ -34,8 +35,9 @@ pub use metrics::init_mesh_metrics;
 pub use mtls::{MTLSConfig, MTLSManager};
 pub use partition::PartitionDetector;
 pub use service::{
-    gossip, member_transition_line, status_of, ClusterState, MeshServer, MeshServerBuilder,
-    MeshServerConfig, MeshServerHandler, PreparedMeshServer,
+    gossip, is_discovered, member_transition_line, status_of, ClusterState, MemberTable,
+    MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler, PreparedMeshServer,
+    Written,
 };
 pub use transport::limits::MAX_STREAM_CHUNK_BYTES;
 pub use types::WorkerState;

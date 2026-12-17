@@ -8,11 +8,13 @@ pub mod router;
 pub(crate) mod stream_failure;
 pub(crate) mod stream_relay;
 pub(crate) mod tenant_rate_limit;
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/test_support.rs"]
+pub(crate) mod test_support;
+pub(crate) mod usage;
 
 use axum::response::Response;
-use openai_protocol::{
-    chat::ChatCompletionRequest, messages::CreateMessageRequest, profile::ProviderProfile,
-};
+use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
 use serde_json::Value;
 
 use crate::routers::error;
@@ -52,8 +54,8 @@ pub(crate) fn set_request_model(json: &mut Value, canonical_model_id: &str) {
 /// count, which the gateway gives where it renders the prompt itself); it
 /// keeps the 400 the request validation gave before, naming the field, rather
 /// than handing the engine a request that generates nothing.
-pub(crate) fn refuse_max_tokens_zero(body: &CreateMessageRequest) -> Option<Response> {
-    (body.max_tokens == 0).then(|| {
+pub(crate) fn refuse_max_tokens_zero(max_tokens: u32) -> Option<Response> {
+    (max_tokens == 0).then(|| {
         error::bad_request(
             "max_tokens_zero_not_relayed",
             "max_tokens: must be greater than 0 for this model, which is served through \
@@ -64,22 +66,5 @@ pub(crate) fn refuse_max_tokens_zero(body: &CreateMessageRequest) -> Option<Resp
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn set_request_model_replaces_an_existing_model_field() {
-        let mut body = json!({"model": "GLM-5.2-Coding", "stream": false});
-        set_request_model(&mut body, "GLM-5.2");
-        assert_eq!(body, json!({"model": "GLM-5.2", "stream": false}));
-    }
-
-    #[test]
-    fn set_request_model_leaves_a_body_without_the_field_untouched() {
-        let mut body = json!({"text": "Hello"});
-        set_request_model(&mut body, "GLM-5.2");
-        assert_eq!(body, json!({"text": "Hello"}));
-    }
-}
+#[path = "../../../tests/unit/routers/http/tests.rs"]
+mod tests;

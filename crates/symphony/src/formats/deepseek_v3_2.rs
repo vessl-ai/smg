@@ -26,9 +26,8 @@
 //! `<｜end▁of▁sentence｜>` after a tool result as one and start the output in the thought).
 //! DeepSeek-V3.2-Speciale ships the identical encoder; DeepSeek-V3.2-Exp, before it, ships a chat
 //! template in the V3.1 spelling, but the engine renders its architecture through this encoder
-//! and bellwether records it so, and its group reads here too. The gateway's older `deepseek32`
-//! parser reads this format, and the alias takes a deployment that names it to this table. The
-//! table stands on the turns the encoder renders, each read as the encoder's own parser reads it
+//! and bellwether records it so, and its group reads here too.
+//! The table stands on the turns the encoder renders, each read as the encoder's own parser reads it
 //! in the tests below, and on the probes; the recorded sets replay from the fixture pin as
 //! bellwether records them.
 //!
@@ -633,6 +632,37 @@ mod tests {
             "</｜DSML｜function_calls>",
             CHAT,
             THINKING,
+        );
+    }
+
+    /// An invoke whose arguments the model wrote as one JSON object in place of the parameter
+    /// tags (the shared [`testing::an_invoke_whose_arguments_are_json_reads_as_the_engines_do`]
+    /// lists the shapes) gives the object as the call's arguments, as one serving engine's own
+    /// parser for the family reads it; the V4 table's notes say why.
+    #[test]
+    fn an_invoke_whose_arguments_are_one_json_object_reads_as_the_engines_own_parsers_read_it() {
+        testing::an_invoke_whose_arguments_are_json_reads_as_the_engines_do(
+            run,
+            "<｜DSML｜invoke name=\"",
+            "</｜DSML｜invoke>",
+            "<｜DSML｜function_calls>",
+            "</｜DSML｜function_calls>",
+            CHAT,
+        );
+    }
+
+    /// The invoke's close, the next invoke's opening or the block's close inside a string of an
+    /// invoke's JSON object ends the call there, as it does inside a parameter's value: the shared
+    /// [`testing::a_call_terminal_ends_an_invoke_whose_arguments_are_json`] says what is read.
+    #[test]
+    fn a_call_terminal_inside_a_string_of_an_invokes_json_object_ends_the_call_there() {
+        testing::a_call_terminal_ends_an_invoke_whose_arguments_are_json(
+            run,
+            "<｜DSML｜invoke name=\"",
+            "</｜DSML｜invoke>",
+            "<｜DSML｜function_calls>",
+            "</｜DSML｜function_calls>",
+            CHAT,
         );
     }
 

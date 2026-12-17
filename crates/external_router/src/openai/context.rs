@@ -38,13 +38,7 @@ pub enum RequestType {
     Responses(Arc<ResponsesRequest>),
 }
 
-#[derive(Clone)]
-pub struct SharedComponents {
-    pub client: reqwest::Client,
-}
-
 pub struct ResponsesComponents {
-    pub shared: Arc<SharedComponents>,
     pub mcp_orchestrator: Arc<McpOrchestrator>,
     pub mcp_format_registry: openai_bridge::FormatRegistry,
     pub response_storage: Arc<dyn ResponseStorage>,
@@ -53,52 +47,38 @@ pub struct ResponsesComponents {
 }
 
 pub enum ComponentRefs {
-    Shared(Arc<SharedComponents>),
+    None,
     Responses(Arc<ResponsesComponents>),
 }
 
 impl ComponentRefs {
-    pub fn client(&self) -> &reqwest::Client {
+    /// The components of the Responses path, absent on the shared path.
+    fn responses(&self) -> Option<&ResponsesComponents> {
         match self {
-            ComponentRefs::Shared(s) => &s.client,
-            ComponentRefs::Responses(r) => &r.shared.client,
+            ComponentRefs::None => None,
+            ComponentRefs::Responses(r) => Some(r),
         }
     }
 
     /// The MCP orchestrator, present only on the Responses path.
     pub fn mcp_orchestrator(&self) -> Option<&Arc<McpOrchestrator>> {
-        match self {
-            ComponentRefs::Shared(_) => None,
-            ComponentRefs::Responses(r) => Some(&r.mcp_orchestrator),
-        }
+        self.responses().map(|r| &r.mcp_orchestrator)
     }
 
     pub fn mcp_format_registry(&self) -> Option<&openai_bridge::FormatRegistry> {
-        match self {
-            ComponentRefs::Shared(_) => None,
-            ComponentRefs::Responses(r) => Some(&r.mcp_format_registry),
-        }
+        self.responses().map(|r| &r.mcp_format_registry)
     }
 
     pub fn response_storage(&self) -> Option<&Arc<dyn ResponseStorage>> {
-        match self {
-            ComponentRefs::Shared(_) => None,
-            ComponentRefs::Responses(r) => Some(&r.response_storage),
-        }
+        self.responses().map(|r| &r.response_storage)
     }
 
     pub fn conversation_storage(&self) -> Option<&Arc<dyn ConversationStorage>> {
-        match self {
-            ComponentRefs::Shared(_) => None,
-            ComponentRefs::Responses(r) => Some(&r.conversation_storage),
-        }
+        self.responses().map(|r| &r.conversation_storage)
     }
 
     pub fn conversation_item_storage(&self) -> Option<&Arc<dyn ConversationItemStorage>> {
-        match self {
-            ComponentRefs::Shared(_) => None,
-            ComponentRefs::Responses(r) => Some(&r.conversation_item_storage),
-        }
+        self.responses().map(|r| &r.conversation_item_storage)
     }
 }
 
@@ -203,10 +183,6 @@ impl RequestContext {
 
     pub fn provider(&self) -> Option<&dyn Provider> {
         self.state.worker.as_ref().map(|w| w.provider.as_ref())
-    }
-
-    pub fn payload(&self) -> Option<&PayloadState> {
-        self.state.payload.as_ref()
     }
 
     pub fn take_payload(&mut self) -> Option<PayloadState> {

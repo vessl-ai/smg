@@ -11,7 +11,8 @@ use crate::routers::{
     grpc::{
         common::stages::BuildStage,
         context::{
-            stage_output, BuildOutput, ExecutionPlanKind, PreparationOutput, RequestContext,
+            stage_output, BuildOutput, ExecutionPlanKind, PlanSettings, PreparationOutput,
+            RequestContext,
         },
         regular::stages::chat::build_chat_backed_plan,
         spec::{ResponseSpec, TranscriptionResponseSpec},
@@ -62,7 +63,7 @@ impl BuildStage for TranscriptionRequestBuildingStage {
             .state
             .provider
             .unwrap_or_else(|| ProviderProfile::for_model(&chat_request.model));
-        let (plan, stamp, _) = build_chat_backed_plan(
+        let (plan, stamp) = build_chat_backed_plan(
             ctx,
             &chat_request,
             provider,
@@ -74,9 +75,12 @@ impl BuildStage for TranscriptionRequestBuildingStage {
             FormatSetAside::default(),
             None,
             false,
+            Vec::new(),
             "transcription-",
-            /* inject_pd_metadata */ false,
-            ExecutionPlanKind::Single,
+            PlanSettings {
+                inject_pd_metadata: false,
+                plan_kind: ExecutionPlanKind::Single,
+            },
         )
         .await?;
 

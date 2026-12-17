@@ -6,11 +6,10 @@ use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     media::FrameSampling,
     registry::{
-        MediaItemInfo, ModelMetadata, ModelProcessorSpec, ModelRegistryError, RegistryResult,
+        layouts::grid_patch_layouts_for, MediaItemInfo, ModelMetadata, ModelProcessorSpec,
+        ModelRegistryError, RegistryResult,
     },
-    types::{
-        EncoderFieldLayouts, FieldLayout, Modality, PromptReplacement, TokenId, VideoSamplingInfo,
-    },
+    types::{EncoderFieldLayouts, Modality, PromptReplacement, TokenId, VideoSamplingInfo},
     vision::{PreProcessorConfig, Qwen3VLProcessor, VisionPreProcessor},
 };
 
@@ -18,21 +17,11 @@ pub(super) struct Qwen3VLVisionSpec;
 
 impl Qwen3VLVisionSpec {
     fn image_pad_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        metadata
-            .config_u32(&["image_token_id"])
-            .map(|v| v as TokenId)
-            .ok_or_else(|| ModelRegistryError::MissingConfigField {
-                field: "image_token_id".to_string(),
-            })
+        metadata.config_token_id("image_token_id")
     }
 
     fn video_pad_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        metadata
-            .config_u32(&["video_token_id"])
-            .map(|v| v as TokenId)
-            .ok_or_else(|| ModelRegistryError::MissingConfigField {
-                field: "video_token_id".to_string(),
-            })
+        metadata.config_token_id("video_token_id")
     }
 
     fn vision_start_token_id(metadata: &ModelMetadata) -> Option<TokenId> {
@@ -247,7 +236,15 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
             || id.contains("qwen3.6")
             || model_type.is_some_and(|mt| mt == "qwen3_5" || mt == "qwen3_5_moe");
         let is_qwen4_exp = model_type.is_some_and(|mt| mt == "qwen4_exp");
-        is_qwen3_vl || is_qwen3_5 || is_qwen4_exp
+        // An LFM3-VL config holds this family's processor keys for an image
+        // and a video (the patch, merge and temporal sizes, the size edges)
+        // and names its pads by its own token ids.
+        let is_lfm3_vl = model_type.is_some_and(|mt| mt == "lfm3_vl");
+        // A `cosmos3_omni` config wraps a Qwen3-VL vision tower and text
+        // model, and the serving engine prepares its media with this family's
+        // processor.
+        let is_cosmos3 = model_type.is_some_and(|mt| mt == "cosmos3_omni");
+        is_qwen3_vl || is_qwen3_5 || is_qwen4_exp || is_lfm3_vl || is_cosmos3
     }
 
     fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String> {
@@ -274,10 +271,7 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
                 Self::video_pad_token_id(metadata)?,
                 "video_token_id",
             ),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -289,10 +283,7 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         match modality {
             Modality::Image => Self::image_pad_token_id(metadata),
             Modality::Video => Self::video_pad_token_id(metadata),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -335,14 +326,18 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image | Modality::Video => Ok(Box::new(Qwen3VLProcessor::from_config_for(
-                preprocessor_config,
-                modality,
-            ))),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::Image | Modality::Video => {
+                let processor = Qwen3VLProcessor::from_config_for(preprocessor_config, modality);
+                processor.validate().map_err(|error| {
+                    ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason: error.to_string(),
+                    }
+                })?;
+                Ok(Box::new(processor))
+            }
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -372,10 +367,7 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         match modality {
             Modality::Image => self.prompt_replacements(metadata, preprocessed),
             Modality::Video => self.video_replacements(metadata, preprocessed, &[], None),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -414,45 +406,14 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         FrameSampling::EvenRounded
     }
 
-    fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // encoder_input is patchified: [total_patches, patch_features].
-        // patches_per_image tells how many patches belong to each image.
-        // image_grid_thw is [num_images, 3].
-        HashMap::from([
-            (
-                "pixel_values".to_string(),
-                FieldLayout::flat("patches_per_image"),
-            ),
-            ("image_grid_thw".to_string(), FieldLayout::Batched),
-            ("patches_per_image".to_string(), FieldLayout::Batched),
-            ("video_grid_thw".to_string(), FieldLayout::Batched),
-            ("patches_per_video".to_string(), FieldLayout::Batched),
-            ("video_second_per_grid".to_string(), FieldLayout::Batched),
-        ])
-    }
-
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         // One layout per modality. A video batch carries `patches_per_video`
         // and `video_grid_thw` and no image tensor at all, so slicing its
-        // patches by `patches_per_image` (the legacy map's one answer) fails
-        // at assembly for every video; the image batch is the mirror case.
-        match modality {
-            Modality::Video => EncoderFieldLayouts::new(
-                FieldLayout::flat("patches_per_video"),
-                HashMap::from([
-                    ("video_grid_thw".to_string(), FieldLayout::Batched),
-                    ("patches_per_video".to_string(), FieldLayout::Batched),
-                    ("video_second_per_grid".to_string(), FieldLayout::Batched),
-                ]),
-            ),
-            _ => EncoderFieldLayouts::new(
-                FieldLayout::flat("patches_per_image"),
-                HashMap::from([
-                    ("image_grid_thw".to_string(), FieldLayout::Batched),
-                    ("patches_per_image".to_string(), FieldLayout::Batched),
-                ]),
-            ),
-        }
+        // patches by `patches_per_image` fails at assembly for every video;
+        // the image batch is the mirror case. The entry declares no legacy
+        // field map: the trait's default reads one, and this override
+        // replaces that default.
+        grid_patch_layouts_for(modality)
     }
 
     fn keep_on_cpu_keys(&self) -> Vec<String> {
@@ -467,7 +428,10 @@ mod tests {
     use crate::{
         encoder_inputs::ModelSpecificValue,
         media::FrameSampling,
-        registry::{test_helpers::*, MediaItemInfo, ModelMetadata, ModelRegistry},
+        registry::{
+            test_helpers::*, MediaItemInfo, ModelMetadata, ModelRegistry, ModelRegistryError,
+            Tokenizer,
+        },
         types::{FieldLayout, ImageSize, Modality, TokenId, VideoSamplingInfo},
         vision::PreProcessorConfig,
     };
@@ -730,7 +694,7 @@ mod tests {
     fn qwen3_vl_declares_images_without_a_count_of_its_own() {
         use std::collections::HashMap;
 
-        use crate::registry::{ModelProcessorSpec, ModelRegistryError};
+        use crate::registry::ModelProcessorSpec;
 
         let tokenizer = TestTokenizer::new(&[("<|image_pad|>", 151655)]);
         let config = video_config("qwen3_vl");
@@ -779,7 +743,7 @@ mod tests {
     fn qwen3_vl_declares_video_without_a_count_of_its_own() {
         use std::collections::HashMap;
 
-        use crate::registry::{ModelProcessorSpec, ModelRegistryError};
+        use crate::registry::ModelProcessorSpec;
 
         let tokenizer = TestTokenizer::new(&[("<|video_pad|>", 151656)]);
         let config = video_config("qwen3_vl");
@@ -872,6 +836,134 @@ mod tests {
     }
 
     #[test]
+    fn cosmos3_matches_via_model_type() {
+        let tokenizer = TestTokenizer::new(&[("<|image_pad|>", 151655), ("<|video_pad|>", 151656)]);
+        let config = json!({
+            "model_type": "cosmos3_omni",
+            "image_token_id": 151655,
+            "video_token_id": 151656,
+        });
+        let metadata = ModelMetadata {
+            model_id: "custom-model",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let spec = registry
+            .lookup(&metadata)
+            .expect("should match a cosmos3 config");
+        assert_eq!(spec.name(), "qwen3_vl");
+        let limits = spec.modality_limits(&metadata).unwrap();
+        assert!(limits.contains_key(&Modality::Video));
+    }
+
+    /// The media tokens of an LFM3-VL checkpoint: the pads carry its own
+    /// names, so only the ids of its config find them.
+    const LFM3_IMAGE_PAD: u32 = 125_030;
+    const LFM3_VIDEO_PAD: u32 = 125_029;
+
+    fn lfm3_vl_tokenizer() -> TestTokenizer {
+        TestTokenizer::new(&[
+            ("<|image|>", LFM3_IMAGE_PAD),
+            ("<|video|>", LFM3_VIDEO_PAD),
+            ("<|vision_start|>", 125_009),
+            ("<|vision_end|>", 125_010),
+        ])
+    }
+
+    fn lfm3_vl_config() -> serde_json::Value {
+        json!({
+            "model_type": "lfm3_vl",
+            "image_token_id": LFM3_IMAGE_PAD,
+            "video_token_id": LFM3_VIDEO_PAD,
+            "vision_start_token_id": 125_009,
+            "vision_end_token_id": 125_010,
+        })
+    }
+
+    #[test]
+    fn lfm3_vl_matches_alias_via_model_type() {
+        use std::collections::HashMap;
+
+        let tokenizer = lfm3_vl_tokenizer();
+        let config = lfm3_vl_config();
+        let registry = ModelRegistry::new();
+        // Neither id names the family: the model type alone decides.
+        for model_id in ["custom-model", "org/some-vl-2b"] {
+            let metadata = ModelMetadata {
+                model_id,
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let spec = registry
+                .lookup(&metadata)
+                .expect("should match lfm3_vl alias");
+            assert_eq!(spec.name(), "qwen3_vl", "{model_id}");
+            // Image and video are declared as for the family: video because
+            // the config holds a video token id.
+            assert_eq!(
+                spec.modality_limits(&metadata).unwrap(),
+                HashMap::from([(Modality::Image, usize::MAX), (Modality::Video, usize::MAX)])
+            );
+            assert_eq!(
+                spec.placeholder_token_for(&metadata, Modality::Image)
+                    .unwrap(),
+                "<|image|>"
+            );
+            assert_eq!(
+                spec.placeholder_token_for(&metadata, Modality::Video)
+                    .unwrap(),
+                "<|video|>"
+            );
+        }
+    }
+
+    #[test]
+    fn lfm3_vl_video_splits_temporal_grid() {
+        // The model id names no family: the model type takes the layout of
+        // one stamped marker pair per temporal group.
+        assert_two_groups_at_the_assumed_rate("lfm3_vl", "custom-model");
+    }
+
+    /// The image section of an LFM3-VL processor config: a 200 x 120 picture
+    /// is raised to the smaller size edge (352 x 224, a 22 x 14 grid of
+    /// patches merged two by two) and its pad stands 77 times.
+    #[test]
+    fn lfm3_vl_image_is_prepared_by_its_own_section() {
+        let tokenizer = lfm3_vl_tokenizer();
+        let config = lfm3_vl_config();
+        let metadata = ModelMetadata {
+            model_id: "custom-model",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let spec = registry
+            .lookup(&metadata)
+            .expect("should match lfm3_vl alias");
+        let section = PreProcessorConfig::from_json(
+            r#"{"do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                "do_resize": true, "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 16,
+                "resample": 3, "rescale_factor": 0.00392156862745098,
+                "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+                "temporal_patch_size": 2}"#,
+        )
+        .unwrap();
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(200, 120, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 11) as u8, (x ^ y) as u8])
+        }));
+
+        let processor = spec
+            .vision_processor(&config, &section, Modality::Image)
+            .unwrap();
+        let prepared = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(prepared.feature_token_counts, [77]);
+        let replacements = spec.prompt_replacements(&metadata, &prepared).unwrap();
+        assert_eq!(replacements[0].tokens, vec![LFM3_IMAGE_PAD as TokenId; 77]);
+    }
+
+    #[test]
     fn qwen3_vl_layouts_are_modality_specific() {
         let tokenizer = TestTokenizer::new(&[("<|image_pad|>", 151655)]);
         let config = json!({
@@ -920,7 +1012,7 @@ mod tests {
     /// Knows the family's markers but cannot encode plain text.
     struct NoTextTokenizer(TestTokenizer);
 
-    impl crate::registry::Tokenizer for NoTextTokenizer {
+    impl Tokenizer for NoTextTokenizer {
         fn token_to_id(&self, token: &str) -> Option<u32> {
             self.0.token_to_id(token)
         }
@@ -959,7 +1051,7 @@ mod tests {
 
         assert_eq!(
             err,
-            crate::registry::ModelRegistryError::TextEncodingFailed {
+            ModelRegistryError::TextEncodingFailed {
                 spec: "qwen3_vl",
                 text: "<0.2 seconds>".to_string(),
             }

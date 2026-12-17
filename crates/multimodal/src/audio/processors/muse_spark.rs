@@ -16,7 +16,7 @@
 //! per-clip row counts in [`MUSE_SPARK_SAMPLES_PER_AUDIO_KEY`] so the batch
 //! can be split back per clip.
 
-use std::sync::Arc;
+use std::{borrow::Borrow, sync::Arc};
 
 use ndarray::Array2;
 use serde_json::Value;
@@ -73,7 +73,7 @@ impl MuseSparkAudioParams {
     /// config's `audio_config.patch_sizes` multiply to the samples per token
     /// as well, since the tower folds exactly that many. A checkpoint that
     /// states both must agree, or its audio cannot be encoded as it asks.
-    pub fn from_configs(
+    pub(crate) fn from_configs(
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
     ) -> Result<Self, MuseSparkAudioConfigError> {
@@ -171,12 +171,12 @@ impl Default for MuseSparkAudioProcessor {
 }
 
 impl MuseSparkAudioProcessor {
-    pub fn new(params: MuseSparkAudioParams) -> Self {
+    pub(crate) fn new(params: MuseSparkAudioParams) -> Self {
         Self { params }
     }
 
     /// The processor a checkpoint's configs describe.
-    pub fn from_configs(
+    pub(crate) fn from_configs(
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
     ) -> Result<Self, MuseSparkAudioConfigError> {
@@ -189,7 +189,7 @@ impl MuseSparkAudioProcessor {
 
     /// Tokens the tower emits for `samples` samples at its rate: the clip
     /// padded up to whole tokens.
-    pub fn token_count(&self, samples: usize) -> usize {
+    pub(crate) fn token_count(&self, samples: usize) -> usize {
         samples.div_ceil(self.params.samples_per_token)
     }
 
@@ -202,15 +202,23 @@ impl MuseSparkAudioProcessor {
         &self,
         clips: &[DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if clips.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        self.preprocess_clips(clips)
+    }
+
+    /// [`Self::preprocess_decoded`] over owned or borrowed clips, so the trait
+    /// reads the decoded audio of a shared clip in place.
+    fn preprocess_clips<D: Borrow<DecodedAudio>>(
+        &self,
+        clips: &[D],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        TransformError::if_empty(clips)?;
         let samples_per_token = self.params.samples_per_token;
         let mut samples: Vec<f32> = Vec::new();
         let mut token_counts = Vec::with_capacity(clips.len());
         let mut item_sizes = Vec::with_capacity(clips.len());
         let mut row_counts = Vec::with_capacity(clips.len());
         for (clip_index, clip) in clips.iter().enumerate() {
+            let clip = clip.borrow();
             if clip.sample_rate == 0 {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} has no sample rate"
@@ -272,8 +280,8 @@ impl AudioPreProcessor for MuseSparkAudioProcessor {
         &self,
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let decoded: Vec<DecodedAudio> = clips.iter().map(|clip| clip.decoded().clone()).collect();
-        self.preprocess_decoded(&decoded)
+        let decoded: Vec<&DecodedAudio> = clips.iter().map(|clip| clip.decoded()).collect();
+        self.preprocess_clips(&decoded)
     }
 }
 
@@ -341,6 +349,41 @@ mod tests {
         assert_eq!(output.feature_token_counts, vec![13]);
         assert_eq!(output.encoder_input.shape(), &[13 * 1_920, 1]);
         assert_eq!(rows(&output), vec![13 * 1_920]);
+    }
+
+    #[test]
+    fn shared_clips_preprocess_as_their_decoded_audio() {
+        use bytes::Bytes;
+
+        use crate::types::AudioSource;
+
+        let audios = [decoded(1_920 * 2 + 7, 24_000), decoded(16_001, 16_000)];
+        let clips: Vec<Arc<AudioClip>> = audios
+            .iter()
+            .map(|audio| {
+                Arc::new(AudioClip::new(
+                    Bytes::from_static(b"audio"),
+                    audio.clone(),
+                    AudioSource::InlineBytes,
+                    "audio-hash".to_string(),
+                ))
+            })
+            .collect();
+        let processor = MuseSparkAudioProcessor::default();
+        let shared = processor.preprocess(&clips).unwrap();
+        let owned = processor.preprocess_decoded(&audios).unwrap();
+        let bits = |output: &PreprocessedEncoderInputs| -> Vec<u32> {
+            output
+                .encoder_input
+                .flat_f32()
+                .iter()
+                .map(|sample| sample.to_bits())
+                .collect()
+        };
+        assert_eq!(bits(&shared), bits(&owned));
+        assert_eq!(shared.feature_token_counts, owned.feature_token_counts);
+        assert_eq!(shared.item_sizes, owned.item_sizes);
+        assert_eq!(rows(&shared), rows(&owned));
     }
 
     #[test]

@@ -40,20 +40,31 @@ scheduler ranks are started by :mod:`smg_grpc_servicer.sglang.headless`.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import socket
 import struct
 import time
 from array import array
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 import zmq
 
-from smg_grpc_servicer.sglang.config_view import EngineConfigView
+from smg_grpc_servicer.hostport import host_flags, host_port, parse_tcp_port, split_tcp_host_port
+from smg_grpc_servicer.sglang.compat import (
+    SchedulerOutputAdapter,
+    kv_events_supports_bind,
+    parse_kv_bind,
+    resolved_server_args,
+)
+from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
 from smg_grpc_servicer.sglang.hidden_states import new_hidden_rows
+from smg_grpc_servicer.sglang.mm_defaults import encoder_dtype
 from smg_grpc_servicer.sglang.request_traces import TRACE_HEADERS_KEY, RequestTraces
 
 if TYPE_CHECKING:
@@ -105,6 +116,7 @@ class WireReadyMessage(msgspec.Struct):
     local: bool | None = None
     headless: bool | None = None
     parallel_config_hash: str | None = None
+    engine_count: int | None = None
 
 
 class WireHandshakeAddresses(msgspec.Struct):
@@ -161,6 +173,16 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     # tensor of 32 KiB or more that way to a scheduler that declares it, and
     # inline to one that does not (an older plugin, which reads no such key).
     tensor_aux_frames: bool = True
+    # A served DeepSeek-V4.1 model's patch size and downsample ratio, off the
+    # model config this scheduler loads from its server arguments, as its
+    # model's is loaded (model overrides applied): SMG checks a V4.1 image
+    # batch's patch rows and spans against them. None for another model, or a
+    # config without both.
+    vision_patch_size: int | None = None
+    vision_downsample_ratio: int | None = None
+    # Role and layout advertised by the opt-in managed EPD scheduler plugin;
+    # None when managed EPD is disabled.
+    sglang_managed: dict[str, Any] | None = None
 
 
 # ----------------------------------------------------------------------------
@@ -236,9 +258,12 @@ class BatchTokenIDSlimOutput(msgspec.Struct, tag=True, array_like=True):
         kv_used_tokens: int = 0,
         kv_total_tokens: int = 0,
         hidden_rows: list[list[list[float]] | None] | None = None,
+        output_adapter: SchedulerOutputAdapter | None = None,
     ) -> BatchTokenIDSlimOutput:
-        if out.output_ids is None:
-            raise ValueError("BatchTokenIDOutput.output_ids is required on the slim wire")
+        """Normalize engine rows onto the unchanged wire. Streaming callers must
+        reuse their socket adapter so sparse counts survive between batches."""
+        adapter = output_adapter if output_adapter is not None else SchedulerOutputAdapter()
+        rows, prompt_tokens, cached_tokens = adapter.read(out)
         count = len(out.rids or [])
 
         def column(values, default):
@@ -263,13 +288,13 @@ class BatchTokenIDSlimOutput(msgspec.Struct, tag=True, array_like=True):
 
         return cls(
             rids=list(out.rids or []),
-            output_ids=[list(ids) for ids in out.output_ids],
+            output_ids=rows,
             finished_reasons=[str((r or {}).get("type") or "") for r in reasons],
             finished_messages=[(r or {}).get("message") for r in reasons],
             finished_matched=[matched(r) for r in reasons],
-            prompt_tokens=column(out.prompt_tokens, 0),
+            prompt_tokens=prompt_tokens,
             completion_tokens=column(out.completion_tokens, 0),
-            cached_tokens=column(out.cached_tokens, 0),
+            cached_tokens=cached_tokens,
             output_token_logprobs_val=[
                 list(v or []) for v in column(out.output_token_logprobs_val, None)
             ],
@@ -401,6 +426,8 @@ class BatchEmbeddingSlimOutput(msgspec.Struct, tag=True, array_like=True):
     def from_full(
         cls, out: BatchEmbeddingOutput, *, engine_index: int = 0, **load
     ) -> BatchEmbeddingSlimOutput:
+        """Encode terminal embeddings with dense or sparse engine counts."""
+        prompt_tokens, cached_tokens = SchedulerOutputAdapter().read_usage(out)
         count = len(out.rids or [])
 
         def column(values, default):
@@ -434,8 +461,8 @@ class BatchEmbeddingSlimOutput(msgspec.Struct, tag=True, array_like=True):
         return cls(
             rids=list(out.rids or []),
             embeddings=embeddings,
-            prompt_tokens=column(out.prompt_tokens, 0),
-            cached_tokens=column(out.cached_tokens, 0),
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
             finished_reasons=reasons,
             finished_messages=messages,
             finished_status=statuses,
@@ -739,12 +766,15 @@ class MsgpackSendSocket:
     """
 
     def __init__(self, engine_index: int = 0) -> None:
+        """Own the transport and per-request tracing, hidden rows and counts."""
         self.socket: zmq.Socket | None = None
         self.engine_index = engine_index
         self._load_probe: Callable[[], LoadSnapshot] | None = None
         # Requests whose outputs this side could not relay: SMG was told, the
         # scheduler was not; the receiver's next drain aborts them there.
         self.pending_aborts: deque[str] = deque()
+        # Managed controls require native release receipts, not synthetic errors.
+        self.managed_native_receipts = False
         self._relay_failures_logged: set[tuple[str, str]] = set()
         # The traces of the requests in flight (started by the receiver from
         # the caller's context, ended here on the terminal output).
@@ -752,6 +782,7 @@ class MsgpackSendSocket:
         # The elements of each request's cumulative hidden-state list already
         # consumed (the wire carries each output's new rows).
         self.hidden_rows = HiddenStateRows()
+        self.output_adapter = SchedulerOutputAdapter()
 
     def attach(
         self,
@@ -830,7 +861,14 @@ class MsgpackSendSocket:
                 )
             else:
                 logger.warning("zmq msgpack: could not relay a %s for %s: %s", kind, rids, exc)
-            for rid in rids:
+            reasons = getattr(output, "finished_reasons", None) or []
+            for index, rid in enumerate(rids):
+                if self.managed_native_receipts and not (
+                    (index < len(reasons) and reasons[index] is not None)
+                    or type(output).__name__ == "AbortReq"
+                ):
+                    self.pending_aborts.append(rid)
+                    continue
                 try:
                     self.send_terminal_abort(
                         rid, f"the scheduler's output could not be relayed: {exc}", status=None
@@ -855,6 +893,7 @@ class MsgpackSendSocket:
                     output,
                     engine_index=self.engine_index,
                     hidden_rows=self.hidden_rows.column(output),
+                    output_adapter=self.output_adapter,
                     **self._load_tail(),
                 )
             )
@@ -904,6 +943,7 @@ class MsgpackSendSocket:
     def send_terminal_abort(self, rid: str, message: str, status: int | None = 400) -> None:
         """One request's terminal ``abort`` output with no tokens; a request
         this side refused is the client's error (400) unless told otherwise."""
+        self.output_adapter.forget(rid)
         self._send_slim(
             BatchTokenIDSlimOutput(
                 rids=[rid],
@@ -1117,6 +1157,250 @@ def _unbounded(socket: zmq.Socket) -> zmq.Socket:
     return socket
 
 
+def _enable_ipv6_if_needed(sock: zmq.Socket, address: str) -> None:
+    """Enable dual-stack ``ZMQ_IPV6`` on ``sock`` for ``tcp://`` endpoints so
+    both bracketed IPv6 literals and IPv6-only DNS hostnames connect cleanly."""
+    if address.startswith("tcp://"):
+        sock.setsockopt(zmq.IPV6, 1)
+
+
+def _split_tcp_endpoint(endpoint: str) -> tuple[str, int] | None:
+    """Return ``(bare_host, port)`` for a valid ``tcp://<host>:<port>`` endpoint."""
+    if not endpoint.startswith("tcp://"):
+        return None
+    host, raw_port = split_tcp_host_port(endpoint)
+    port = parse_tcp_port(raw_port, allow_zero=True)
+    if not host or port is None:
+        return None
+    return host, port
+
+
+def _is_wildcard_host(host: str) -> bool:
+    """Whether ``host`` is a wildcard bind address (``*``, ``0.0.0.0``, ``::``)."""
+    return host_flags(host)[1]
+
+
+def _endpoint_bind_family(endpoint: str) -> int:
+    """Return the socket address family bound by a wildcard TCP ``endpoint``."""
+    parsed = _split_tcp_endpoint(endpoint)
+    if parsed is None:
+        return socket.AF_UNSPEC
+    host, _ = parsed
+    if host in ("*", "0.0.0.0"):
+        return socket.AF_INET
+    if host == "::":
+        return socket.AF_INET6
+    return socket.AF_UNSPEC
+
+
+def _resolve_node_host_for_peer(
+    peer_address: str | None,
+    *,
+    family: int = socket.AF_UNSPEC,
+) -> str | None:
+    """Resolve this node's reachable IP address for peers connecting from ``peer_address``.
+
+    Honors ``SGLANG_HOST_IP`` when explicitly set to a concrete host compatible
+    with ``family``, otherwise queries the OS routing table with a
+    non-transmitting UDP connect toward ``peer_address`` filtered by ``family``
+    so multi-homed and dual-stack hosts advertise an interface matching the
+    bound publisher's address family.
+    """
+    peer_parsed = _split_tcp_endpoint(peer_address) if peer_address else None
+    cross_host_peer = peer_parsed is not None and not host_flags(peer_parsed[0])[0]
+    raw = os.environ.get("SGLANG_HOST_IP", "").strip()
+    if raw:
+        bare = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+        bare_loopback, bare_wildcard = host_flags(bare) if bare else (False, True)
+        if bare and not bare_wildcard and not (cross_host_peer and bare_loopback):
+            is_ipv6 = ":" in bare
+            if (
+                (family == socket.AF_INET and not is_ipv6)
+                or (family == socket.AF_INET6 and is_ipv6)
+                or family == socket.AF_UNSPEC
+            ):
+                return bare
+    if peer_parsed is None:
+        return None
+    peer_host, peer_port = peer_parsed
+    if not peer_port:
+        return None
+    try:
+        infos = socket.getaddrinfo(peer_host, peer_port, family=family, type=socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    for resolved_family, socktype, proto, _, sockaddr in infos:
+        try:
+            with socket.socket(resolved_family, socktype, proto) as probe:
+                probe.connect(sockaddr)
+                local_ip = str(probe.getsockname()[0])
+            if local_ip and not _is_wildcard_host(local_ip):
+                return local_ip
+        except OSError:
+            continue
+    return None
+
+
+def _offset_sglang_kv_endpoint(endpoint: str, dp_rank: int) -> str:
+    """Mirror SGLang's ``ZmqEventPublisher.offset_endpoint_port`` for a rank."""
+    if not endpoint or dp_rank == 0:
+        return endpoint
+    if "inproc" in endpoint:
+        return f"{endpoint}_dp{dp_rank}"
+    parsed = _split_tcp_endpoint(endpoint)
+    if parsed is not None:
+        host, port = parsed
+        return f"tcp://{host_port(host, port + dp_rank)}"
+    return endpoint
+
+
+def _resolve_bound_kv_endpoint(endpoint: str, node_host: str | None) -> str:
+    """Rewrite a wildcard TCP bind address to ``node_host`` when address-family compatible."""
+    parsed = _split_tcp_endpoint(endpoint)
+    if parsed is None:
+        return endpoint
+    host, port = parsed
+    if _is_wildcard_host(host) and node_host:
+        is_ipv6_node = ":" in node_host
+        if host in ("*", "0.0.0.0") and is_ipv6_node:
+            # SGLang's ZmqEventPublisher binds IPv4 only for "*" / "0.0.0.0"
+            # (it does not set ZMQ_IPV6), so an IPv6 peer route is unreachable.
+            return endpoint
+        if host == "::" and not is_ipv6_node:
+            return endpoint
+        return f"tcp://{host_port(node_host, port)}"
+    return endpoint
+
+
+def scheduler_kv_events_config(
+    scheduler: Scheduler,
+    handshake_address: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve this rank's concrete ZMQ KV-event publisher config for the handshake.
+
+    Compatible with both SGLang v0.5.21 (where ``init_kv_events_publisher`` runs
+    after ``maybe_init_rust_server``) and v0.5.23+ (where it runs before and
+    exposes ``_local_pub_endpoint`` / ``_local_replay_endpoint``). Returns ``None``
+    when KV events are disabled, non-ZMQ, or connect-style (no listening socket).
+    """
+    kv_wrapper = getattr(scheduler, "kv_events_publisher", None)
+    if kv_wrapper is not None and not getattr(kv_wrapper, "enable_kv_cache_events", True):
+        return None
+
+    raw = getattr(scheduler.server_args, "kv_events_config", None)
+    if not raw:
+        return None
+    try:
+        config = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(config, Mapping) or config.get("publisher", "null") != "zmq":
+        return None
+
+    dp_rank = scheduler_dp_rank(scheduler)
+    publisher = getattr(kv_wrapper, "kv_event_publisher", None) if kv_wrapper is not None else None
+    bound_pub = getattr(publisher, "_local_pub_endpoint", None) if publisher is not None else None
+    bound_replay = (
+        getattr(publisher, "_local_replay_endpoint", None) if publisher is not None else None
+    )
+
+    raw_endpoint = str(config.get("endpoint") or "tcp://*:5557")
+    explicit_bind = parse_kv_bind(config.get("bind"))
+    supports_bind = kv_events_supports_bind()
+    if explicit_bind is False and supports_bind:
+        return None
+    if isinstance(bound_pub, str) and bound_pub:
+        effective_endpoint = bound_pub
+    else:
+        effective_endpoint = _offset_sglang_kv_endpoint(raw_endpoint, dp_rank)
+        parsed = _split_tcp_endpoint(effective_endpoint)
+        if parsed is not None:
+            host, _ = parsed
+            # SGLang's ZmqEventPublisher connects instead of binding concrete
+            # non-wildcard TCP PUB addresses unless the release supports `bind=True`
+            # (v0.5.23+); v0.5.21 drops `bind` and always connects on concrete IPs.
+            if not _is_wildcard_host(host) and not (explicit_bind is True and supports_bind):
+                return None
+
+    node_host = _resolve_node_host_for_peer(
+        handshake_address, family=_endpoint_bind_family(effective_endpoint)
+    )
+    resolved_endpoint = _resolve_bound_kv_endpoint(effective_endpoint, node_host)
+    if (
+        node_host is None
+        and handshake_address
+        and handshake_address.startswith("tcp://")
+        and (parsed_eff := _split_tcp_endpoint(effective_endpoint)) is not None
+        and _is_wildcard_host(parsed_eff[0])
+    ):
+        logger.warning(
+            "Could not resolve a node address matching KV-event publisher %s toward leader %s; "
+            "set SGLANG_HOST_IP to a routable address of that family or the leader KV relay will "
+            "be unavailable",
+            effective_endpoint,
+            handshake_address,
+        )
+
+    raw_replay = config.get("replay_endpoint")
+    effective_replay = (
+        bound_replay
+        if isinstance(bound_replay, str) and bound_replay
+        else (_offset_sglang_kv_endpoint(str(raw_replay), dp_rank) if raw_replay else None)
+    )
+    resolved_replay: str | None = None
+    if effective_replay:
+        replay_family = _endpoint_bind_family(effective_replay)
+        replay_host = (
+            node_host
+            if replay_family == _endpoint_bind_family(effective_endpoint)
+            else _resolve_node_host_for_peer(handshake_address, family=replay_family)
+        )
+        resolved_replay = _resolve_bound_kv_endpoint(effective_replay, replay_host)
+        if (
+            replay_host is None
+            and handshake_address
+            and handshake_address.startswith("tcp://")
+            and (parsed_replay := _split_tcp_endpoint(effective_replay)) is not None
+            and _is_wildcard_host(parsed_replay[0])
+        ):
+            logger.warning(
+                "Could not resolve a node address matching KV-event replay %s toward leader %s; "
+                "set SGLANG_HOST_IP to a routable address of that family or the leader KV relay "
+                "will be unavailable",
+                effective_replay,
+                handshake_address,
+            )
+
+    def _uint32_or_default(key: str, default: int) -> int:
+        value = config.get(key)
+        if value is None:
+            return default
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            try:
+                as_float = float(value)
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(as_float) or not as_float.is_integer():
+                return default
+            parsed = int(as_float)
+        # SGLang accepts non-positive queue sizes (e.g. -1) for unbounded Queue;
+        # Rust decodes wire metadata fields as u32, where 0 preserves unbounded.
+        return min(max(0, parsed), 0xFFFF_FFFF)
+
+    return {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": resolved_endpoint,
+        "replay_endpoint": resolved_replay,
+        "buffer_steps": _uint32_or_default("buffer_steps", 10_000),
+        "hwm": _uint32_or_default("hwm", 100_000),
+        "max_queue_size": _uint32_or_default("max_queue_size", 100_000),
+        "topic": str(config.get("topic") or ""),
+    }
+
+
 def connect_msgpack_engine(
     context: zmq.Context,
     handshake_address: str,
@@ -1138,12 +1422,16 @@ def connect_msgpack_engine(
     identity = engine_identity(engine_index)
 
     handshake = context.socket(zmq.DEALER)
+    _enable_ipv6_if_needed(handshake, handshake_address)
     handshake.setsockopt(zmq.IDENTITY, identity)
     handshake.connect(handshake_address)
     logger.info("zmq msgpack handshake: dialing %s", handshake_address)
-    handshake.send(encode(WireReadyMessage(status="HELLO", local=True, headless=True)))
+    hello = WireReadyMessage(
+        status="HELLO", local=True, headless=True, engine_count=ready_response.data_parallel_size
+    )
+    handshake.send(encode(hello))
     init = decode_init(_recv_init_with_timeout(handshake)[-1])
-    handshake.send(encode(WireReadyMessage(status="READY", local=True, headless=True)))
+    handshake.send(encode(msgspec.structs.replace(hello, status="READY")))
     if not init.addresses.inputs or not init.addresses.outputs:
         raise ValueError(
             "zmq msgpack handshake: INIT carried no input/output addresses: "
@@ -1153,11 +1441,13 @@ def connect_msgpack_engine(
     logger.info("zmq msgpack handshake: INIT input=%s output=%s", input_address, output_address)
 
     input_socket = _unbounded(context.socket(zmq.DEALER))
+    _enable_ipv6_if_needed(input_socket, input_address)
     input_socket.setsockopt(zmq.IDENTITY, identity)
     input_socket.connect(input_address)
     input_socket.send(encode(ready_response))
 
     output_socket = _unbounded(context.socket(zmq.PUSH))
+    _enable_ipv6_if_needed(output_socket, output_address)
     output_socket.connect(output_address)
     sender.attach(output_socket, engine_index, load_probe)
 
@@ -1203,7 +1493,12 @@ def scheduler_dp_rank(scheduler: Scheduler) -> int:
 
         state = get_parallel()
     rank = _parallel_rank(state, "dp_rank") or 0
-    if (EngineConfigView(scheduler.server_args).server_args.attn_dp_size or 1) <= 1:
+    attn_dp_size = _parallel_rank(state, "attn_dp_size")
+    if attn_dp_size is None:
+        attn_dp_size = EngineConfigView(
+            resolved_server_args(scheduler.server_args)
+        ).server_args.attention_dp_width
+    if attn_dp_size <= 1:
         return rank
     attn_rank = _parallel_rank(state, "attn_dp_rank")
     return rank if attn_rank is None else attn_rank
@@ -1230,11 +1525,11 @@ def request_layouts() -> dict[str, list[str]]:
         TokenizedEmbeddingReqInput,
         TokenizedGenerateReqInput,
     )
-    from sglang.srt.managers.schedule_batch import (
-        MultimodalDataItem,
-        MultimodalProcessorOutput,
-    )
     from sglang.srt.sampling.sampling_params import SamplingParams
+
+    from smg_grpc_servicer.sglang.compat import get_multimodal_types
+
+    _, MultimodalDataItem, MultimodalProcessorOutput = get_multimodal_types()
 
     return {
         cls.__name__: list(cls.__struct_fields__)
@@ -1251,7 +1546,7 @@ def request_layouts() -> dict[str, list[str]]:
 
 def ready_response_for_scheduler(scheduler: Scheduler) -> WireEngineCoreReadyResponse:
     """The facts SMG reads at registration, from a loaded scheduler."""
-    args = scheduler.server_args
+    args = resolved_server_args(scheduler.server_args)
     view = EngineConfigView(args).server_args
     page_size = int(getattr(scheduler, "page_size", 1) or 1)
     max_total = int(getattr(scheduler, "max_total_num_tokens", 0) or 0)
@@ -1266,11 +1561,14 @@ def ready_response_for_scheduler(scheduler: Scheduler) -> WireEngineCoreReadyRes
     attention_dp_width = view.attention_dp_width
     attention_split = attention_dp_width * (view.attn_cp_size or 1)
     attn_tp_size = max(1, tp_size // attention_split) if attention_split > 1 else tp_size
+    vision = v41_vision(getattr(scheduler.model_config, "hf_config", None))
+    vision_patch_size, vision_downsample_ratio = vision or (None, None)
     return WireEngineCoreReadyResponse(
         max_model_len=int(scheduler.model_config.context_len),
         num_gpu_blocks=max_total // page_size,
         block_size=page_size,
         dtype=wire_dtype(scheduler.model_config.dtype),
+        multimodal_encoder_dtype=encoder_dtype(None, lambda: scheduler.model_config.dtype),
         vllm_version=f"sglang-{_sglang_version()}",
         world_size=tp_size * pp_size,
         # The schedulers the engine runs, one handshake each, as the launcher
@@ -1289,6 +1587,8 @@ def ready_response_for_scheduler(scheduler: Scheduler) -> WireEngineCoreReadyRes
         instance_id=str(args.served_model_name or scheduler.model_config.model_path),
         kv_cache_size_tokens=max_total,
         positional_layouts=request_layouts(),
+        vision_patch_size=vision_patch_size,
+        vision_downsample_ratio=vision_downsample_ratio,
     )
 
 
@@ -1302,11 +1602,15 @@ def connect_scheduler(
     """Handshake this (rank-zero) scheduler with SMG and return its request
     source. Each DP rank dials with its own identity, ``engine_index +
     dp_rank``; SMG tells ranks apart, and routes requests back, by it."""
+    ready = ready_response_for_scheduler(scheduler)
+    kv_events_config = scheduler_kv_events_config(scheduler, handshake_address)
+    if kv_events_config is not None:
+        ready = msgspec.structs.replace(ready, kv_events_config=kv_events_config)
     return connect_msgpack_engine(
         context,
         handshake_address,
         int(engine_index) + scheduler_dp_rank(scheduler),
-        ready_response_for_scheduler(scheduler),
+        ready,
         int(scheduler.model_config.vocab_size),
         sender,
         # The load inquirer is built after this point of Scheduler.__init__.

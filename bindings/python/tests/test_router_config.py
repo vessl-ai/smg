@@ -7,11 +7,15 @@ including validation of configuration parameters and their interactions.
 
 import inspect
 import re
+import subprocess
+import sys
+from textwrap import dedent
 from unittest.mock import MagicMock, patch
 
 import pytest
-from smg.launch_router import RouterArgs, launch_router
+from smg.launch_router import RouterArgs, launch_router, parse_router_args
 from smg.router import Router, build_control_plane_auth_config, policy_from_str
+from smg.router_args import DOCUMENT_REPLACES
 from smg.smg_rs import PolicyType
 from smg.smg_rs import Router as _Router
 
@@ -119,6 +123,18 @@ class TestRouterConfigValidation:
 
         args = RouterArgs(cache_threshold=1.0)
         assert args.cache_threshold == 1.0
+
+    def test_a_line_with_no_policy_builds_cache_aware(self, tmp_path):
+        args = parse_router_args(["--cache-threshold", "2"])
+        args.storage_hook_wasm_path = str(tmp_path / "missing.wasm")
+        with pytest.raises(ValueError, match="cache_threshold"):
+            Router.from_args(args).start()
+        with pytest.raises(ValueError, match="cache_threshold"):
+            _Router(
+                worker_urls=[],
+                cache_threshold=2,
+                storage_hook_wasm_path=args.storage_hook_wasm_path,
+            ).start()
 
     def test_balance_threshold_validation(self):
         """Test load balancing threshold validation."""
@@ -249,6 +265,7 @@ class TestRouterConfigValidation:
         assert args.worker_ports_annotation == "smg.ai/worker-ports"
         assert args.kv_connector_annotation == "smg.ai/kv-connector"
         assert args.kv_engine_id_annotation == "smg.ai/kv-engine-id"
+        assert args.pairing_protocol_label == "smg.ai/pairing-protocol"
 
     def test_prometheus_config_validation(self):
         """Test Prometheus configuration validation."""
@@ -575,27 +592,6 @@ class TestRouterConstructorSignature:
         assert tail == sorted(tail), out_of_place(tail)
 
 
-class TestRouterParserChoice:
-    """The launcher reads with Symphony unless ``--parser legacy`` is given: ``RouterArgs.parser``
-    is what ``Router.from_args`` hands to ``_Router(...)``, by name, so the binding's own
-    signature default never decides for a launcher-started router. The binding stores the
-    name and checks it, like every other name, when the router starts."""
-
-    @staticmethod
-    def parser_handed_to_the_binding(args: RouterArgs) -> str:
-        with patch("smg.router._Router") as binding:
-            Router.from_args(args)
-        binding.assert_called_once()
-        return binding.call_args.kwargs["parser"]
-
-    def test_the_launcher_hands_its_default_symphony_to_the_binding(self):
-        assert RouterArgs().parser == "symphony"
-        assert self.parser_handed_to_the_binding(RouterArgs()) == "symphony"
-
-    def test_legacy_is_handed_to_the_binding_as_spelled(self):
-        assert self.parser_handed_to_the_binding(RouterArgs(parser="legacy")) == "legacy"
-
-
 class TestControlPlaneAuthHalfJwt:
     """An issuer without an audience (or the reverse) is refused, not a silently open control plane."""
 
@@ -607,11 +603,179 @@ class TestControlPlaneAuthHalfJwt:
         assert build_control_plane_auth_config({}) is None
 
 
+@pytest.fixture
+def policy_document(tmp_path):
+    def write(policy, *, kind=None):
+        path = tmp_path / "routing.yaml"
+        yaml = (
+            "apiVersion: smg.policy/v1\n"
+            "generation: 1\n"
+            "profiles:\n"
+            f"  {policy}:\n"
+            "    filter: [healthy, not-overloaded, not-tried]\n"
+            f"    pick: {policy.replace('_', '-')}\n"
+            "bindings:\n"
+            "  - match: {model: '*'}\n"
+            f"    profile: {policy}\n"
+        )
+        if kind is not None:
+            yaml += f"kind: {kind}\n"
+        path.write_text(yaml)
+        return path
+
+    return write
+
+
+class TestPolicyDocument:
+    """The plain start runs the policy document it was given, and a routing option
+    beside a document is refused by its name."""
+
+    @staticmethod
+    def assert_start_refusal(path, named, *flags):
+        # Each start installs a process-wide metrics recorder, so each runs in a
+        # process of its own. A storage hook that is not there stops a start that
+        # accepted its document before anything binds.
+        code = dedent("""
+            import sys
+            from pathlib import Path
+
+            from smg.launch_router import parse_router_args
+            from smg.router import Router
+
+            path = Path(sys.argv[1])
+            args = parse_router_args(
+                ["--grand-central", "on", "--policy-spec", str(path), *sys.argv[2:]]
+            )
+            args.storage_hook_wasm_path = str(path.with_name("missing.wasm"))
+            Router.from_args(args).start()
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", code, str(path), *flags],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 1, result.stderr
+        # The start ends in Grand Central's refusal of the document, which
+        # names what the document wrote. The words between are the Grand Central crate's,
+        # and no case here holds them.
+        refusals = [
+            line for line in result.stderr.splitlines() if line.startswith("RuntimeError: ")
+        ]
+        assert len(refusals) == 1, result.stderr
+        assert refusals[0].startswith("RuntimeError: Grand Central: "), result.stderr
+        assert named in refusals[0], result.stderr
+
+    @pytest.mark.parametrize(
+        "mode",
+        [(), ("--pd-disaggregation",), ("--epd-disaggregation",)],
+        ids=["regular", "pd", "epd"],
+    )
+    def test_the_plain_start_takes_the_document(self, policy_document, mode):
+        path = policy_document("round_robin", kind="PolicySpec")
+        self.assert_start_refusal(path, '"PolicySpec"', *mode)
+
+    @pytest.mark.parametrize(
+        ("flags", "named"),
+        [
+            (["--policy", "round_robin"], "policy='round_robin'"),
+            (["--cache-threshold", "0.7"], "cache_threshold=0.7"),
+            (["--pd-disaggregation", "--prefill-policy", "random"], "prefill_policy='random'"),
+            (["--disable-worker-overload-protection"], "worker_overload_protection=False"),
+        ],
+    )
+    def test_a_routing_option_set_beside_a_document_is_refused_by_name(
+        self, policy_document, flags, named
+    ):
+        path = policy_document("round_robin")
+        args = parse_router_args(["--grand-central", "on", "--policy-spec", str(path), *flags])
+        with pytest.raises(ValueError) as refusal:
+            Router.from_args(args)
+        assert str(refusal.value) == (
+            f"A policy document replaces the routing settings, and these are set beside it: {named}"
+        )
+
+    def test_the_constructor_names_every_setting_in_one_refusal(self, tmp_path):
+        # A policy name and a tuning value together: one list, in the launcher's order.
+        named = "these are set beside it: policy, cache_threshold, prefill_policy$"
+        with pytest.raises(ValueError, match=named):
+            _Router(
+                worker_urls=[],
+                grand_central="on",
+                policy_spec=str(tmp_path / "routing.yaml"),
+                policy=PolicyType.Random,
+                prefill_policy=PolicyType.Random,
+                cache_threshold=0.5,
+            ).start()
+
+    @staticmethod
+    def moved(name):
+        """A value of ``name`` that is not the launcher's default."""
+        default = getattr(RouterArgs(), name)
+        if name in ("policy", "prefill_policy", "decode_policy", "encode_policy"):
+            return PolicyType.Random
+        if isinstance(default, bool):
+            return not default
+        if isinstance(default, (int, float)):
+            return default + 1
+        if isinstance(default, str):
+            return default + "-moved"
+        if isinstance(default, (list, tuple)):
+            return [*default, 1]
+        return "moved" if "str" in str(RouterArgs.__annotations__[name]) else 1
+
+    @pytest.mark.parametrize("name", DOCUMENT_REPLACES)
+    def test_the_constructor_refuses_each_setting_a_document_replaces(self, tmp_path, name):
+        # The launcher refuses these by its own defaults. A host that builds
+        # the router itself meets the same refusal, before anything starts.
+        router = _Router(
+            worker_urls=[],
+            grand_central="on",
+            policy_spec=str(tmp_path / "routing.yaml"),
+            **{name: self.moved(name)},
+        )
+        with pytest.raises(ValueError, match=f"these are set beside it: {name}$"):
+            router.start()
+
+    def test_the_overload_thresholds_stand_beside_a_document(self, policy_document):
+        # No document names an overload threshold: the gateway builds its
+        # worker objects with the two unless the document switches its overload
+        # block off, so both stand beside a document.
+        flags = ["--worker-overload-waiting-requests", "32", "--worker-overload-token-usage", "0.9"]
+        path = policy_document("round_robin")
+        args = parse_router_args(["--grand-central", "on", "--policy-spec", str(path), *flags])
+        assert args.options_a_document_replaces() == []
+        assert args.worker_overload_waiting_requests == 32
+        assert args.worker_overload_token_usage == pytest.approx(0.9)
+        Router.from_args(args)
+        # The native start refuses by its own copy of the list. With the two
+        # beside it the start reads the document: it ends in the document's
+        # own refusal.
+        refused = policy_document("round_robin", kind="PolicySpec")
+        self.assert_start_refusal(refused, '"PolicySpec"', *flags)
+
+    def test_the_routing_options_at_their_defaults_stand_beside_a_document(self, policy_document):
+        # The chart's line carries these six at their defaults on every render.
+        line = [
+            "--cache-threshold=0.3",
+            "--balance-abs-threshold=64",
+            "--balance-rel-threshold=1.5",
+            "--eviction-interval-secs=120",
+            "--max-tree-size=67108864",
+            "--block-size=16",
+        ]
+        path = policy_document("round_robin")
+        args = parse_router_args(["--grand-central", "on", "--policy-spec", str(path), *line])
+        assert args.options_a_document_replaces() == []
+        Router.from_args(args)
+
+
 class TestKeywordOnlyParametersOfTheCliFlags:
-    """The parameters behind the CLI's --engine-metrics, --pd-pairing-mode,
-    --runtime-worker-threads, --webrtc-bind-addr and --webrtc-stun-server are
-    keyword-only (no positional slot to keep) with the CLI's defaults, and a value
-    the CLI refuses is refused before anything starts."""
+    """The parameters behind the CLI's --engine-metrics, --grand-central,
+    --grouped-dp-sticky, --pd-pairing-mode, --policy-spec, --runtime-worker-threads, --webrtc-bind-addr and
+    --webrtc-stun-server are keyword-only (no positional slot to keep) with the
+    CLI's defaults, and a value the CLI refuses is refused before anything starts."""
 
     def test_keyword_only_with_the_cli_defaults(self):
         import inspect
@@ -619,13 +783,19 @@ class TestKeywordOnlyParametersOfTheCliFlags:
         params = inspect.signature(_Router).parameters
         for name in (
             "engine_metrics",
+            "grand_central",
+            "grand_central_answer_wait_ms",
+            "grouped_dp_sticky",
             "pd_pairing_mode",
+            "policy_spec",
             "runtime_worker_threads",
             "webrtc_bind_addr",
             "webrtc_stun_server",
         ):
             assert params[name].kind is inspect.Parameter.KEYWORD_ONLY, name
         assert params["engine_metrics"].default is False
+        assert params["grand_central_answer_wait_ms"].default == 5
+        assert params["policy_spec"].default is None
         assert params["runtime_worker_threads"].default is None
         assert params["webrtc_bind_addr"].default is None
         assert params["webrtc_stun_server"].default is None
@@ -633,6 +803,60 @@ class TestKeywordOnlyParametersOfTheCliFlags:
     def test_an_unknown_pairing_mode_is_refused(self):
         with pytest.raises(ValueError, match="pd_pairing_mode"):
             _Router(worker_urls=["http://w:8000"], pd_pairing_mode="sideways").start()
+
+    def test_an_unknown_grouped_dp_pinning_is_refused(self):
+        with pytest.raises(ValueError, match="grouped_dp_sticky"):
+            _Router(worker_urls=["http://w:8000"], grouped_dp_sticky="round_robin").start()
+
+    def test_an_unknown_grand_central_value_is_refused(self):
+        with pytest.raises(ValueError, match=r"grand_central.*other.*expected 'on' or 'off'"):
+            _Router(worker_urls=["http://w:8000"], grand_central="other").start()
+
+    @pytest.mark.parametrize(("value", "expected"), [(None, 5), ("1", 1), ("37", 37), ("50", 50)])
+    def test_the_controller_answer_wait_reaches_the_native_router(self, value, expected):
+        flags = [] if value is None else ["--grand-central-answer-wait-ms", value]
+        args = parse_router_args(flags)
+        with patch("smg.router._Router") as constructor:
+            Router.from_args(args)
+        assert constructor.call_args.kwargs["grand_central_answer_wait_ms"] == expected
+
+    @pytest.mark.parametrize("wait", ["-1", "0", "51", "1.5", "1_0", str(2**64)])
+    def test_the_controller_answer_wait_refusal_names_the_range(self, wait, capsys):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--grand-central-answer-wait-ms", wait])
+        assert "1 to 50" in capsys.readouterr().err.splitlines()[-1]
+
+    @pytest.mark.parametrize("wait", [-(2**63) - 1, 2**63, 1.5])
+    def test_the_native_router_names_the_controller_answer_wait_range_on_conversion(self, wait):
+        with pytest.raises(ValueError, match="grand_central_answer_wait_ms.*1 to 50"):
+            _Router(worker_urls=[], grand_central_answer_wait_ms=wait)
+
+    @pytest.mark.parametrize("wait", [-1, 0, 51])
+    def test_the_native_router_checks_the_controller_answer_wait_on_both_paths(self, wait, capfd):
+        router = _Router(worker_urls=[], print_policy_spec=True, grand_central_answer_wait_ms=wait)
+        with pytest.raises(SystemExit) as refused:
+            router.start()
+        assert refused.value.code == 1
+        assert "1 to 50" in capfd.readouterr().err
+        with pytest.raises(ValueError, match="grand_central_answer_wait_ms.*1 to 50"):
+            _Router(
+                worker_urls=["http://w:8000"],
+                grand_central_answer_wait_ms=wait,
+                retry_initial_backoff_ms=0,
+            ).start()
+
+    def test_a_document_path_reaches_the_configuration(self, tmp_path):
+        path = tmp_path / "routing.yaml"
+        path.write_text("apiVersion: smg.policy/v1\nprofiles: {default: {pick: random}}\n")
+        options = {
+            "worker_urls": ["http://w:8000"],
+            "policy_spec": str(path),
+            "retry_initial_backoff_ms": 0,
+        }
+        with pytest.raises(ValueError, match=r"policy_spec.*" + re.escape(str(path))):
+            _Router(**options).start()
+        with pytest.raises(ValueError, match=r"retry\.initial_backoff_ms"):
+            _Router(**options, grand_central="on").start()
 
     def test_zero_runtime_threads_is_refused(self):
         with pytest.raises(ValueError, match="runtime_worker_threads"):

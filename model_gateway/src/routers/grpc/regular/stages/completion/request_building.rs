@@ -19,8 +19,8 @@ use crate::routers::{
         backend_client::BackendClient,
         common::stages::{helpers, BuildStage},
         context::{
-            stage_output, AttemptStamp, BuildOutput, ClientSelection, CompletionItem,
-            ExecutionPlan, ExecutionPlanKind, PreparationOutput, RequestContext, WorkerSelection,
+            stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan, PlanSettings,
+            PreparationOutput, RequestContext, WorkerSelection,
         },
         proto_wrapper::ProtoGenerateRequest,
         spec::{CompletionResponseSpec, ResponseSpec},
@@ -28,16 +28,12 @@ use crate::routers::{
 };
 
 pub(crate) struct CompletionRequestBuildingStage {
-    inject_pd_metadata: bool,
-    plan_kind: ExecutionPlanKind,
+    settings: PlanSettings,
 }
 
 impl CompletionRequestBuildingStage {
-    pub fn new(inject_pd_metadata: bool, plan_kind: ExecutionPlanKind) -> Self {
-        Self {
-            inject_pd_metadata,
-            plan_kind,
-        }
+    pub fn new(settings: PlanSettings) -> Self {
+        Self { settings }
     }
 
     /// Build one backend request for one prompt. PD bootstrap rooms are minted
@@ -47,7 +43,7 @@ impl CompletionRequestBuildingStage {
         &self,
         builder_client: &BackendClient,
         request_id: String,
-        item: &CompletionItem,
+        token_ids: Vec<u32>,
         completion_request: &CompletionRequest,
         sampling_mask: Option<helpers::SamplingDefaultsMask>,
         workers: Option<&WorkerSelection>,
@@ -55,12 +51,7 @@ impl CompletionRequestBuildingStage {
         // A completion carries no media: the ids are the prompt and the text
         // stays off the wire (see `helpers::wire_prompt_text`).
         let mut proto_request = builder_client
-            .build_completion_request(
-                request_id,
-                completion_request,
-                String::new(),
-                item.token_ids.clone(),
-            )
+            .build_completion_request(request_id, completion_request, String::new(), token_ids)
             .map_err(|e| {
                 error!(
                     function = "CompletionRequestBuildingStage::build",
@@ -76,7 +67,7 @@ impl CompletionRequestBuildingStage {
         let sampling_baseline =
             helpers::apply_sampling_defaults(&mut proto_request, sampling_mask, workers);
 
-        if self.inject_pd_metadata {
+        if self.settings.inject_pd_metadata {
             if let Some(workers) = workers {
                 helpers::maybe_inject_pd_metadata(&mut proto_request, workers);
             }
@@ -96,12 +87,14 @@ impl CompletionRequestBuildingStage {
 #[async_trait]
 impl BuildStage for CompletionRequestBuildingStage {
     async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+        // The build is the preparation's last reader: each prompt's ids, and
+        // its text where the echo asks for it, move into what the build makes.
         let prep = stage_output(
-            ctx.state.preparation.as_ref(),
+            ctx.state.preparation.take(),
             "CompletionRequestBuildingStage::build",
         )?;
 
-        let PreparationOutput::Completion { items, .. } = prep else {
+        let PreparationOutput::Completion { mut items, .. } = prep else {
             error!(
                 function = "CompletionRequestBuildingStage::build",
                 "Preparation output is not a completion"
@@ -121,7 +114,10 @@ impl BuildStage for CompletionRequestBuildingStage {
         // The echo prepends each prompt's text: a text prompt as sent, a token
         // prompt decoded, both prepared above.
         let prompt_texts = if completion_request.echo {
-            items.iter().map(|item| item.text.clone()).collect()
+            items
+                .iter_mut()
+                .map(|item| std::mem::take(&mut item.text))
+                .collect()
         } else {
             Vec::new()
         };
@@ -141,7 +137,7 @@ impl BuildStage for CompletionRequestBuildingStage {
         // residual trim obligation.
         let tokenizer = ctx.tokenizer_arc();
 
-        let (plan, id_stamp) = match items.as_slice() {
+        let (plan, id_stamp) = match items.as_mut_slice() {
             [] => {
                 return Err(error::internal_error(
                     "preparation_not_completed",
@@ -158,7 +154,7 @@ impl BuildStage for CompletionRequestBuildingStage {
                 let (mut proto_request, baseline) = self.build_proto_request(
                     builder_client,
                     request_id,
-                    item,
+                    std::mem::take(&mut item.token_ids),
                     &completion_request,
                     sampling_mask,
                     workers,
@@ -167,7 +163,7 @@ impl BuildStage for CompletionRequestBuildingStage {
                 ctx.state.response.router_stop_obligations = builder_client
                     .finalize_generate_request(&mut proto_request, tokenizer.as_ref());
                 (
-                    ExecutionPlan::generate(self.plan_kind, proto_request),
+                    ExecutionPlan::generate(self.settings.plan_kind, proto_request),
                     id_stamp,
                 )
             }
@@ -179,11 +175,11 @@ impl BuildStage for CompletionRequestBuildingStage {
                     disaggregated,
                 );
                 let mut requests = Vec::with_capacity(batch_items.len());
-                for (i, item) in batch_items.iter().enumerate() {
+                for (i, item) in batch_items.iter_mut().enumerate() {
                     let (mut proto_request, baseline) = self.build_proto_request(
                         builder_client,
                         helpers::batch_sub_id(&shared_request_id, i, batch_stamp.unique_subs),
-                        item,
+                        std::mem::take(&mut item.token_ids),
                         &completion_request,
                         sampling_mask,
                         workers,
@@ -201,7 +197,7 @@ impl BuildStage for CompletionRequestBuildingStage {
                 }
                 (
                     ExecutionPlan::Batch {
-                        kind: self.plan_kind,
+                        kind: self.settings.plan_kind,
                         shared_request_id,
                         requests,
                     },
@@ -220,7 +216,7 @@ impl BuildStage for CompletionRequestBuildingStage {
                 id: id_stamp,
                 sampling_mask,
                 sampling_baseline,
-                inject_pd_metadata: self.inject_pd_metadata,
+                inject_pd_metadata: self.settings.inject_pd_metadata,
                 tool_constraint: None,
             },
         })
@@ -233,8 +229,12 @@ impl BuildStage for CompletionRequestBuildingStage {
     #[cfg(test)]
     fn signature(&self) -> String {
         format!(
-            "CompletionRequestBuildingStage(inject_pd_metadata={}, {:?})",
-            self.inject_pd_metadata, self.plan_kind
+            "CompletionRequestBuildingStage({})",
+            self.settings.signature()
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/completion/request_building/tests.rs"]
+mod tests;

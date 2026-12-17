@@ -89,19 +89,18 @@ impl TlsMockWorker {
         ensure_crypto_provider();
 
         let config = self.config.clone();
-        let port = config.read().await.port;
+        let configured_port = config.read().await.port;
         let require_client_cert = config.read().await.require_client_cert;
 
-        // If port is 0, find an available port
-        let port = if port == 0 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let port = listener.local_addr()?.port();
-            drop(listener);
+        // Bound here and handed to the server below: a port of the system's
+        // choice (the config left it 0) is never released between the two,
+        // so no other test of the binary can be given it.
+        let listener =
+            std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], configured_port)))?;
+        let port = listener.local_addr()?.port();
+        if configured_port == 0 {
             config.write().await.port = port;
-            port
-        } else {
-            port
-        };
+        }
 
         let app = Router::new()
             .route("/health", get(health_handler))
@@ -125,12 +124,11 @@ impl TlsMockWorker {
             build_tls_config(server_cert_path, server_key_path).await?
         };
 
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = axum_server::from_tcp_rustls(listener, rustls_config)?;
 
         // Spawn the server in a separate task
         let handle = tokio::spawn(async move {
-            let server =
-                axum_server::bind_rustls(addr, rustls_config).serve(app.into_make_service());
+            let server = server.serve(app.into_make_service());
 
             tokio::select! {
                 result = server => {
@@ -188,26 +186,20 @@ fn build_mtls_config_sync(
     key_path: &Path,
     ca_cert_path: &Path,
 ) -> Result<RustlsConfig, Box<dyn std::error::Error + Send + Sync>> {
-    use std::io::BufReader;
-
-    use rustls_pemfile::{certs, pkcs8_private_keys};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 
     // Read server certificate
-    let cert_file = std::fs::File::open(cert_path)?;
-    let mut reader = BufReader::new(cert_file);
-    let cert_chain: Vec<_> = certs(&mut reader).filter_map(|r| r.ok()).collect();
+    let cert_chain: Vec<_> = CertificateDer::pem_file_iter(cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     // Read server private key
-    let key_file = std::fs::File::open(key_path)?;
-    let mut reader = BufReader::new(key_file);
-    let private_key = pkcs8_private_keys(&mut reader)
-        .next()
-        .ok_or("No private key found")??;
+    let private_key = PrivatePkcs8KeyDer::from_pem_file(key_path)?;
 
     // Read CA certificate for client verification
-    let ca_file = std::fs::File::open(ca_cert_path)?;
-    let mut reader = BufReader::new(ca_file);
-    let ca_certs: Vec<_> = certs(&mut reader).filter_map(|r| r.ok()).collect();
+    let ca_certs: Vec<_> = CertificateDer::pem_file_iter(ca_cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     // Build root certificate store for client verification
     let mut root_store = RootCertStore::empty();

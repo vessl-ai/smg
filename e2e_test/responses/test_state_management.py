@@ -120,7 +120,7 @@ class _StateManagementCloudBase:
 
     def test_previous_response_id_invalid(self, model, api_client):
         """Test using invalid previous_response_id."""
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)):
+        with pytest.raises((openai.NotFoundError, smg_client.NotFoundError)):
             api_client.responses.create(
                 model=model,
                 input="Test",
@@ -142,7 +142,7 @@ class _StateManagementCloudBase:
         resp = api_client.responses.create(model=model, input="Hello", store=False)
         assert resp.id is not None
 
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)):
+        with pytest.raises((openai.NotFoundError, smg_client.NotFoundError)):
             api_client.responses.create(
                 model=model,
                 input="Follow up",
@@ -225,7 +225,7 @@ class TestStateManagementOracleCustom(_StateManagementCloudBase):
 @pytest.mark.gpu(1)
 @pytest.mark.e2e
 @pytest.mark.model("Qwen/Qwen2.5-14B-Instruct")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--history-backend", "memory"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3", "--history-backend", "memory"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 @pytest.mark.parametrize("api_client", ["openai", "smg"], indirect=True)
 class TestStateManagementLocal:
@@ -237,7 +237,7 @@ class TestStateManagementLocal:
 
     def test_previous_response_id_invalid(self, model, api_client):
         """Test using invalid previous_response_id."""
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)):
+        with pytest.raises((openai.NotFoundError, smg_client.NotFoundError)):
             api_client.responses.create(
                 model=model,
                 input="Test",
@@ -331,7 +331,7 @@ class TestStateManagementLocal:
         resp = api_client.responses.create(model=model, input="Hello", store=False)
         assert resp.id is not None
 
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)):
+        with pytest.raises((openai.NotFoundError, smg_client.NotFoundError)):
             api_client.responses.create(
                 model=model,
                 input="Follow up",
@@ -370,7 +370,7 @@ class TestStateManagementGptOss:
 
     def test_previous_response_id_invalid(self, model, api_client):
         """Test using invalid previous_response_id."""
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)):
+        with pytest.raises((openai.NotFoundError, smg_client.NotFoundError)):
             api_client.responses.create(
                 model=model,
                 input="Test",
@@ -450,7 +450,7 @@ class TestStateManagementGptOss:
         resp = api_client.responses.create(model=model, input="Hello", store=False)
         assert resp.id is not None
 
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)):
+        with pytest.raises((openai.NotFoundError, smg_client.NotFoundError)):
             api_client.responses.create(
                 model=model,
                 input="Follow up",
@@ -481,7 +481,7 @@ class TestStateManagementGptOss:
 @pytest.mark.gpu(1)
 @pytest.mark.e2e
 @pytest.mark.model("Qwen/Qwen2.5-14B-Instruct")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--history-backend", "memory"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3", "--history-backend", "memory"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestResponseObjectShapeLocal:
     """The Response object carries every field the public API always returns."""
@@ -524,7 +524,7 @@ class TestResponseObjectShapeLocal:
 @pytest.mark.gpu(1)
 @pytest.mark.e2e
 @pytest.mark.model("Qwen/Qwen2.5-14B-Instruct")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--history-backend", "memory"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3", "--history-backend", "memory"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestItemReferenceLocal:
     """``{"type": "item_reference", "id": ...}`` input items resolve against

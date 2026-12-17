@@ -1,39 +1,72 @@
 """The launcher's options are the Rust CLI's flags, pinned against the CLI's source.
 
-``RouterArgs.add_cli_args`` mirrors ``struct CliArgs`` in ``model_gateway/src/main.rs``
-and the modules of its ``cli/`` directory: one option per flag, the same spelling and
-the same second spellings (plus ``--prefill`` and ``--encode``, which the CLI reads
-ahead of clap). These tests read the clap struct and the pre-clap flags from the
+``RouterArgs.add_cli_args`` mirrors the Rust arguments in ``model_gateway/src/cli/``:
+one option per flag, with the same spelling and aliases. These tests read the
+clap structs and the pre-clap flags (``--prefill`` and ``--encode``) from the
 source tree, so a flag added on one side without the other fails here instead of at
-a launch line; on an installed wheel without the source they skip. The exception
-lists below carry the reason for every divergence left, and an entry that no longer
-holds fails too, so the lists cannot rot.
+a launch line. Comparisons using the ``rust`` fixture skip when the gateway source
+tree is absent. The exception lists below give the reason for each difference, and
+each listed difference still has to occur.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-from smg.router_args import RouterArgs
+from smg.router_args import DOCUMENT_REPLACES, RouterArgs
 
-MAIN_RS = Path(__file__).resolve().parents[3] / "model_gateway" / "src" / "main.rs"
-# The binary's command line leaves main.rs block by block for the modules of this
-# directory; the reader sees them all as one text.
-CLI_DIR = MAIN_RS.with_name("cli")
+ROOT = Path(__file__).resolve().parents[3]
+GATEWAY_SRC = ROOT / "model_gateway" / "src"
+CLI_DIR = GATEWAY_SRC / "cli"
+CLI_MODULE = CLI_DIR / "mod.rs"
+GATEWAY_API_CONFIG = GATEWAY_SRC / "gateway_api" / "config.rs"
+NATIVE_MODULE = ROOT / "bindings" / "python" / "src" / "lib.rs"
 
 
 def cli_source() -> str:
-    """``main.rs`` followed by every module of its ``cli/`` directory."""
-    return "\n".join([MAIN_RS.read_text(), *(p.read_text() for p in sorted(CLI_DIR.glob("*.rs")))])
+    """The command-line module, the source files beside it, and opt-in
+    external argument groups flattened into ``CliArgs``."""
+    files = list(sorted(CLI_DIR.glob("*.rs")))
+    if GATEWAY_API_CONFIG.is_file():
+        files.append(GATEWAY_API_CONFIG)
+    return "\n".join(p.read_text() for p in files)
+
+
+def test_the_executable_takes_the_stock_allocator_in_one_line():
+    if not GATEWAY_SRC.is_dir():
+        pytest.skip("the Rust CLI's source is not in this checkout")
+    executable = (GATEWAY_SRC / "main.rs").read_text()
+    library = (GATEWAY_SRC / "lib.rs").read_text()
+    cli = cli_source()
+    registration = "register_jemalloc_as_global_allocator();"
+
+    assert "smg::stock_allocator!();" in executable
+    assert "smg::main_from_args()" in executable
+    # No call registers the allocator: the library finds out which one serves.
+    assert registration not in executable
+    assert "pub fn main_from_args()" in library
+    assert registration not in re.sub(r"(?m)^\s*//.*$", "", library)
+    assert registration not in cli
+    assert "#[global_allocator]" not in cli
 
 
 # Flags of the Rust CLI the launcher does not take, with the reason.
 CLI_ONLY = {
     "--disable-audit-logging": "the launcher's switch is --control-plane-audit-enabled",
+    "--gateway-address": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-api": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-class-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-controller-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-endpoint-picker": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-lease-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-watch-backend-tls": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-watch-secrets": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
 }
 
 # Options of the launcher with no Rust CLI flag of that spelling, with the reason.
@@ -65,8 +98,13 @@ class RustCli:
 
 
 # Where a named CLI default is declared when the CLI sources do not declare it
-# themselves: the config types module main.rs imports its constants from.
-CONST_SOURCES = (MAIN_RS.parent / "config" / "types.rs",)
+# themselves: the config types and server modules, and the worker settings whose
+# constants the config types re-export.
+CONST_SOURCES = (
+    GATEWAY_SRC / "config" / "types.rs",
+    GATEWAY_SRC / "server.rs",
+    ROOT / "crates" / "worker" / "src" / "settings.rs",
+)
 
 
 @dataclass(frozen=True)
@@ -78,11 +116,11 @@ class UnreadDefault:
     raw: str
 
 
-def named_constant(name: str) -> str | None:
-    """The literal of ``pub const <name>: T = <literal>;`` in the CLI sources or the
-    config types module, or None when no such constant is declared."""
+def named_constant(name: str, *sources: str) -> str | None:
+    """The literal of ``pub const <name>: T = <literal>;`` in the first of ``sources``
+    that declares it, or None when none does."""
     pattern = re.compile(rf"\bconst\s+{re.escape(name)}\s*:[^=;]+=\s*([^;]+);")
-    for text in (cli_source(), *(path.read_text() for path in CONST_SOURCES)):
+    for text in sources:
         declared = pattern.search(text)
         if declared:
             return declared.group(1).strip()
@@ -106,9 +144,9 @@ def literal_value(raw: str) -> object:
         return None
 
 
-def literal_default(attribute: str) -> object:
+def literal_default(attribute: str, *sources: str) -> object:
     """The clap default as a Python value: None when the attribute carries none, the
-    value of a literal or of the constant a name stands for, and an
+    value of a literal or of the constant a name stands for in ``sources``, and an
     ``UnreadDefault`` for an expression the reader cannot compare."""
     quoted = re.search(r'\bdefault_value\s*=\s*"([^"]*)"', attribute)
     if quoted:
@@ -119,7 +157,7 @@ def literal_default(attribute: str) -> object:
     if not typed:
         return None
     raw = typed.group(1).strip()
-    declared = named_constant(raw) if re.fullmatch(r"[A-Z][A-Z0-9_]*", raw) else None
+    declared = named_constant(raw, *sources) if re.fullmatch(r"[A-Z][A-Z0-9_]*", raw) else None
     value = literal_value(raw if declared is None else declared)
     return UnreadDefault(raw) if value is None else value
 
@@ -129,13 +167,16 @@ def arg_attributes(text: str) -> int:
     return len(re.findall(r"^\s*#\[arg\(", text, re.MULTILINE))
 
 
-def parse_rust_cli(text: str, struct_name: str = "CliArgs") -> RustCli:
+def parse_rust_cli(
+    text: str, struct_name: str = "CliArgs", constant_sources: tuple[str, ...] = ()
+) -> RustCli:
     """The flags of ``struct CliArgs``: each ``#[arg(...)]`` attribute and the field
     it annotates, recursively including ``#[command(flatten)]`` argument groups.
     The long flag is the explicit ``long = ".."`` or the field
     name with dashes, the second spellings its ``alias``/``visible_alias``.
-    ``attributes`` counts every attribute read, so held against
-    ``arg_attributes(text)`` it shows a group the reader did not reach."""
+    A default naming a constant is read from ``text`` and then from
+    ``constant_sources``. ``attributes`` counts every attribute read, so held
+    against ``arg_attributes(text)`` it shows a group the reader did not reach."""
     lines = text.splitlines()
     header = re.compile(rf"^(\s*)(?:pub(?:\([^)]*\))?\s+)?struct\s+{struct_name}\s*\{{\s*$")
     starts = [(n, m.group(1)) for n, line in enumerate(lines) if (m := header.match(line))]
@@ -162,12 +203,12 @@ def parse_rust_cli(text: str, struct_name: str = "CliArgs") -> RustCli:
         while not lines[i].strip() or lines[i].lstrip().startswith(("#", "/")):
             i += 1
         declared = re.match(
-            r"\s*(?:pub(?:\([^)]*\))?\s+)?([a-z0-9_]+)\s*:\s*(?:(?:Option|Box)<)?([A-Za-z0-9_]+)",
+            r"\s*(?:pub(?:\([^)]*\))?\s+)?([a-z0-9_]+)\s*:\s*(?:(?:Option|Box)<)?(?:[A-Za-z0-9_]+::)*([A-Za-z0-9_]+)",
             lines[i],
         )
         assert declared is not None, f"no field after the attribute ending at line {i}"
         if flattened:
-            group = parse_rust_cli(text, declared.group(2))
+            group = parse_rust_cli(text, declared.group(2), constant_sources)
             cli.flags.update(group.flags)
             cli.aliases.update(group.aliases)
             cli.attributes += group.attributes
@@ -182,7 +223,7 @@ def parse_rust_cli(text: str, struct_name: str = "CliArgs") -> RustCli:
         name = declared.group(1)
         explicit = re.search(r'\blong\s*=\s*"([^"]+)"', attribute)
         flag = "--" + (explicit.group(1) if explicit else name.replace("_", "-"))
-        cli.flags[flag] = literal_default(attribute)
+        cli.flags[flag] = literal_default(attribute, text, *constant_sources)
         for alias in re.findall(r'\b(?:visible_)?alias\s*=\s*"([^"]+)"', attribute):
             cli.aliases["--" + alias] = flag
         i += 1
@@ -282,10 +323,61 @@ mod groups {
     assert cli.attributes == 1
 
 
+def test_parse_rust_cli_follows_path_qualified_flattened_groups():
+    """Path-qualified and cfg-gated flattened groups resolve to their struct name."""
+    cli = parse_rust_cli("""
+struct CliArgs {
+    #[cfg(feature = "gateway-api")]
+    #[command(flatten)]
+    gateway_api: crate::gateway_api::GatewayApiArgs,
+}
+pub struct GatewayApiArgs {
+    #[arg(long = "gateway-api", default_value_t = false)]
+    pub gateway_api: bool,
+}
+""")
+    assert cli.flags == {"--gateway-api": False}
+    assert cli.attributes == 1
+
+
 def test_parse_rust_cli_names_a_group_it_cannot_find():
     source = "struct CliArgs {\n    #[command(flatten)]\n    workers: MissingArgs,\n}\n"
     with pytest.raises(AssertionError, match="struct MissingArgs"):
         parse_rust_cli(source)
+
+
+def test_parse_rust_cli_reads_a_named_default_from_the_text_it_was_given():
+    """A ``default_value_t`` naming a constant reads the constant's literal from the
+    source under the reader, not from the checkout."""
+    source = """
+pub const RETRIES: usize = 3;
+struct CliArgs {
+    #[arg(long, default_value_t = RETRIES)]
+    retries: usize,
+}
+"""
+    assert parse_rust_cli(source).flags == {"--retries": 3}
+
+
+def test_parse_rust_cli_reads_a_named_default_from_a_constant_source():
+    """A constant another module declares is read from the sources handed in, and
+    reported by name when none declares it."""
+    source = (
+        "struct CliArgs {\n    #[arg(long, default_value_t = RETRIES)]\n    retries: usize,\n}\n"
+    )
+    types = "pub const RETRIES: usize = 3;\n"
+    assert parse_rust_cli(source, constant_sources=(types,)).flags == {"--retries": 3}
+    assert parse_rust_cli(source).flags == {"--retries": UnreadDefault("RETRIES")}
+
+
+def test_parse_rust_cli_reports_an_expression_default_as_unread():
+    source = """
+struct CliArgs {
+    #[arg(long, default_value_t = Policy::RoundRobin)]
+    policy: Policy,
+}
+"""
+    assert parse_rust_cli(source).flags == {"--policy": UnreadDefault("Policy::RoundRobin")}
 
 
 def launcher_options(use_router_prefix: bool = False) -> dict[str, argparse.Action]:
@@ -300,12 +392,12 @@ def launcher_options(use_router_prefix: bool = False) -> dict[str, argparse.Acti
 
 @pytest.fixture(scope="module")
 def rust() -> RustCli:
-    if not MAIN_RS.exists():
+    if not GATEWAY_SRC.is_dir():
         pytest.skip("the Rust CLI's source is not in this checkout")
     text = cli_source()
-    cli = parse_rust_cli(text)
+    cli = parse_rust_cli(text, constant_sources=tuple(p.read_text() for p in CONST_SOURCES))
     assert cli.attributes == arg_attributes(text), (
-        f"{MAIN_RS} and {CLI_DIR}: {arg_attributes(text)} #[arg] attributes, {cli.attributes} reached from"
+        f"{CLI_DIR}: {arg_attributes(text)} #[arg] attributes, {cli.attributes} reached from"
         " struct CliArgs; a group it flattens is declared in a shape parse_rust_cli does not"
         " follow (or the rest belong to a struct outside the launch CLI: teach the reader)"
     )
@@ -358,12 +450,12 @@ def test_shared_flags_share_their_literal_defaults(rust, launcher):
     for flag, cli_default in rust.flags.items():
         if cli_default is None or flag not in launcher:
             continue
-        if isinstance(cli_default, UnreadDefault):
-            unread.append(f"{flag} = {cli_default.raw}")  # a CLI default the reader skipped
-            continue
         launcher_default = launcher[flag].default
         if launcher_default is None or isinstance(launcher_default, list):
             continue  # resolved later (a tri-state, the dataclass, the Rust core)
+        if isinstance(cli_default, UnreadDefault):
+            unread.append(f"{flag} = {cli_default.raw}")  # a CLI default the reader skipped
+            continue
         if isinstance(cli_default, bool) or isinstance(launcher_default, bool):
             same = cli_default is launcher_default
         elif isinstance(cli_default, (int, float)) and isinstance(launcher_default, (int, float)):
@@ -431,7 +523,7 @@ def constructor_defaults() -> dict[str, tuple[str, object]]:
     """The parameters of the Rust ``Router`` constructor with their defaults as the
     Rust text and the literal it reads as (None when it is not a literal), read
     from the ``#[pyo3(signature)]`` block of ``lib.rs``."""
-    text = (MAIN_RS.parents[2] / "bindings" / "python" / "src" / "lib.rs").read_text()
+    text = (ROOT / "bindings" / "python" / "src" / "lib.rs").read_text()
     start = text.index("#[pyo3(signature = (", text.index("impl Router {"))
     block = text[start : text.index("))]", start)]
     defaults: dict[str, tuple[str, object]] = {}
@@ -490,6 +582,8 @@ def test_every_option_has_its_router_prefixed_spelling():
     for option in plain:
         if option in ("--host", "--port"):
             continue  # inherited from the serving command when embedded
+        if option in ("--check-policy-spec", "--print-policy-spec"):
+            continue  # the launcher's alone: the serving command starts workers first
         expected = (
             "--no-router-" + option[5:] if option.startswith("--no-") else "--router-" + option[2:]
         )
@@ -501,7 +595,7 @@ def test_every_option_has_its_router_prefixed_spelling():
 def test_the_launcher_backend_choices_are_the_cli_backends(launcher):
     """``--backend`` takes the same names on both sides, in the CLI's order, so a
     provider route the binary runs can be chosen from Python and the chart."""
-    enum = MAIN_RS.read_text().split("pub enum Backend {", 1)[1].split("}", 1)[0]
+    enum = CLI_MODULE.read_text().split("enum Backend {", 1)[1].split("}", 1)[0]
     assert launcher["--backend"].choices == re.findall(r'#\[value\(name = "([a-z]+)"\)\]', enum)
 
 
@@ -513,6 +607,73 @@ def test_the_launcher_encode_policy_choices_are_the_cli_choices(launcher):
     cli_choices = re.findall(r'"([a-z_]+)"', attribute.group(1).split("value_parser", 1)[1])
     assert cli_choices == ["random", "round_robin", "consistent_hashing"]
     assert list(launcher["--encode-policy"].choices) == cli_choices
+
+
+def test_the_launcher_grand_central_choices_are_the_cli_choices(launcher):
+    attribute = re.search(
+        r"value_parser\s*=\s*\[([^\]]+)\][^\]]*\)\]\s*grand_central: String,",
+        cli_source(),
+    )
+    assert attribute, "the CLI's --grand-central choices are missing"
+    assert list(launcher["--grand-central"].choices) == re.findall(
+        r'"([a-z]+)"', attribute.group(1)
+    )
+
+
+def test_the_launcher_tls_client_auth_choices_are_the_cli_choices(launcher):
+    attribute = re.search(
+        r"value_parser\s*=\s*\[([^\]]+)\][^\]]*\)\]\s*tls_client_auth: Option<String>,",
+        cli_source(),
+    )
+    assert attribute, "the CLI's --tls-client-auth choices are missing"
+    rust_choices = ast.literal_eval(f"[{attribute.group(1)}]")
+    assert isinstance(rust_choices, list) and all(isinstance(c, str) for c in rust_choices)
+    assert list(launcher["--tls-client-auth"].choices) == rust_choices
+
+
+def test_the_launchers_leave_policy_unset_and_describe_the_same_default(rust, launcher):
+    option = launcher["--policy"]
+    assert rust.flags["--policy"] is option.default is None
+    assert constructor_defaults()["policy"] == ("None", None)
+
+    declaration = re.search(
+        r"(?P<help>(?:^[ \t]*/// [^\n]+\n)+)"
+        r"\s*#\[arg\((?P<attribute>[^\n]+)\)\]\n\s*policy: Option<String>,",
+        CLI_MODULE.read_text(),
+        re.MULTILINE,
+    )
+    assert declaration, "the CLI's --policy declaration moved"
+    choices = re.search(r"value_parser\s*=\s*\[([^\]]+)\]", declaration["attribute"])
+    assert choices, "the CLI's --policy choices are missing"
+    assert sorted(option.choices) == sorted(re.findall(r'"([a-z_]+)"', choices[1]))
+    cli_help = " ".join(line.split("/// ", 1)[1] for line in declaration["help"].splitlines())
+    default_help = (
+        "Defaults to cache_aware."
+        " A policy document replaces the routing flags, and --policy is refused beside one."
+    )
+    assert cli_help.endswith(default_help)
+    assert option.help.endswith(default_help)
+
+
+def test_the_launchers_list_the_same_options_a_document_replaces():
+    block = re.search(
+        r"const DOCUMENT_REPLACES: \[&str; (\d+)\] = \[(.*?)\];", CLI_MODULE.read_text(), re.S
+    )
+    assert block, "the CLI's list of the flags a document replaces moved"
+    cli = re.findall(r'"([a-z_0-9]+)"', block[2])
+    assert len(cli) == int(block[1])
+    # The launcher spells the interval with its unit and folds the disable
+    # flag into worker_overload_protection.
+    cli.remove("disable_worker_overload_protection")
+    cli[cli.index("eviction_interval")] = "eviction_interval_secs"
+    assert list(DOCUMENT_REPLACES) == cli
+
+
+def test_the_native_start_lists_the_same_options_a_document_replaces():
+    # The native start refuses by its own copy of the list: a third home.
+    block = re.search(r"let moved: Vec<&str> = moved!\[(.*?)\]", NATIVE_MODULE.read_text(), re.S)
+    assert block, "the native start's list of the settings a document replaces moved"
+    assert re.findall(r"[a-z_0-9]+", block[1]) == list(DOCUMENT_REPLACES)
 
 
 @pytest.mark.parametrize("use_router_prefix", [False, True])
@@ -528,13 +689,29 @@ def test_shutdown_settle_option(use_router_prefix, settle):
     assert args.shutdown_grace_period_secs == 180
 
 
+@pytest.mark.parametrize("prefixed", [False, True])
+def test_role_dp_awareness_keeps_its_value_through_the_launcher(prefixed):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=prefixed)
+    prefix = "router-" if prefixed else ""
+    roles = ("prefill", "decode", "encode")
+    for role in roles:
+        flag = f"--{prefix}{role}-dp-aware"
+        args = RouterArgs.from_cli_args(
+            parser.parse_args([flag, "false"]), use_router_prefix=prefixed
+        )
+        for candidate in roles:
+            assert getattr(args, f"{candidate}_dp_aware") is (role != candidate)
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, "sometimes"])
+
+
 def test_the_eviction_interval_default_is_one_value_on_every_surface(rust, launcher):
     """The CLI, the launcher, the Python Router and the chart evict the cache tree
     on one cadence. The launcher's 60 s predated the CLI's 120 s and was never
     followed; the three other surfaces agreed on 120."""
-    repo = MAIN_RS.parents[2]
-    lib_rs = repo / "bindings" / "python" / "src" / "lib.rs"
-    chart_values = repo / "deploy" / "helm" / "smg" / "values.yaml"
+    lib_rs = ROOT / "bindings" / "python" / "src" / "lib.rs"
+    chart_values = ROOT / "deploy" / "helm" / "smg" / "values.yaml"
     signature = re.search(r"\beviction_interval_secs = (\d+)", lib_rs.read_text())
     chart = re.search(r"^\s*evictionIntervalSecs:\s*(\d+)\s*$", chart_values.read_text(), re.M)
     assert signature and chart, "the Python Router's signature or the chart's value moved"

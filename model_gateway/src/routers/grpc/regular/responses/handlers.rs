@@ -24,10 +24,7 @@
 
 use std::sync::Arc;
 
-use axum::{
-    http,
-    response::{IntoResponse, Response},
-};
+use axum::{http, response::Response};
 use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
 use tracing::debug;
 use uuid::Uuid;
@@ -36,11 +33,14 @@ use super::{common::ResponsesCallContext, conversions, non_streaming, streaming}
 use crate::{
     middleware::TenantRequestMeta,
     routers::{
+        common::json_response,
         error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, naming_parser, BackgroundStream, ResponsesContext,
+            ensure_mcp_connection, load_history, streaming::with_issued_session, BackgroundStream,
+            ResponsesContext,
         },
     },
+    tenant::storage_tenant,
 };
 
 /// Main handler for POST /v1/responses
@@ -77,8 +77,8 @@ pub(crate) async fn route_responses(
 /// The work of a background response (`background: true` without a stream):
 /// the sync path under the id its `queued` record was stored under; the
 /// terminal object is persisted under that id by the path itself. Its client
-/// has the `queued` object before any read, so the parser that read the
-/// answer has no header to ride on here (the background stream names it).
+/// has the `queued` object before the worker runs. A background stream can
+/// return the session ID its request was issued once the first turn starts.
 pub(crate) async fn route_responses_background(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -95,7 +95,7 @@ pub(crate) async fn route_responses_background(
     };
     non_streaming::route_responses_internal(ctx, request, params)
         .await
-        .map(|(responses_response, _parser)| responses_response)
+        .map(|(responses_response, _issued)| responses_response)
 }
 
 /// A background response the client streams: the stream runs under the id
@@ -121,18 +121,16 @@ pub(crate) async fn route_responses_background_stream(
 // Synchronous Entry Point
 // ============================================================================
 
-/// Execute synchronous responses request; the answer names the parser that
-/// read it, as the chat route does.
+/// Execute a synchronous Responses request and return its issued session ID.
 async fn route_responses_sync(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
     match non_streaming::route_responses_internal(ctx, request, params).await {
-        Ok((responses_response, parser)) => naming_parser(
-            axum::Json(responses_response).into_response(),
-            parser.map(|parser| http::HeaderValue::from_static(parser.name())),
-        ),
+        Ok((responses_response, issued)) => {
+            with_issued_session(json_response(&responses_response), issued)
+        }
         Err(response) => response, // Already a Response with proper status code
     }
 }
@@ -149,7 +147,7 @@ async fn route_responses_streaming(
     background: Option<BackgroundStream>,
 ) -> Response {
     // 1. Load conversation history, as the caller's tenant may see it
-    let tenant = crate::tenant::storage_tenant(&params.tenant_request_meta);
+    let tenant = storage_tenant(&params.tenant_request_meta);
     let modified_request =
         match load_history(ctx.history_stores(), &request, tenant.as_deref()).await {
             Ok(req) => req,
@@ -160,7 +158,7 @@ async fn route_responses_streaming(
     let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
-        request.tools.as_deref(),
+        modified_request.tools.as_deref(),
     )
     .await
     {
@@ -186,10 +184,7 @@ async fn route_responses_streaming(
     let chat_request = match conversions::responses_to_chat(&modified_request) {
         Ok(req) => Arc::new(req),
         Err(e) => {
-            return error::bad_request(
-                "convert_request_failed",
-                format!("Failed to convert request: {e}"),
-            );
+            return error::bad_request(e.code(), e.to_string());
         }
     };
 
@@ -197,6 +192,7 @@ async fn route_responses_streaming(
     streaming::convert_chat_stream_to_responses_stream(
         ctx,
         chat_request,
+        modified_request.tools,
         params,
         &request,
         background,

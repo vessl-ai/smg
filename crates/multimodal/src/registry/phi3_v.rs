@@ -4,7 +4,10 @@ use serde_json::Value;
 
 use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
-    registry::{ModelMetadata, ModelProcessorSpec, ModelRegistryError, RegistryResult},
+    registry::{
+        layouts::batched_with_image_sizes, ModelMetadata, ModelProcessorSpec, ModelRegistryError,
+        RegistryResult,
+    },
     types::{FieldLayout, Modality, PromptReplacement, TokenId},
     vision::{Phi3VisionProcessor, PreProcessorConfig, VisionPreProcessor},
 };
@@ -40,10 +43,7 @@ impl ModelProcessorSpec for Phi3VisionSpec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        HashMap::from([
-            ("pixel_values".to_string(), FieldLayout::Batched),
-            ("image_sizes".to_string(), FieldLayout::Batched),
-        ])
+        batched_with_image_sizes()
     }
 
     fn vision_processor(
@@ -53,13 +53,16 @@ impl ModelProcessorSpec for Phi3VisionSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image => Ok(Box::new(Phi3VisionProcessor::from_preprocessor_config(
-                preprocessor_config,
-            ))),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::Image => {
+                let processor = Phi3VisionProcessor::from_unchecked_config(preprocessor_config)
+                    .map_err(|error| ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason: error.to_string(),
+                    })?;
+                Ok(Box::new(processor))
+            }
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -85,7 +88,7 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        registry::{test_helpers::*, ModelMetadata, ModelRegistry},
+        registry::{test_helpers::*, ModelMetadata, ModelRegistry, ModelRegistryError},
         test_support::create_test_image,
         types::{ImageSize, Modality},
         vision::PreProcessorConfig,
@@ -171,6 +174,27 @@ mod tests {
             "(2 * 2 + 1) * 144 + 1 + (2 + 1) * 12"
         );
         assert_eq!(processor.calculate_num_tokens(256, 256).unwrap(), 757);
+        // No crop takes no image, and a crop count whose HD width passes
+        // `u32` fits no image; a mean or std of fewer than three channels
+        // (a mean also beside no crop) and a std of zero give no values: none
+        // builds a processor, and each is the config's refusal.
+        for refused in [
+            r#"{"num_crops": 0}"#,
+            r#"{"num_crops": 12782641}"#,
+            r#"{"num_crops": 0, "image_mean": [0.5]}"#,
+            r#"{"num_crops": 0, "image_mean": []}"#,
+            r#"{"image_std": [0.5, 0.5]}"#,
+            r#"{"image_std": [0.5, 0.0, 0.5]}"#,
+        ] {
+            let config_of = PreProcessorConfig::from_json(refused).unwrap();
+            assert!(
+                matches!(
+                    spec.vision_processor(&config, &config_of, Modality::Image),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig { .. })
+                ),
+                "{refused}"
+            );
+        }
     }
 
     /// A checkpoint whose config names no crop count keeps the family's

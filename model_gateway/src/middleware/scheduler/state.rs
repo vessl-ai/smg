@@ -4,15 +4,16 @@
 use std::{sync::Arc, time::Duration};
 
 use smg_external_router::metrics::BoundedLabels;
-use tracing::{error, info};
+use smg_worker::load::capacity::{CapacityTrackerSettings, WorkerCapacity};
+use tracing::{error, info, warn};
 
 use super::{
-    Class, PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver, TenantPolicyResolver,
+    Class, PriorityScheduler, SchedulerSettings, SettingsValidationError,
+    StaticTenantPolicyResolver, TenantPolicyResolver,
 };
 use crate::{
-    config::types::RouterConfig,
-    middleware::token_bucket::TokenBucket,
-    worker::{CapacityTrackerSettings, WorkerCapacity, WorkerRegistry},
+    config::types::RouterConfig, middleware::token_bucket::TokenBucket,
+    routers::common::snapshot::WorkerRegistry,
 };
 
 /// How often the metrics sampler refreshes the capacity / autoscaling gauges.
@@ -56,13 +57,10 @@ impl AdmissionMode {
     /// spawns the dispatcher on its watch channel, and returns
     /// `Priority(..)`.
     ///
-    /// The YAML file is checked by `ConfigValidator` before start-up, so a
-    /// file that cannot be read, parsed or validated is a configuration
-    /// error the gateway refuses to start on. What can still fail here is
-    /// the scheduler against the fleet's initial capacity (reservations
-    /// exceed it): that is logged at ERROR and falls back to `Legacy`
-    /// rather than aborting the whole gateway — a too-small fleet must not
-    /// take the data plane down.
+    /// Startup validation rejects unreachable tenant keys. If the file
+    /// changes after validation or a caller skips it, warn and keep the
+    /// usable policies. Other load errors or reservations above the fleet's
+    /// initial capacity are logged at ERROR and fall back to `Legacy`.
     pub fn from_config(
         rc: &RouterConfig,
         registry: Arc<WorkerRegistry>,
@@ -108,7 +106,7 @@ impl AdmissionMode {
         // a gap where the first fleet update is lost.
         let capacity_watch = worker_capacity.watch();
 
-        let settings = settings_from_config(rc).map_err(|e| e.to_string())?;
+        let settings = settings_for_runtime(rc).map_err(|e| e.to_string())?;
 
         // The atomic value covers any update that won the race before the
         // receiver subscribed; subsequent updates remain queued for the
@@ -150,40 +148,79 @@ pub struct SchedulerConfigError {
     pub reason: String,
 }
 
-/// The scheduler settings a router configuration describes: the CLI fields
-/// plus the optional YAML file, read, parsed and validated. `ConfigValidator`
-/// runs this before start-up and the admission mode builds on it, so both see
-/// the same configuration the same way. The error names the field at fault
-/// and what is wrong with it: a default max class that is none of the four
-/// names (the header parser's fallback to `default` is for requests, not for
-/// an operator's flag), a file that cannot be read or parsed (an unknown key
-/// included) or a value the settings refuse.
+/// Validate the scheduler flags and optional YAML file before startup.
+/// An error names the field, its value and why the gateway refused it.
 pub fn settings_from_config(rc: &RouterConfig) -> Result<SchedulerSettings, SchedulerConfigError> {
-    let default_max_class =
-        Class::parse_name(&rc.priority_scheduler_default_max_class).map_err(|e| {
-            SchedulerConfigError {
-                field: "priority_scheduler_default_max_class",
-                value: rc.priority_scheduler_default_max_class.clone(),
-                reason: e.to_string(),
-            }
-        })?;
-    let yaml = load_yaml(rc.priority_scheduler_config.as_deref())
-        .map_err(|reason| file_error(rc, reason))?;
-    SchedulerSettings::from_cli_and_yaml(
+    read_settings(
+        &rc.priority_scheduler_default_max_class,
+        rc.priority_scheduler_config.as_deref(),
+        rc.priority_scheduler_tenant_metric_top_n,
+        rc.tenant_resolution.trust_tenant_header,
+        Err,
+    )
+}
+
+/// Admission and placement can read the file again after validation.
+pub(crate) fn settings_for_runtime(
+    rc: &RouterConfig,
+) -> Result<SchedulerSettings, SchedulerConfigError> {
+    let path = rc.priority_scheduler_config.as_deref();
+    read_settings(
+        &rc.priority_scheduler_default_max_class,
+        path,
+        rc.priority_scheduler_tenant_metric_top_n,
+        rc.tenant_resolution.trust_tenant_header,
+        |skipped| {
+            let error = file_error(path, skipped.to_string());
+            warn!("{error}. Skipping these keys and keeping valid caps and the default");
+            Ok(())
+        },
+    )
+}
+
+/// [`settings_for_runtime`] without its warning, for a check that only compares caps.
+pub(crate) fn settings_skipping_unreachable_keys(
+    rc: &RouterConfig,
+) -> Result<SchedulerSettings, SchedulerConfigError> {
+    read_settings(
+        &rc.priority_scheduler_default_max_class,
+        rc.priority_scheduler_config.as_deref(),
+        rc.priority_scheduler_tenant_metric_top_n,
+        rc.tenant_resolution.trust_tenant_header,
+        |_| Ok(()),
+    )
+}
+
+fn read_settings(
+    default_class: &str,
+    path: Option<&str>,
+    tenant_metric_top_n: u32,
+    trust_tenant_header: bool,
+    on_unreachable_keys: impl FnOnce(SettingsValidationError) -> Result<(), SettingsValidationError>,
+) -> Result<SchedulerSettings, SchedulerConfigError> {
+    let default_max_class = Class::parse_name(default_class).map_err(|e| SchedulerConfigError {
+        field: "priority_scheduler_default_max_class",
+        value: default_class.to_owned(),
+        reason: e.to_string(),
+    })?;
+    let yaml = load_yaml(path).map_err(|reason| file_error(path, reason))?;
+    SchedulerSettings::assemble(
         true,
         default_max_class,
-        rc.priority_scheduler_tenant_metric_top_n,
+        tenant_metric_top_n,
         yaml.as_ref(),
+        trust_tenant_header,
+        on_unreachable_keys,
     )
-    .map_err(|e| file_error(rc, e.to_string()))
+    .map_err(|e| file_error(path, e.to_string()))
 }
 
 /// A refusal of the YAML file (or of the settings it yields), named after
 /// the path field.
-fn file_error(rc: &RouterConfig, reason: String) -> SchedulerConfigError {
+fn file_error(path: Option<&str>, reason: String) -> SchedulerConfigError {
     SchedulerConfigError {
         field: "priority_scheduler_config",
-        value: rc.priority_scheduler_config.clone().unwrap_or_default(),
+        value: path.unwrap_or_default().to_owned(),
         reason,
     }
 }
@@ -199,66 +236,5 @@ fn load_yaml(path: Option<&str>) -> Result<Option<super::PrioritySchedulerYaml>,
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, time::Instant};
-
-    use smg_auth::RequestId;
-    use tokio::time::{sleep, Duration};
-
-    use super::*;
-    use crate::worker::BasicWorkerBuilder;
-
-    #[tokio::test]
-    async fn priority_mode_applies_capacity_changes_after_startup() {
-        let registry = Arc::new(WorkerRegistry::new());
-        let config = RouterConfig {
-            max_concurrent_requests: 256,
-            priority_scheduler_enabled: true,
-            ..RouterConfig::default()
-        };
-        let AdmissionMode::Priority(state) =
-            AdmissionMode::try_build_priority(&config, Arc::clone(&registry), None).unwrap()
-        else {
-            panic!("priority scheduler should start");
-        };
-
-        let mut labels = HashMap::new();
-        labels.insert("max_running_requests".to_string(), "1".to_string());
-        let worker = Arc::new(
-            BasicWorkerBuilder::new("http://capacity-test:8000")
-                .labels(labels)
-                .status(openai_protocol::worker::WorkerStatus::Ready)
-                .build(),
-        );
-        registry.register(worker).expect("worker should register");
-
-        // The dispatcher must retain the tracker and apply its update. Once
-        // capacity drops to one, a second System request cannot acquire a
-        // slot while the first is still in flight.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut attempt = 0;
-        loop {
-            let first = state.scheduler.acquire_inflight(
-                Class::System,
-                RequestId(format!("capacity-first-{attempt}")),
-            );
-            let second = state.scheduler.acquire_inflight(
-                Class::System,
-                RequestId(format!("capacity-second-{attempt}")),
-            );
-            let updated = first.is_some() && second.is_none();
-            drop(second);
-            drop(first);
-
-            if updated {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "scheduler did not apply the worker capacity update"
-            );
-            attempt += 1;
-            sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
+#[path = "../../../tests/unit/middleware/scheduler/state/tests.rs"]
+mod tests;

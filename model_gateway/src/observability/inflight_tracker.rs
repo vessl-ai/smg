@@ -8,7 +8,8 @@ use std::{
 
 use dashmap::DashMap;
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio::sync::{futures::OwnedNotified, Notify};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -33,10 +34,18 @@ pub struct InFlightRequestTracker {
     count: AtomicUsize,
     next_id: AtomicU64,
     sampler: OnceLock<PeriodicTask>,
-    /// Monotonic flag: false → true. Never reset.
     draining: AtomicBool,
+    drain_signal: CancellationToken,
+    upgraded: AtomicUsize,
     /// Signaled when requests drain to zero during shutdown.
     drain_complete: Notify,
+    /// Monotonic flag: false → true. Never reset. Raised when the shutdown's
+    /// drain gives up on what is still in flight.
+    gave_up: AtomicBool,
+    /// Wakes the requests that are waiting for their handler at that moment
+    /// (see `middleware::shutdown_notice`): nothing else polls a handler
+    /// parked on a worker that does not answer.
+    gave_up_notice: Arc<Notify>,
 }
 
 impl InFlightRequestTracker {
@@ -48,7 +57,11 @@ impl InFlightRequestTracker {
             next_id: AtomicU64::new(0),
             sampler: OnceLock::new(),
             draining: AtomicBool::new(false),
+            drain_signal: CancellationToken::new(),
+            upgraded: AtomicUsize::new(0),
             drain_complete: Notify::new(),
+            gave_up: AtomicBool::new(false),
+            gave_up_notice: Arc::new(Notify::new()),
         })
     }
 
@@ -106,20 +119,50 @@ impl InFlightRequestTracker {
 
     /// Begin graceful shutdown: mark as draining. Idempotent.
     pub fn begin_drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        // Pair with upgrade admission: either the upgrade sees drain, or
+        // shutdown sees the upgrade registered before its drain check.
+        self.draining.store(true, Ordering::SeqCst);
+        self.drain_signal.cancel();
     }
 
     /// Returns `true` if drain has been initiated.
     #[inline]
     pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn draining(&self) {
+        self.drain_signal.cancelled().await;
+    }
+
+    /// Upgraded sessions keep the shutdown alive through their close frames.
+    /// They are tracked separately from requests and worker-drain snapshots.
+    pub(crate) fn track_upgrade(self: &Arc<Self>) -> UpgradeGuard {
+        self.upgraded.fetch_add(1, Ordering::SeqCst);
+        UpgradeGuard(self.clone())
+    }
+
+    pub(crate) fn upgraded_sessions(&self) -> usize {
+        self.upgraded.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn shutdown_pending(&self) -> bool {
+        !self.is_empty() || self.upgraded_sessions() != 0
+    }
+
+    pub(crate) async fn wait_for_shutdown(&self, timeout: Duration) -> bool {
+        self.wait_until(timeout, || !self.shutdown_pending()).await
     }
 
     /// Wait until all in-flight requests complete, or until `max_timeout` elapses.
     ///
     /// Returns `true` if all requests drained, `false` if timed out.
     pub async fn wait_for_drain(&self, max_timeout: Duration) -> bool {
-        if self.is_empty() {
+        self.wait_until(max_timeout, || self.is_empty()).await
+    }
+
+    async fn wait_until(&self, max_timeout: Duration, done: impl Fn() -> bool) -> bool {
+        if done() {
             return true;
         }
         tokio::time::timeout(max_timeout, async {
@@ -127,7 +170,7 @@ impl InFlightRequestTracker {
                 // Create the notified future BEFORE checking the condition
                 // to avoid TOCTOU race where a guard drops between check and wait.
                 let notified = self.drain_complete.notified();
-                if self.is_empty() {
+                if done() {
                     return;
                 }
                 notified.await;
@@ -135,6 +178,28 @@ impl InFlightRequestTracker {
         })
         .await
         .is_ok()
+    }
+
+    /// The drain gave up: every request still waiting for its handler is
+    /// woken to answer for itself (see `middleware::shutdown_notice`)
+    /// before the listeners close what stands. Idempotent.
+    pub fn give_up_drain(&self) {
+        self.gave_up.store(true, Ordering::Release);
+        self.gave_up_notice.notify_waiters();
+    }
+
+    /// Returns `true` once the drain gave up.
+    #[inline]
+    pub fn gave_up_drain(&self) -> bool {
+        self.gave_up.load(Ordering::Acquire)
+    }
+
+    /// Resolves when the drain gives up, for a request to park on. One made
+    /// after the drain gave up never resolves: a waiter registers it (polls
+    /// it once) and then reads [`Self::gave_up_drain`], so a giving up on
+    /// either side of the registration is seen.
+    pub fn drain_given_up(&self) -> OwnedNotified {
+        Arc::clone(&self.gave_up_notice).notified_owned()
     }
 
     pub fn compute_bucket_counts(&self) -> Vec<usize> {
@@ -172,6 +237,16 @@ pub struct InFlightSnapshot {
     pub request_ids: Vec<u64>,
 }
 
+pub(crate) struct UpgradeGuard(Arc<InFlightRequestTracker>);
+
+impl Drop for UpgradeGuard {
+    fn drop(&mut self) {
+        if self.0.upgraded.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drain_complete.notify_waiters();
+        }
+    }
+}
+
 pub struct InFlightGuard {
     tracker: Arc<InFlightRequestTracker>,
     request_id: u64,
@@ -184,7 +259,7 @@ impl Drop for InFlightGuard {
         // Notify drain waiters when we hit zero. `wait_for_drain()` re-checks
         // the condition after waking, so spurious wakeups are harmless.
         // We unconditionally notify (without checking is_draining()) to avoid a
-        // race where the last guard drops before begin_drain()'s Release store
+        // race where the last guard drops before begin_drain()'s store
         // is visible, which would skip the notification entirely.
         if was == 1 {
             self.tracker.drain_complete.notify_waiters();
@@ -193,194 +268,5 @@ impl Drop for InFlightGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-    use crate::observability::metrics::test_support::render_with_recorder;
-
-    impl InFlightRequestTracker {
-        fn insert_with_time(&self, request_id: u64, start_time: Instant) {
-            self.requests.insert(request_id, start_time);
-        }
-    }
-
-    #[test]
-    fn test_track_and_drop() {
-        let tracker = InFlightRequestTracker::new();
-        {
-            let _guard1 = tracker.track();
-            let _guard2 = tracker.track();
-            assert_eq!(tracker.len(), 2);
-        }
-        assert_eq!(tracker.len(), 0);
-    }
-
-    #[test]
-    fn test_guard_auto_deregister() {
-        let tracker = InFlightRequestTracker::new();
-        let guard = tracker.track();
-        assert_eq!(tracker.len(), 1);
-        drop(guard);
-        assert_eq!(tracker.len(), 0);
-    }
-
-    #[test]
-    fn test_request_age_tracking() {
-        let tracker = InFlightRequestTracker::new();
-        let _guard = tracker.track();
-        std::thread::sleep(Duration::from_millis(100));
-
-        let entry = tracker.requests.iter().next().unwrap();
-        let age = entry.value().elapsed();
-        assert!(age >= Duration::from_millis(100));
-    }
-
-    #[test]
-    fn test_collect_ages_empty() {
-        let tracker = InFlightRequestTracker::new();
-        let ages = tracker.collect_ages();
-        assert!(ages.is_empty());
-    }
-
-    #[test]
-    fn test_collect_ages() {
-        let tracker = InFlightRequestTracker::new();
-        let now = Instant::now();
-
-        tracker.insert_with_time(1, now);
-        tracker.insert_with_time(2, now - Duration::from_secs(45));
-        tracker.insert_with_time(3, now - Duration::from_secs(100));
-
-        let ages = tracker.collect_ages();
-        assert_eq!(ages.len(), 3);
-        // Ages should be approximately 0, 45, 100 (order may vary due to DashMap)
-        let mut sorted_ages = ages.clone();
-        sorted_ages.sort_unstable();
-        assert!(sorted_ages[0] <= 1); // ~0s
-        assert!((44..=46).contains(&sorted_ages[1])); // ~45s
-        assert!((99..=101).contains(&sorted_ages[2])); // ~100s
-    }
-
-    #[test]
-    fn test_concurrent_tracking() {
-        use std::thread;
-
-        let tracker = InFlightRequestTracker::new();
-        let mut handles = vec![];
-
-        for _ in 0..10 {
-            let t = tracker.clone();
-            handles.push(thread::spawn(move || {
-                (0..100).map(|_| t.track()).collect::<Vec<_>>()
-            }));
-        }
-
-        let all_guards: Vec<_> = handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect();
-
-        assert_eq!(tracker.len(), 1000);
-        drop(all_guards);
-        assert_eq!(tracker.len(), 0);
-    }
-
-    #[test]
-    fn test_unique_ids() {
-        let tracker = InFlightRequestTracker::new();
-        let g1 = tracker.track();
-        let g2 = tracker.track();
-        let g3 = tracker.track();
-
-        assert_ne!(g1.request_id, g2.request_id);
-        assert_ne!(g2.request_id, g3.request_id);
-        assert_eq!(tracker.len(), 3);
-        assert_ne!(
-            tracker.snapshot().instance_id,
-            InFlightRequestTracker::new().snapshot().instance_id
-        );
-    }
-
-    /// What two releases that interleave their loads and sets leave behind:
-    /// the gauge above the count, set through the recorder as the edge sets
-    /// it. One tick of the sampler reads the count and sets the gauge from
-    /// it.
-    #[test]
-    fn a_sampler_tick_sets_the_active_gauge_from_the_count_after_a_stale_set() {
-        let tracker = InFlightRequestTracker::new();
-        let _guards = [tracker.track(), tracker.track()];
-        assert_eq!(tracker.len(), 2);
-        let rendered = render_with_recorder(|| {
-            Metrics::set_http_connections_active(3);
-            tracker.sample_and_record();
-        });
-        assert!(
-            rendered
-                .lines()
-                .any(|line| line == "smg_http_connections_active 2"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn test_draining_flag() {
-        let tracker = InFlightRequestTracker::new();
-        assert!(!tracker.is_draining());
-        tracker.begin_drain();
-        assert!(tracker.is_draining());
-        // Idempotent
-        tracker.begin_drain();
-        assert!(tracker.is_draining());
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_drain_already_empty() {
-        let tracker = InFlightRequestTracker::new();
-        tracker.begin_drain();
-        let drained = tracker.wait_for_drain(Duration::from_secs(1)).await;
-        assert!(drained);
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_drain_completes_when_guards_drop() {
-        let tracker = InFlightRequestTracker::new();
-        let guard1 = tracker.track();
-        let guard2 = tracker.track();
-        assert_eq!(tracker.len(), 2);
-
-        tracker.begin_drain();
-
-        let tracker_clone = tracker.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test needs a concurrent task to exercise drain notification"
-        )]
-        let drain_handle =
-            tokio::spawn(async move { tracker_clone.wait_for_drain(Duration::from_secs(5)).await });
-
-        // Give the drain task a moment to start waiting
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        drop(guard1);
-        assert_eq!(tracker.len(), 1);
-
-        drop(guard2);
-        assert_eq!(tracker.len(), 0);
-
-        let drained = drain_handle.await.unwrap();
-        assert!(drained);
-    }
-
-    #[tokio::test]
-    async fn test_wait_for_drain_times_out() {
-        let tracker = InFlightRequestTracker::new();
-        let _guard = tracker.track();
-
-        tracker.begin_drain();
-
-        let drained = tracker.wait_for_drain(Duration::from_millis(50)).await;
-        assert!(!drained);
-        assert_eq!(tracker.len(), 1);
-    }
-}
+#[path = "../../tests/unit/observability/inflight_tracker/tests.rs"]
+mod tests;

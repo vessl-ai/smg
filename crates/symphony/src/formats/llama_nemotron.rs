@@ -42,7 +42,10 @@ mod tests {
     use crate::{
         engine::Engine,
         event::{DropReason, Event, FinishReason, MalformedReason, Text},
-        testing::{arguments_of, bytes, calls, content, drive, finish, reasoning},
+        testing::{
+            arguments_of, bytes, calls, content, drive, finish, malformed_texts, reasoning,
+            the_same_at_every_cut,
+        },
         Declared,
     };
 
@@ -65,16 +68,6 @@ mod tests {
                     text,
                     why: DropReason::Wrapper,
                 } => Some(&*text.text),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn malformed<'a>(events: &'a [Event<'_>]) -> Vec<&'a str> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Malformed { text, .. } => Some(&*text.text),
                 _ => None,
             })
             .collect()
@@ -129,6 +122,33 @@ mod tests {
         assert!(dropped(&events).contains(&", "));
     }
 
+    /// A marker the table ignores is dropped inside a call's object too where markers frame the
+    /// list, as it is between the objects: the list reader keeps such a marker as the call's
+    /// text only for a list with no markers around it. No table of the registry that reads a
+    /// list between markers ignores one, so the case builds its own.
+    #[test]
+    fn a_marker_the_table_ignores_is_dropped_inside_a_call_of_the_list_between_markers() {
+        let format = llama_nemotron().ignores("pad", "<pad>");
+        format.validate().unwrap_or_else(|why| panic!("{why}"));
+        let events = drive(
+            &mut Engine::new(format, Declared::default()),
+            PROMPT,
+            &[
+                "<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa<pad>ris\"}}]\
+                 </TOOLCALL>",
+            ],
+        );
+        assert_eq!(
+            calls(&events),
+            [(
+                "get_weather".to_string(),
+                "{\"city\": \"Paris\"}".to_string()
+            )]
+        );
+        assert_eq!(content(&events), "");
+        assert!(dropped(&events).contains(&"<pad>"), "{events:?}");
+    }
+
     #[test]
     fn content_before_the_list_and_the_thought_before_both() {
         // call-with-content; the Super template's thought, which the model writes itself
@@ -180,6 +200,32 @@ mod tests {
         );
     }
 
+    /// A string value whose text reads as JSON is the string the model wrote: a number, a
+    /// literal, a list and an object in quotes are no values of their own, and a quote, the close
+    /// of the list and a second call written inside a string end neither the call nor the list.
+    #[test]
+    fn string_values_that_read_as_json_stay_the_strings_the_model_wrote() {
+        let arguments = "{\"count\": \"42\", \"exact\": \"true\", \"cursor\": \"null\", \
+                         \"ids\": \"[1, 2]\", \"filter\": \"{\\\"tag\\\": [\\\"a\\\"]}\", \
+                         \"note\": \"\\\"}], {\\\"name\\\": \\\"delete\\\", \
+                         \\\"arguments\\\": {}}\"}";
+        let output =
+            format!("<TOOLCALL>[{{\"name\": \"search\", \"arguments\": {arguments}}}]</TOOLCALL>");
+        let said = the_same_at_every_cut(
+            |pieces: &[&str]| {
+                drive(
+                    &mut Engine::new(llama_nemotron(), Declared::default()),
+                    PROMPT,
+                    pieces,
+                )
+            },
+            &output,
+        );
+        assert_eq!(said.calls, [("search".to_string(), arguments.to_string())]);
+        assert_eq!(said.finish, Some((FinishReason::Stop, 1)));
+        assert_eq!(said.content, "");
+    }
+
     #[test]
     fn content_without_calls_keeps_the_fence_and_a_thought_ends_at_its_first_close() {
         // content-thinking-off, content-with-marker-in-code-fence: `<tool_call>` is not this
@@ -209,7 +255,7 @@ mod tests {
     fn text_in_place_of_the_list_is_malformed_and_the_block_still_closes() {
         // Between the markers prose has no place: the template writes the list and nothing else.
         let events = run(PROMPT, "<TOOLCALL>not a list</TOOLCALL>Done.");
-        assert_eq!(malformed(&events), ["not a list"]);
+        assert_eq!(malformed_texts(&events), ["not a list"]);
         assert_eq!(content(&events), "Done.");
         assert!(calls(&events).is_empty());
         assert_eq!(finish(&events), (FinishReason::Stop, 0));
@@ -220,7 +266,7 @@ mod tests {
         assert_eq!(calls(&events).len(), 1);
         // The text after the list takes the whitespace before it: once text follows, every byte
         // after the `]` is the model's.
-        assert_eq!(malformed(&events), [" tail"]);
+        assert_eq!(malformed_texts(&events), [" tail"]);
         assert_eq!(dropped(&events), ["<TOOLCALL>", "[", "]", "</TOOLCALL>"]);
     }
 
@@ -306,7 +352,7 @@ mod tests {
                 "{\"game\": \"chess\"}".to_string()
             )]
         );
-        assert_eq!(malformed(&events), ["]}]"]);
+        assert_eq!(malformed_texts(&events), ["]}]"]);
         assert!(events.iter().any(|event| matches!(
             event,
             Event::Malformed {

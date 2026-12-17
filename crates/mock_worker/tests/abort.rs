@@ -1,22 +1,25 @@
-//! Drive cancellation through the gateway's gRPC client, including its
-//! abort-on-drop path, and check the simulated engine's own load.
+//! Drive cancellation on both wires and read the worker's load and aborts.
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use futures::StreamExt;
 use mock_worker::{
-    config::Config,
+    config::{Config, Role, SchedulerWire},
     engine::{EngineParams, TimingModel},
 };
+use serde_json::{json, Value};
 use smg_grpc_client::{
-    tokenspeed_proto as ts, tokenspeed_scheduler::AbortOnDropStream, TokenSpeedSchedulerClient,
+    tokenspeed_proto as ts, tokenspeed_scheduler::AbortOnDropStream, vllm_proto as vllm,
+    TokenSpeedSchedulerClient,
 };
-use tokio::time::timeout;
+use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 use ts::generate_response::Response as GenResp;
 
 mod common;
+use common::{get_json, start_admin, start_http};
 
-async fn start(max_running: usize, overhead_ms: f64) -> TokenSpeedSchedulerClient {
+async fn start(max_running: usize, overhead_ms: f64) -> anyhow::Result<TokenSpeedSchedulerClient> {
     let cfg = Config {
         realistic: true,
         engine: EngineParams {
@@ -50,39 +53,43 @@ fn request(id: &str, max_new: u32, stream: bool) -> ts::GenerateRequest {
     }
 }
 
-async fn complete(stream: &mut AbortOnDropStream) -> ts::GenerateComplete {
+async fn complete(stream: &mut AbortOnDropStream) -> anyhow::Result<ts::GenerateComplete> {
     timeout(Duration::from_secs(2), async {
         while let Some(frame) = stream.next().await {
-            if let Some(GenResp::Complete(done)) = frame.unwrap().response {
+            if let Some(GenResp::Complete(done)) = frame?.response {
                 assert!(stream.next().await.is_none(), "nothing follows completion");
                 stream.mark_completed();
-                return done;
+                return anyhow::Ok(done);
             }
         }
-        panic!("stream ended without a completion");
+        anyhow::bail!("stream ended without a completion")
     })
     .await
-    .expect("the worker ends the stream promptly")
+    .context("the worker ends the stream promptly")?
 }
 
-async fn load(client: &TokenSpeedSchedulerClient, running: i32, waiting: i32) -> ts::SchedulerLoad {
+async fn load(
+    client: &TokenSpeedSchedulerClient,
+    running: i32,
+    waiting: i32,
+) -> anyhow::Result<ts::SchedulerLoad> {
     timeout(Duration::from_secs(2), async {
         loop {
-            let load = client.get_loads(vec![]).await.unwrap().loads.remove(0);
+            let load = client.get_loads(vec![]).await?.loads.remove(0);
             if (load.num_running_reqs, load.num_waiting_reqs) == (running, waiting) {
-                return load;
+                return anyhow::Ok(load);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the engine releases cancelled work")
+    .context("the engine releases cancelled work")?
 }
 
 #[tokio::test]
 async fn abort_ends_generation_without_affecting_another_request() {
     // Delayed delivery must keep tokens before the abort completion.
-    let client = start(2, 50.0).await;
+    let client = start(2, 50.0).await.expect("the worker starts");
     let mut cancelled = client
         .generate(request("cancelled", 4096, true))
         .await
@@ -95,7 +102,9 @@ async fn abort_ends_generation_without_affecting_another_request() {
         .await
         .unwrap();
 
-    let done = complete(&mut cancelled).await;
+    let done = complete(&mut cancelled)
+        .await
+        .expect("the stream completes");
     assert_eq!(done.finish_reason, "abort");
     assert!(done.completion_tokens < 4096);
     assert_eq!(done.output_ids.len(), done.completion_tokens as usize);
@@ -108,19 +117,25 @@ async fn abort_ends_generation_without_affecting_another_request() {
             .await
             .unwrap();
     }
-    let done = complete(&mut other).await;
+    let done = complete(&mut other).await.expect("the stream completes");
     assert_eq!(done.finish_reason, "length");
     assert_eq!(done.completion_tokens, 16);
     client
         .abort_request("other".into(), String::new())
         .await
         .unwrap();
-    assert_eq!(load(&client, 0, 0).await.num_used_tokens, 0);
+    assert_eq!(
+        load(&client, 0, 0)
+            .await
+            .expect("the load settles")
+            .num_used_tokens,
+        0
+    );
 }
 
 #[tokio::test]
 async fn abort_removes_a_queued_non_streaming_request() {
-    let client = start(1, 0.0).await;
+    let client = start(1, 0.0).await.expect("the worker starts");
     let mut running = client
         .generate(request("running", 4096, true))
         .await
@@ -130,31 +145,234 @@ async fn abort_removes_a_queued_non_streaming_request() {
         .generate(request("queued", 4096, false))
         .await
         .unwrap();
-    load(&client, 1, 1).await;
+    load(&client, 1, 1).await.expect("the load settles");
 
     client
         .abort_request("queued".into(), String::new())
         .await
         .unwrap();
-    let done = complete(&mut queued).await;
+    let done = complete(&mut queued).await.expect("the stream completes");
     assert_eq!(done.finish_reason, "abort");
     assert_eq!(done.completion_tokens, 0);
     assert!(done.output_ids.is_empty());
-    assert_eq!(load(&client, 1, 0).await.num_waiting_uncached_tokens, 0);
+    assert_eq!(
+        load(&client, 1, 0)
+            .await
+            .expect("the load settles")
+            .num_waiting_uncached_tokens,
+        0
+    );
 
     drop(running);
-    assert_eq!(load(&client, 0, 0).await.num_used_tokens, 0);
+    assert_eq!(
+        load(&client, 0, 0)
+            .await
+            .expect("the load settles")
+            .num_used_tokens,
+        0
+    );
 }
 
 #[tokio::test]
 async fn dropping_the_client_stream_releases_engine_work() {
-    let client = start(1, 0.0).await;
+    let client = start(1, 0.0).await.expect("the worker starts");
     let mut stream = client
         .generate(request("dropped", 4096, true))
         .await
         .unwrap();
     stream.next().await.unwrap().unwrap();
-    load(&client, 1, 0).await;
+    load(&client, 1, 0).await.expect("the load settles");
     drop(stream);
-    assert_eq!(load(&client, 0, 0).await.num_used_tokens, 0);
+    assert_eq!(
+        load(&client, 0, 0)
+            .await
+            .expect("the load settles")
+            .num_used_tokens,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_batched_grpc_abort_counts_every_id_and_keeps_the_newest() -> anyhow::Result<()> {
+    let port = common::grpc_port(Config {
+        grpc_wire: SchedulerWire::Vllm,
+        role: Some(Role::Encode),
+        ..Config::default()
+    })
+    .await?;
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+        .connect()
+        .await?;
+    let mut grpc = vllm::vllm_engine_client::VllmEngineClient::new(channel);
+    let admin = start_admin(Config::default()).await?;
+    let ops = format!("http://127.0.0.1:{admin}/admin/ops/grpc:{port}");
+    let http = common::http_client();
+    let before = get_json(&http, &ops).await?["aborts"]["count"]
+        .as_u64()
+        .context("abort count")?;
+
+    let ids: Vec<String> = (0..512).map(|i| format!("stopped-{i}")).collect();
+    grpc.abort(vllm::AbortRequest {
+        request_ids: ids.clone(),
+    })
+    .await?;
+    let status = get_json(&http, &ops).await?;
+    let aborts = &status["aborts"];
+    assert_eq!(aborts["count"], before + ids.len() as u64);
+    let kept = aborts["request_ids"]
+        .as_array()
+        .context("the retained ids")?;
+    assert!((1..ids.len()).contains(&kept.len()), "{aborts}");
+    assert_eq!(aborts["request_ids"], json!(&ids[ids.len() - kept.len()..]));
+    Ok(())
+}
+
+async fn wait_for_ops(
+    http: &reqwest::Client,
+    url: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let status = get_json(http, url).await?;
+            if ready(&status) {
+                return anyhow::Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the worker observes the connection")?
+}
+
+#[tokio::test]
+async fn closing_a_pending_canned_answer_counts_an_unnamed_abort() -> anyhow::Result<()> {
+    let (base, worker) = start_http(Config {
+        gen_delay: Duration::from_secs(60),
+        ..Config::default()
+    })
+    .await?;
+    let admin = start_admin(Config::default()).await?;
+    let ops = format!("http://127.0.0.1:{admin}/admin/ops/{worker}");
+    let http = common::http_client();
+    let before = get_json(&http, &ops).await?;
+    let requests = before["requests"].as_u64().context("requests")?;
+    let aborts = before["aborts"]["count"].as_u64().context("abort count")?;
+
+    let mut socket = TcpStream::connect(base.trim_start_matches("http://")).await?;
+    socket
+        .write_all(b"POST /generate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+        .await?;
+    let pending = wait_for_ops(&http, &ops, |s| s["requests"] == requests + 1).await?;
+    assert_eq!(pending["aborts"], before["aborts"]);
+    drop(socket);
+    let stopped = wait_for_ops(&http, &ops, |s| s["aborts"]["count"] != aborts).await?;
+    assert_eq!(stopped["aborts"]["count"], aborts + 1);
+    assert_eq!(
+        stopped["aborts"]["request_ids"]
+            .as_array()
+            .context("ids")?
+            .last(),
+        Some(&json!(""))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_counts_streams_closed_by_the_client_once_each() -> anyhow::Result<()> {
+    let (base, worker) = start_http(Config {
+        realistic: true,
+        ..Config::default()
+    })
+    .await?;
+    let port = start_admin(Config::default()).await?;
+    let admin = format!("http://127.0.0.1:{port}/admin");
+    let ops = format!("{admin}/ops/{worker}");
+    let fault = format!("{admin}/fault/{worker}");
+    let http = common::http_client();
+    let before = get_json(&http, &ops).await?["aborts"]["count"]
+        .as_u64()
+        .context("abort count")?;
+
+    // Messages sends its opening events even while the engine is paused.
+    http.post(format!("{fault}/pause"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut stream = http
+        .post(format!("{base}/v1/messages"))
+        .header("x-request-id", "other-id")
+        .json(&json!({"rid": "closed-messages", "stream": true}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(stream.chunk().await?.is_some());
+    drop(stream);
+    let stopped = wait_for_ops(&http, &ops, |s| s["aborts"]["count"] != before).await?;
+    assert_eq!(stopped["aborts"]["count"], before + 1);
+    http.post(format!("{fault}/resume"))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    // A scripted stream holds its second piece until after the client leaves.
+    http.post(format!("{admin}/script/{worker}"))
+        .json(&json!({"output_text": ["one", "two"], "delay_ms": 60_000}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut stream = http
+        .post(format!("{base}/v1/completions"))
+        .header("x-request-id", "closed-script")
+        .json(&json!({"stream": true}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(stream.chunk().await?.is_some());
+    drop(stream);
+    let stopped = wait_for_ops(&http, &ops, |s| s["aborts"]["count"] != before + 1).await?;
+    assert_eq!(stopped["aborts"]["count"], before + 2);
+    let ids = stopped["aborts"]["request_ids"]
+        .as_array()
+        .context("the retained ids")?;
+    assert!(
+        ids.ends_with(&[json!("closed-messages"), json!("closed-script")]),
+        "{ids:?}"
+    );
+
+    for stream in [false, true] {
+        let answer = http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"rid": "finished", "max_tokens": 1, "stream": stream}))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if stream {
+            assert!(answer.ends_with("data: [DONE]\n\n"), "{answer}");
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&answer)?["choices"][0]["finish_reason"],
+                "stop"
+            );
+        }
+    }
+    assert_eq!(get_json(&http, &ops).await?["aborts"], stopped["aborts"]);
+
+    http.post(format!("{fault}/fail?after_tokens=1&status=503&count=1"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let cut = http
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({"rid": "cut-by-worker", "max_tokens": 3, "stream": true}))
+        .send()
+        .await;
+    if let Ok(response) = cut {
+        assert!(response.bytes().await.is_err(), "the worker cut its stream");
+    }
+    assert_eq!(get_json(&http, &fault).await?["workers"][0]["cut_total"], 1);
+    assert_eq!(get_json(&http, &ops).await?["aborts"], stopped["aborts"]);
+    Ok(())
 }

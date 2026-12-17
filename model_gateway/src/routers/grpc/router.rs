@@ -1,11 +1,7 @@
 use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use axum::{
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
+use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
@@ -20,16 +16,20 @@ use openai_protocol::{
     },
     responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
+    UNKNOWN_MODEL_ID,
 };
-use tracing::{debug, warn};
+use smg_worker::identity::basic::WorkerType;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::{
     common::{
         responses::{
-            background, handlers::cancel_response_impl, streaming::build_sse_response_from_stream,
-            utils::validate_worker_availability, BackgroundResponses, BackgroundStream,
-            ResponsesContext,
+            background,
+            handlers::cancel_response_impl,
+            streaming::build_sse_response_from_stream,
+            utils::{refuse_tools_without_a_direct_caller, validate_worker_availability},
+            BackgroundResponses, BackgroundStream, ResponsesContext,
         },
         stages::{
             context_length_exceeded, helpers::resolve_request_id_stamp, smallest_context_length,
@@ -37,23 +37,35 @@ use super::{
         },
     },
     context::{RequestType, SharedComponents},
-    harmony::{serve_harmony_responses, serve_harmony_responses_stream, HarmonyDetector},
     mode::Mode,
     multimodal::{mm_settings, MultimodalComponents},
     pipeline::{Endpoint, PipelineDeps, RequestPipeline},
     regular::{
-        responses, stages::decisions::supports_worker as supports_decisions_worker,
+        responses,
+        stages::{decisions::supports_worker as supports_decisions_worker, reading},
         streaming::StreamingProcessor,
     },
+    spec::MessagesTools,
     utils::{message_utils, missing_tokenizer_response, ParserResolver},
 };
 use crate::{
     app_context::AppContext,
-    config::types::RetryConfig,
+    config::{types::RetryConfig, GroupedDpSticky},
     middleware::TenantRequestMeta,
     observability::metrics::metrics_labels,
-    routers::{error, grpc::regular::symphony::template::Templates, RouterTrait},
-    worker::{RoutingPool, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID},
+    routers::{
+        common::{
+            json_response, placement,
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+        },
+        error,
+        grpc::regular::symphony::template::Templates,
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+        },
+        RouterTrait,
+    },
+    tenant::storage_tenant,
 };
 
 /// The gRPC family router: one router over the gRPC request pipelines, built for one `Mode`.
@@ -63,15 +75,13 @@ use crate::{
 /// every pipeline and drives the per-mode retry-metric labels, `Debug` output,
 /// and `router_type`. Optional members are `None` when the mode doesn't serve
 /// them and the corresponding endpoints 501: `embedding_pipeline` and
-/// `classify_pipeline` are Regular-only; `harmony_pipeline`,
-/// `responses_context`, and `harmony_responses_context` exist in every mode
-/// but EPD.
+/// `classify_pipeline` are Regular-only; `responses_context` exists in every
+/// mode but EPD.
 #[derive(Clone)]
 pub struct GrpcRouter {
     worker_registry: Arc<WorkerRegistry>,
     mode: Mode,
     pipeline: RequestPipeline,
-    harmony_pipeline: Option<RequestPipeline>,
     embedding_pipeline: Option<RequestPipeline>,
     classify_pipeline: Option<RequestPipeline>,
     decisions_pipeline: Option<RequestPipeline>,
@@ -80,28 +90,19 @@ pub struct GrpcRouter {
     completion_pipeline: RequestPipeline,
     shared_components: Arc<SharedComponents>,
     responses_context: Option<ResponsesContext>,
-    harmony_responses_context: Option<ResponsesContext>,
     retry_config: RetryConfig,
+    /// The router config's `max_buffered_request_bytes`: a transcription
+    /// whose audio is larger gets one attempt, as on the HTTP router.
+    max_buffered_request_bytes: u64,
 }
 
 impl GrpcRouter {
-    /// Regular and PD build the Harmony pipeline and responses contexts and
-    /// require the MCP orchestrator; EPD leaves them `None` and 501s those
-    /// endpoints. Embedding/classify pipelines are Regular-only.
+    /// Regular and PD build the responses context and require the MCP
+    /// orchestrator; EPD leaves it `None` and 501s that endpoint.
+    /// Embedding/classify pipelines are Regular-only.
     pub fn new(ctx: &Arc<AppContext>, mode: Mode) -> Result<Self, String> {
         // Get tokenizer registry (no longer requires pre-loaded tokenizer)
         let tokenizer_registry = ctx.tokenizer_registry.clone();
-
-        let reasoning_parser_factory = ctx
-            .reasoning_parser_factory
-            .as_ref()
-            .ok_or_else(|| "gRPC router requires reasoning parser factory".to_string())?
-            .clone();
-        let tool_parser_factory = ctx
-            .tool_parser_factory
-            .as_ref()
-            .ok_or_else(|| "gRPC router requires tool parser factory".to_string())?
-            .clone();
 
         let worker_registry = ctx.worker_registry.clone();
         let policy_registry = ctx.policy_registry.clone();
@@ -109,33 +110,31 @@ impl GrpcRouter {
         // What can fail here is the operator's own setting, so the router
         // stops rather than coming up with media handling quietly switched
         // off and every media request failing later for no stated reason.
-        let multimodal = Some(Arc::new(
-            MultimodalComponents::new(
-                ctx.multimodal_config_registry.clone(),
-                ctx.router_config.mm_per_request_image_limit,
-                ctx.router_config.multimodal_max_inflight_bytes,
-                mm_settings(),
-            )
-            .map_err(|e| format!("multimodal components: {e:#}"))?,
-        ));
+        let mut multimodal = MultimodalComponents::with_shared_connector(
+            ctx.multimodal_config_registry.clone(),
+            ctx.router_config.mm_per_request_image_limit,
+            ctx.router_config.multimodal_max_inflight_bytes,
+            mm_settings(),
+            &ctx.media_connector,
+        )
+        .map_err(|e| format!("multimodal components: {e:#}"))?;
+        multimodal.pixels_go_to = mode.pixels_go_to();
+        multimodal.policy_registry = Some(policy_registry.clone());
+        let multimodal = Some(Arc::new(multimodal));
 
         // Create shared components for pipeline
         let shared_components = Arc::new(SharedComponents {
             tokenizer_registry: tokenizer_registry.clone(),
             worker_registry: worker_registry.clone(),
-            tool_parser_factory: tool_parser_factory.clone(),
-            reasoning_parser_factory: reasoning_parser_factory.clone(),
             parser_resolver: ParserResolver::new(
                 worker_registry.clone(),
                 ctx.configured_tool_parser.clone(),
                 ctx.configured_reasoning_parser.clone(),
-                &tool_parser_factory,
-                &reasoning_parser_factory,
-            ),
+            )
+            .reading_by_alias(Arc::clone(&ctx.by_alias)),
             multimodal,
             tokenizer_autoload: !ctx.router_config.disable_tokenizer_autoload,
             tokenizer_load_failures: ctx.tokenizer_load_failures.clone(),
-            parser: ctx.router_config.parser,
             templates: Arc::new(Templates::new(tokenizer_registry.clone())),
         });
 
@@ -145,50 +144,55 @@ impl GrpcRouter {
         // The gRPC request timeout bounds each attempt's calls to its workers
         // and the streams they open; zero, the default, arms no deadline.
         let request_timeout = Duration::from_secs(ctx.router_config.grpc_request_timeout_secs);
-        // Deps for the parser-consuming endpoints (chat/messages/harmony).
-        let configured_deps = PipelineDeps::new(
+        // `--grouped-dp-sticky`: a sticky request to a grouped data-parallel
+        // worker is pinned to one of its engines at dispatch, and a
+        // disaggregated one to an engine of its grouped prefill worker
+        // through its bootstrap room. EPD requests are not pinned, so only
+        // the regular and PD routers announce the setting.
+        let grouped_dp_sticky = ctx.router_config.grouped_dp_sticky;
+        if grouped_dp_sticky != GroupedDpSticky::Off {
+            match mode {
+                Mode::Regular => info!(
+                    grouped_dp_sticky = grouped_dp_sticky.as_str(),
+                    "Sticky keys are pinned to the engines of grouped data-parallel workers"
+                ),
+                Mode::PrefillDecode => info!(
+                    grouped_dp_sticky = grouped_dp_sticky.as_str(),
+                    "Sticky keys are pinned to the engines of grouped data-parallel prefill \
+                     workers through their bootstrap rooms"
+                ),
+                Mode::EncodePrefillDecode => {}
+            }
+        }
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             policy_registry.clone(),
             ctx.prefill_admission.clone(),
-            tool_parser_factory.clone(),
-            reasoning_parser_factory.clone(),
-            ctx.configured_tool_parser.clone(),
-            ctx.configured_reasoning_parser.clone(),
             ctx.rate_limit_manager.clone(),
             queue_timeout,
         )
-        .with_request_timeout(request_timeout);
-        // Deps for the parser-free endpoints (completion/embeddings/classify/
-        // decisions/transcription).
-        let pair_deps = PipelineDeps::pair(
-            worker_registry.clone(),
-            policy_registry.clone(),
-            ctx.prefill_admission.clone(),
-            ctx.rate_limit_manager.clone(),
-            queue_timeout,
-        )
-        .with_request_timeout(request_timeout);
+        .with_request_timeout(request_timeout)
+        .with_grouped_dp_sticky(grouped_dp_sticky)
+        .with_prepared_input(ctx.router_config.is_sglang_epd());
 
         // Present in every mode: chat/generate, messages, completion.
-        let pipeline = RequestPipeline::build(Endpoint::Chat, mode, &configured_deps)
+        let pipeline = RequestPipeline::build(Endpoint::Chat, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no chat pipeline for mode {mode:?}"))?;
-        let messages_pipeline = RequestPipeline::build(Endpoint::Messages, mode, &configured_deps)
+        let messages_pipeline = RequestPipeline::build(Endpoint::Messages, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no messages pipeline for mode {mode:?}"))?;
-        let completion_pipeline = RequestPipeline::build(Endpoint::Completion, mode, &pair_deps)
+        let completion_pipeline = RequestPipeline::build(Endpoint::Completion, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no completion pipeline for mode {mode:?}"))?;
 
         // `None` when the (endpoint, mode) combo is unsupported; those endpoints 501.
-        let harmony_pipeline = RequestPipeline::build(Endpoint::Harmony, mode, &configured_deps);
-        let embedding_pipeline = RequestPipeline::build(Endpoint::Embeddings, mode, &pair_deps);
-        let classify_pipeline = RequestPipeline::build(Endpoint::Classify, mode, &pair_deps);
-        let decisions_pipeline = RequestPipeline::build(Endpoint::Decisions, mode, &pair_deps);
-        let transcription_pipeline =
-            RequestPipeline::build(Endpoint::Transcription, mode, &pair_deps);
+        let embedding_pipeline = RequestPipeline::build(Endpoint::Embeddings, mode, &deps);
+        let classify_pipeline = RequestPipeline::build(Endpoint::Classify, mode, &deps);
+        let decisions_pipeline = RequestPipeline::build(Endpoint::Decisions, mode, &deps);
+        let transcription_pipeline = RequestPipeline::build(Endpoint::Transcription, mode, &deps);
 
-        // Responses contexts are the sole consumer of the MCP orchestrator; EPD
-        // builds neither (it doesn't serve /v1/responses).
-        let (responses_context, harmony_responses_context) = if mode == Mode::EncodePrefillDecode {
-            (None, None)
+        // The responses context is the sole consumer of the MCP orchestrator; EPD
+        // builds none (it doesn't serve /v1/responses).
+        let responses_context = if mode == Mode::EncodePrefillDecode {
+            None
         } else {
             let mcp_orchestrator = ctx
                 .mcp_orchestrator
@@ -196,44 +200,33 @@ impl GrpcRouter {
                 .ok_or_else(|| "gRPC router requires MCP manager".to_string())?
                 .clone();
 
-            // Capture storage request context from middleware task-local (before any spawn)
-            let storage_request_context = smg_data_connector::current_request_context();
-            // One registry of background responses for both contexts: one cap,
-            // one place a cancel looks a running id up.
+            // The registry of background responses: one cap, one place a
+            // cancel looks a running id up.
             let background_responses = Arc::new(BackgroundResponses::new(
                 ctx.router_config.max_background_responses,
             ));
 
-            // Helper closure to create responses context with a given pipeline
-            let create_responses_context = |pipeline: &RequestPipeline| {
-                ResponsesContext::new(
-                    Arc::new(pipeline.clone()),
-                    shared_components.clone(),
-                    ctx.response_storage.clone(),
-                    ctx.conversation_storage.clone(),
-                    ctx.conversation_item_storage.clone(),
-                    mcp_orchestrator.clone(),
-                    ctx.mcp_format_registry.clone(),
-                    storage_request_context.clone(),
-                    background_responses.clone(),
-                )
-            };
-
-            let responses_context = create_responses_context(&pipeline);
-            let harmony_responses_context = harmony_pipeline
-                .as_ref()
-                .map(&create_responses_context)
-                .ok_or_else(|| {
-                    format!("gRPC router: mode {mode:?} must build a harmony pipeline")
-                })?;
-            (Some(responses_context), Some(harmony_responses_context))
+            Some(ResponsesContext::new(
+                Arc::new(pipeline.clone()),
+                shared_components.clone(),
+                ctx.response_storage.clone(),
+                ctx.conversation_storage.clone(),
+                ctx.conversation_item_storage.clone(),
+                mcp_orchestrator,
+                ctx.mcp_format_registry.clone(),
+                // No storage context at start-up (outside any request):
+                // `route_responses_impl` derives this request's context in
+                // the request task, and a cancel runs under the middleware's
+                // live task-local.
+                None,
+                background_responses,
+            ))
         };
 
         Ok(GrpcRouter {
             worker_registry,
             mode,
             pipeline,
-            harmony_pipeline,
             embedding_pipeline,
             classify_pipeline,
             decisions_pipeline,
@@ -242,14 +235,15 @@ impl GrpcRouter {
             completion_pipeline,
             shared_components,
             responses_context,
-            harmony_responses_context,
             retry_config: ctx.router_config.effective_retry_config(),
+            max_buffered_request_bytes: ctx.router_config.max_buffered_request_bytes,
         })
     }
 
     /// The per-model retry override registered by a worker, else the router
     /// default. Applied at every retrying endpoint
-    /// (chat/generate/messages/completion) in every mode.
+    /// (chat/generate/messages/completion) in every mode, and at a
+    /// transcription, which Regular mode alone serves.
     ///
     /// Retry overrides are keyed by canonical model ID, so `model_id` must
     /// already be canonical (e.g. via [`Self::resolve_canonical_model_id`]) --
@@ -305,33 +299,20 @@ impl GrpcRouter {
     }
 
     /// The chat request as the pipeline takes it: validated, its `model`
-    /// field canonical, in the `Arc` the request context holds, with the
-    /// pipeline that serves it. Done before the async hops of
-    /// [`Self::route_chat_impl`], so that only the handle travels through
-    /// their state machines, not a copy of the 1 KiB request per hop.
+    /// field canonical, in the `Arc` the request context holds. Done before
+    /// the async hops of [`Self::route_chat_impl`], so that only the handle
+    /// travels through their state machines, not a copy of the 1 KiB request
+    /// per hop.
     fn chat_request_for_pipeline(
         &self,
-        body: ChatCompletionRequest,
+        mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
-    ) -> Result<(Arc<ChatCompletionRequest>, String, &RequestPipeline), Response> {
+    ) -> Result<(Arc<ChatCompletionRequest>, String), Response> {
         if let Err(response) = super::validate_text_only_output(&body) {
             return Err(*response);
         }
 
-        // EPD has no Harmony pipeline, so its chat requests all use the single
-        // chat/generate pipeline.
-        let is_harmony = self.harmony_pipeline.is_some()
-            && HarmonyDetector::is_harmony_model_in_registry(&self.worker_registry, &body.model);
-
-        debug!(
-            "Processing chat completion request for model: {}, using_harmony={}",
-            model_id, is_harmony
-        );
-
-        let pipeline = match self.harmony_pipeline.as_ref() {
-            Some(harmony_pipeline) if is_harmony => harmony_pipeline,
-            _ => &self.pipeline,
-        };
+        debug!("Processing chat completion request for model: {}", model_id);
 
         // Canonicalize once, up front, so every dispatch attempt (and the
         // reservation) targets the same model -- see
@@ -341,9 +322,10 @@ impl GrpcRouter {
         // would no-op and otherwise leave the alias sitting in the body for
         // response metadata and parser selection to read.
         let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        let mut canonical_body = body;
-        canonical_body.model.clone_from(&model_id_cloned);
-        Ok((Arc::new(canonical_body), model_id_cloned, pipeline))
+        if body.model != model_id_cloned {
+            Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
+        }
+        Ok((body, model_id_cloned))
     }
 
     /// Main route_chat implementation, over the request
@@ -447,24 +429,14 @@ impl GrpcRouter {
     }
 
     /// Main route_responses implementation
-    ///
-    /// Routes to either Harmony or regular responses implementation based on model detection
     async fn route_responses_impl(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ResponsesRequest,
+        mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
-        let (Some(responses_context), Some(harmony_responses_context)) =
-            (&self.responses_context, &self.harmony_responses_context)
-        else {
-            return error::not_implemented(
-                "responses_not_implemented",
-                "Responses endpoint not implemented",
-            );
-        };
-        let Some(harmony_pipeline) = self.harmony_pipeline.as_ref() else {
+        let Some(responses_context) = &self.responses_context else {
             return error::not_implemented(
                 "responses_not_implemented",
                 "Responses endpoint not implemented",
@@ -476,115 +448,66 @@ impl GrpcRouter {
         {
             return error_response;
         }
+        // A tool only code may call has no caller on this router, which runs
+        // no programmatic tool calls.
+        if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
+            return error_response;
+        }
 
-        let (body, canonical_model_id) =
-            canonicalize_responses_request(&self.worker_registry, &body, model_id);
+        let canonical_model_id =
+            canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
-
-        // Choose implementation based on Harmony model detection (checks worker metadata)
-        let is_harmony =
-            HarmonyDetector::is_harmony_model_in_registry(&self.worker_registry, &body.model);
 
         // `background: true` answers the queued object at once and runs the
         // work behind the response id; with the mode switched off such a
         // request runs in the foreground, and its object says so.
-        let mut body = body.into_owned();
+        clear_unapplied_reasoning_keys(&mut body);
         if body.background == Some(true) {
             if responses_context.background.enabled() {
                 let request_context = smg_data_connector::current_request_context();
-                let ctx = if is_harmony {
-                    self.harmony_responses_context(
-                        harmony_pipeline,
-                        harmony_responses_context,
-                        request_context,
-                    )
-                } else {
-                    ResponsesContext {
-                        request_context,
-                        ..responses_context.clone()
-                    }
+                let ctx = ResponsesContext {
+                    request_context,
+                    ..responses_context.clone()
                 };
                 return self
-                    .route_background_responses(
-                        &ctx,
-                        is_harmony,
-                        headers,
-                        tenant_meta,
-                        body,
-                        model_id,
-                    )
+                    .route_background_responses(&ctx, headers, tenant_meta, body, model_id)
                     .await;
             }
             body.background = None;
         }
 
-        if is_harmony {
-            debug!(
-                "Processing Harmony responses request for model: {}, streaming: {}",
-                model_id,
-                body.stream.unwrap_or(false)
-            );
-            let harmony_ctx = self.harmony_responses_context(
-                harmony_pipeline,
-                harmony_responses_context,
-                smg_data_connector::current_request_context(),
-            );
-
-            if body.stream.unwrap_or(false) {
-                serve_harmony_responses_stream(&harmony_ctx, body, tenant_meta.clone(), None).await
-            } else {
-                match serve_harmony_responses(&harmony_ctx, body, tenant_meta.clone(), None).await {
-                    Ok(response) => Json(response).into_response(),
-                    Err(error_response) => error_response,
-                }
-            }
-        } else {
-            responses::route_responses(
-                responses_context,
-                Arc::new(body),
-                headers.cloned(),
-                tenant_meta.clone(),
-                model_id.to_string(),
-            )
-            .await
-        }
-    }
-
-    /// The per-request context of the Harmony Responses path: the Harmony
-    /// pipeline with the shared storage and MCP handles and this request's
-    /// storage context.
-    fn harmony_responses_context(
-        &self,
-        harmony_pipeline: &RequestPipeline,
-        harmony_responses_context: &ResponsesContext,
-        request_context: Option<smg_data_connector::RequestContext>,
-    ) -> ResponsesContext {
-        ResponsesContext::new(
-            Arc::new(harmony_pipeline.clone()),
-            self.shared_components.clone(),
-            harmony_responses_context.response_storage.clone(),
-            harmony_responses_context.conversation_storage.clone(),
-            harmony_responses_context.conversation_item_storage.clone(),
-            harmony_responses_context.mcp_orchestrator.clone(),
-            harmony_responses_context.mcp_format_registry.clone(),
-            request_context,
-            harmony_responses_context.background.clone(),
+        // This request's storage context, read in the request task: the
+        // stream persists from a task of its own, where the middleware's
+        // task-local is gone.
+        let ctx = ResponsesContext {
+            request_context: smg_data_connector::current_request_context(),
+            ..responses_context.clone()
+        };
+        responses::route_responses(
+            &ctx,
+            Arc::new(body),
+            headers.cloned(),
+            tenant_meta.clone(),
+            model_id.to_string(),
         )
+        .await
     }
 
     /// `background: true`: the `queued` Response object is stored under a new
     /// id and answered (or streamed) at once; the work runs in a task of its
-    /// own behind that id, on the Harmony or the regular path. One beyond
-    /// the configured number in flight answers 429.
+    /// own behind that id. One beyond the configured number in flight answers
+    /// 429.
     async fn route_background_responses(
         &self,
         ctx: &ResponsesContext,
-        is_harmony: bool,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
         request: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        // The work runs on behind the answer, so a queue's `can_preempt`
+        // lists no placing call of a background response.
+        placement::committed();
         let id = format!("resp_{}", Uuid::now_v7());
         let Some(slot) = ctx.background.admit(&id) else {
             warn!(
@@ -600,7 +523,7 @@ impl GrpcRouter {
             &ctx.response_storage,
             &queued,
             &request,
-            crate::tenant::storage_tenant(tenant_meta).as_deref(),
+            storage_tenant(tenant_meta).as_deref(),
             ctx.request_context.clone(),
         )
         .await
@@ -611,32 +534,22 @@ impl GrpcRouter {
                 &e,
             );
         }
-        debug!(response_id = %id, harmony = is_harmony, "Background response queued");
+        debug!(response_id = %id, "Background response queued");
 
         let tenant_meta = tenant_meta.clone();
         let headers = headers.cloned();
         let model_id = model_id.to_string();
         if request.stream.unwrap_or(false) {
             let stream = BackgroundStream::new(slot);
-            let answer = if is_harmony {
-                serve_harmony_responses_stream(
-                    ctx,
-                    Arc::unwrap_or_clone(request),
-                    tenant_meta,
-                    Some(stream),
-                )
-                .await
-            } else {
-                responses::route_responses_background_stream(
-                    ctx,
-                    request,
-                    headers,
-                    tenant_meta,
-                    model_id,
-                    stream,
-                )
-                .await
-            };
+            let answer = responses::route_responses_background_stream(
+                ctx,
+                request,
+                headers,
+                tenant_meta,
+                model_id,
+                stream,
+            )
+            .await;
             // A plain error before the stream opened closes the record as
             // failed; the stream itself runs behind the id.
             return background::close_before_stream(
@@ -648,44 +561,25 @@ impl GrpcRouter {
             .await;
         }
 
-        if is_harmony {
-            background::spawn(
-                ctx.clone(),
-                slot,
-                request,
-                Box::new(move |ctx, request| {
-                    Box::pin(async move {
-                        serve_harmony_responses(
-                            ctx,
-                            Arc::unwrap_or_clone(request),
-                            tenant_meta,
-                            Some(id),
-                        )
-                        .await
-                    })
-                }),
-            );
-        } else {
-            background::spawn(
-                ctx.clone(),
-                slot,
-                request,
-                Box::new(move |ctx, request| {
-                    Box::pin(async move {
-                        responses::route_responses_background(
-                            ctx,
-                            request,
-                            headers,
-                            tenant_meta,
-                            model_id,
-                            id,
-                        )
-                        .await
-                    })
-                }),
-            );
-        }
-        (StatusCode::OK, Json(queued)).into_response()
+        background::spawn(
+            ctx.clone(),
+            slot,
+            request,
+            Box::new(move |ctx, request| {
+                Box::pin(async move {
+                    responses::route_responses_background(
+                        ctx,
+                        request,
+                        headers,
+                        tenant_meta,
+                        model_id,
+                        id,
+                    )
+                    .await
+                })
+            }),
+        );
+        json_response(&queued)
     }
 
     /// Main route_embeddings implementation
@@ -724,24 +618,78 @@ impl GrpcRouter {
         .await
     }
 
-    /// Main route_messages implementation
-    async fn route_messages_impl(
+    /// The Messages request as the pipeline takes it: its `model` field
+    /// canonical, in the `Arc` the request context holds, with the canonical
+    /// model id. Done before the async hops of [`Self::route_messages_impl`],
+    /// as [`Self::chat_request_for_pipeline`] does for chat, so that only the
+    /// handle travels through their state machines, not a copy of the request
+    /// per hop.
+    fn messages_request_for_pipeline(
         &self,
-        headers: Option<&HeaderMap>,
-        tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        mut body: Arc<CreateMessageRequest>,
         model_id: &str,
-    ) -> Response {
+    ) -> (Arc<CreateMessageRequest>, String, MessagesTools) {
         debug!("Processing messages request for model: {}", model_id);
 
         // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
         // doc comment. Rewrite the body's `model` field to match; see
         // `chat_request_for_pipeline`.
         let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        let mut canonical_body = body;
-        canonical_body.model = model_id_cloned.clone();
-        let canonical_body = Arc::new(canonical_body);
+        // The handler's `Arc` is the only handle at this point, so this
+        // borrows the request in place.
+        let canonical_body = Arc::make_mut(&mut body);
+        canonical_body.model.clone_from(&model_id_cloned);
+        // The tools leave the request here, before the pipeline shares it:
+        // converted once, by value, into the chat tools the pipeline carries
+        // beside the request; the request's own `tools` reads `None` from
+        // here on, and whether it was set travels with them.
+        let tools = MessagesTools::take_from(canonical_body);
+        (body, model_id_cloned, tools)
+    }
 
+    /// Fail closed for Gateway API `InferencePool`-scoped requests on local
+    /// tokenizer-only gRPC paths (`max_tokens == 0` and
+    /// `/v1/messages/count_tokens`) that do not enter `WorkerSelectionStage`.
+    fn check_inference_pool_scope(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(Some(tenant_meta)) else {
+            return Ok(());
+        };
+        if self.mode != Mode::Regular {
+            return Err(pool_unsupported_mode(format!(
+                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
+                self.mode.router_type()
+            )));
+        }
+        if scope.has_tls() {
+            return Err(backend_tls_unsupported(format!(
+                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+            )));
+        }
+        let drawn = self
+            .worker_registry
+            .get_routing_pool(canonical_model_id, RoutingPool::GrpcPipelineRegular);
+        if !drawn.iter().any(|w| scope.accepts(w.as_ref())) {
+            return Err(pool_unavailable(format!(
+                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Main route_messages implementation, over the request
+    /// [`Self::messages_request_for_pipeline`] prepared.
+    async fn route_messages_impl(
+        &self,
+        headers: Option<&HeaderMap>,
+        tenant_meta: &TenantRequestMeta,
+        canonical_body: Arc<CreateMessageRequest>,
+        model_id_cloned: String,
+        tools: MessagesTools,
+    ) -> Response {
         // `max_tokens: 0` is answered as the public API answers it: an empty
         // message that reports the prompt's token count; nothing is generated.
         // No worker takes part, so the answer carries no rate-limit
@@ -755,9 +703,18 @@ impl GrpcRouter {
                 &model_id_cloned,
                 canonical_body.stream.unwrap_or(false),
             );
-            let response = self
-                .empty_message_response(tenant_meta, canonical_body, &model_id_cloned)
-                .await;
+            let response = match self.check_inference_pool_scope(tenant_meta, &model_id_cloned) {
+                Ok(()) => {
+                    self.empty_message_response(
+                        tenant_meta,
+                        canonical_body,
+                        &model_id_cloned,
+                        &tools,
+                    )
+                    .await
+                }
+                Err(refusal) => refusal,
+            };
             if !response.status().is_success() {
                 self.messages_pipeline
                     .record_error(Some(ENDPOINT), &model_id_cloned, &response);
@@ -771,6 +728,7 @@ impl GrpcRouter {
                 self.messages_pipeline
                     .execute_messages(
                         canonical_body,
+                        tools,
                         headers.cloned(),
                         model_id,
                         self.shared_components.clone(),
@@ -788,27 +746,27 @@ impl GrpcRouter {
     /// tokenizer: the request is rendered through the model's chat template
     /// exactly as `/v1/messages` renders it and the prompt's token count is
     /// returned. No worker takes part, so every worker type is covered.
+    /// Takes the request by reference: an async fn that takes it by value
+    /// and borrows it across the await holds two copies of it in its task,
+    /// the captured argument and the re-bound local.
     async fn route_messages_count_tokens_impl(
         &self,
-        body: CountMessageTokensRequest,
+        body: &CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
         let model_id = self.resolve_canonical_model_id(model_id);
         match self
             .count_prompt_tokens(
                 &model_id,
-                message_utils::MessagesPrompt::from(&body),
+                &body.model,
+                message_utils::MessagesPrompt::from(body),
                 &body.chat_tools(),
                 body.tool_choice.as_ref(),
                 false,
             )
             .await
         {
-            Ok(input_tokens) => (
-                StatusCode::OK,
-                Json(CountMessageTokensResponse { input_tokens }),
-            )
-                .into_response(),
+            Ok(input_tokens) => json_response(&CountMessageTokensResponse { input_tokens }),
             Err(refused) => refused,
         }
     }
@@ -825,13 +783,15 @@ impl GrpcRouter {
     /// failed for good will not get one on its own (503 without); a served
     /// model with no tokenizer when the gateway does not load tokenizers
     /// itself is a gateway fault (500), as is a prompt that does not encode;
-    /// a prompt that does not render is a 400.
+    /// a prompt that does not render is a 400, and a 500 where the model's
+    /// chat template failed on its own account whatever the request holds.
     /// `record_media` says whether the prompt's media counts in the
     /// per-request media series: the `max_tokens: 0` answer is a Messages
     /// request, a token count is not.
     async fn count_prompt_tokens(
         &self,
         model_id: &str,
+        model: &str,
         prompt: message_utils::MessagesPrompt<'_>,
         chat_tools: &[ChatTool],
         tool_choice: Option<&ToolChoice>,
@@ -861,6 +821,7 @@ impl GrpcRouter {
             &*tokenizer,
             prompt.messages,
             record_media,
+            !tools.is_empty(),
         )
         .await?;
         message_utils::count_input_tokens(
@@ -869,12 +830,22 @@ impl GrpcRouter {
             &tools,
             media.placeholders(),
             media.media_order,
+            &|| reading::call_turns(&self.shared_components, model_id, model),
+            &|| reading::needs_tool_descriptions(&self.shared_components, model_id, model),
         )
         .await
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
-                debug!(model = %model_id, error = %e, "the request does not render");
-                error::bad_request("process_messages_failed", e)
+                // A failure that is the template's own whatever the request
+                // holds is the deployment's to fix and gets a line an
+                // operator reads; any other render failure may be the
+                // client's.
+                if e.is_template_failure() {
+                    tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
+                } else {
+                    debug!(model = %model_id, error = %e, "the request does not render");
+                }
+                e.answer()
             }
             message_utils::CountError::Encode(e) => {
                 tracing::error!(model = %model_id, error = %e, "tokenization failed");
@@ -906,12 +877,14 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         body: Arc<CreateMessageRequest>,
         model_id: &str,
+        tools: &MessagesTools,
     ) -> Response {
         let input_tokens = match self
             .count_prompt_tokens(
                 model_id,
+                &body.model,
                 message_utils::MessagesPrompt::from(&*body),
-                &body.chat_tools(),
+                &tools.chat_tools,
                 body.tool_choice.as_ref(),
                 true,
             )
@@ -947,7 +920,7 @@ impl GrpcRouter {
             container: None,
         };
         if !stream {
-            return (StatusCode::OK, Json(message)).into_response();
+            return json_response(&message);
         }
 
         let events = [
@@ -1157,12 +1130,12 @@ impl RouterTrait for GrpcRouter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ChatCompletionRequest,
+        body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
         match self.chat_request_for_pipeline(body, model_id) {
-            Ok((body, model_id, pipeline)) => {
-                self.route_chat_impl(headers, tenant_meta, body, model_id, pipeline)
+            Ok((body, model_id)) => {
+                self.route_chat_impl(headers, tenant_meta, body, model_id, &self.pipeline)
                     .await
             }
             Err(response) => response,
@@ -1192,7 +1165,7 @@ impl RouterTrait for GrpcRouter {
                 "Cancel response not implemented",
             );
         };
-        let tenant = crate::tenant::storage_tenant(tenant_meta);
+        let tenant = storage_tenant(tenant_meta);
         cancel_response_impl(responses_context, tenant.as_deref(), response_id).await
     }
 
@@ -1246,19 +1219,31 @@ impl RouterTrait for GrpcRouter {
                 "Audio transcriptions not implemented",
             );
         };
-        // One dispatch, no retry loop, as before.
+        // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
+        // doc comment. Rewrite the body's `model` field to match; see
+        // `chat_request_for_pipeline`.
+        let model_id = self.resolve_canonical_model_id(model_id);
+        let mut canonical_body = body.clone();
+        canonical_body.model.clone_from(&model_id);
+        // A failed attempt moves to another worker under the model's retry
+        // settings, as a chat's does: the transcript is read whole, so no
+        // early answer closes the retry window. Audio larger than
+        // `max_buffered_request_bytes` gets one attempt, as on the HTTP
+        // router: a retry holds the built request beside the one it sends.
+        let retried = audio.bytes.len() as u64 <= self.max_buffered_request_bytes;
         self.execute_reserved(
-            model_id.to_string(),
-            |model_id, rate_limit_cell, _retry_config| async move {
+            model_id,
+            |model_id, rate_limit_cell, retry_config| async move {
                 pipeline
                     .execute_transcription(
-                        Arc::new(body.clone()),
+                        Arc::new(canonical_body),
                         Arc::new(audio),
                         headers.cloned(),
                         model_id,
                         Arc::clone(&self.shared_components),
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
+                        retried.then_some(&retry_config),
                     )
                     .await
             },
@@ -1281,21 +1266,27 @@ impl RouterTrait for GrpcRouter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_messages_impl(headers, tenant_meta, body, model_id)
+        let (body, model_id, tools) = self.messages_request_for_pipeline(body, model_id);
+        self.route_messages_impl(headers, tenant_meta, body, model_id, tools)
             .await
     }
 
     async fn route_messages_count_tokens(
         &self,
         _headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        self.route_messages_count_tokens_impl(body, model_id).await
+        let canonical_model_id = self.resolve_canonical_model_id(model_id);
+        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &canonical_model_id) {
+            return refusal;
+        }
+        self.route_messages_count_tokens_impl(&body, &canonical_model_id)
+            .await
     }
 
     fn router_type(&self) -> &'static str {
@@ -1311,25 +1302,41 @@ impl RouterTrait for GrpcRouter {
 /// gone before dispatch. Otherwise a plain answer reports the canonical ID
 /// while a tool call answer reports the alias.
 ///
-/// Returns both halves together so a caller cannot take the canonical model ID
-/// and forget the body, or the reverse. The common path borrows both untouched
+/// The id is rewritten on the body the router already owns, so neither the
+/// alias nor the canonical case copies the request. Returns the canonical
+/// model ID the workers are selected by; the common path borrows it untouched
 /// and allocates nothing.
 fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
-    body: &'a ResponsesRequest,
+    body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> (Cow<'a, ResponsesRequest>, Cow<'a, str>) {
+) -> Cow<'a, str> {
     let Some(canonical_model) = worker_registry.resolve_model_alias(model_id) else {
-        return (Cow::Borrowed(body), Cow::Borrowed(model_id));
+        return Cow::Borrowed(model_id);
     };
-    let mut canonical_body = body.clone();
-    canonical_body.model.clear();
-    canonical_body.model.push_str(&canonical_model);
-    (
-        Cow::Owned(canonical_body),
-        Cow::Owned(canonical_model.to_string()),
-    )
+    body.model.clear();
+    body.model.push_str(&canonical_model);
+    Cow::Owned(canonical_model.to_string())
+}
+
+/// Clears the reasoning config's `mode`, `context` and `generate_summary`,
+/// which no engine behind this router applies.
+///
+/// The router reads only `effort` from the config (the chat request's
+/// `reasoning_effort`). Every Response object it
+/// writes for the request echoes the config: the streamed terminal event,
+/// the non-streamed body and the stored object that
+/// `GET /v1/responses/{id}` reads back. Left in, a `mode: "pro"` request
+/// would read back as run in `pro` mode on an engine that ran in its
+/// default. `effort` and `summary` are echoed as before.
+fn clear_unapplied_reasoning_keys(body: &mut ResponsesRequest) {
+    if let Some(reasoning) = body.reasoning.as_mut() {
+        reasoning.mode = None;
+        reasoning.context = None;
+        reasoning.generate_summary = None;
+    }
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/router/tests.rs"]
 mod tests;
