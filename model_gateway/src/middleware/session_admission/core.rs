@@ -206,9 +206,11 @@ enum ParkedState {
 
 /// Which of a queued request's bounds, both counted from its arrival, had
 /// passed by its last deadline: should it turn into a hold, it enters the
-/// forced FIFO at once past its hold limit (a hold never outlasts the hold
-/// limit from the arrival once the layer has read the request's body and
-/// waits on this state machine), and runs at once past its request timeout.
+/// forced FIFO at once past its hold limit (once the layer has read the
+/// request's body and waits on this state machine, a hold never waits for
+/// its rank past the hold limit from the arrival; it then waits in the
+/// forced FIFO, at most until the request timeout), and runs at once past
+/// its request timeout.
 #[derive(Clone, Copy, Debug, Default)]
 struct Passed {
     hold_limit: bool,

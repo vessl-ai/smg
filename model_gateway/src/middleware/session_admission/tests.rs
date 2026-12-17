@@ -1239,8 +1239,8 @@ async fn a_queued_body_slower_than_the_hold_limit_is_read_whole() {
 }
 
 /// A queued request that turns into a hold (its parent joins a group ranked
-/// past the bound) runs at the hold limit from its arrival, not at the
-/// queue timeout.
+/// past the bound) runs at the hold limit from its arrival (the forced cap
+/// has room), not at the queue timeout.
 #[tokio::test(start_paused = true)]
 async fn a_queued_request_turned_into_a_hold_runs_at_the_hold_limit() {
     let admission = gate(&hold_config(3));
