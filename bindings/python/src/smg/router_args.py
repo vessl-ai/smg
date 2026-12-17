@@ -646,6 +646,8 @@ class RouterArgs:
     session_admission_key_header: str = "x-session-id"
     session_admission_max_active: int = 0
     session_admission_max_buffered_body_bytes: int = 2147483648
+    # None: max(1, ceil(session_admission_max_active / 10)), following the bound
+    session_admission_max_forced_running: int | None = None
     session_admission_overload_hold: bool = False
     session_admission_parent_header: str = "x-parent-session-id"
     session_admission_queue_size: int = 4096
@@ -2404,8 +2406,9 @@ class RouterArgs:
                 " requests of the groups admitted after the first"
                 " --session-admission-max-active until their rank falls within the bound"
                 " (running requests are untouched, and a group with a request running has"
-                " its new requests run too; a hold waits at most"
-                " --session-admission-hold-timeout-secs)."
+                " its new requests run too; a hold waits for its rank at most"
+                " --session-admission-hold-timeout-secs, then runs under"
+                " --session-admission-max-forced-running)."
             ),
         )
         session_admission_group.add_argument(
@@ -2413,9 +2416,26 @@ class RouterArgs:
             type=int,
             default=RouterArgs.session_admission_hold_timeout_secs,
             help=(
-                "Longest a held request waits (capped by --request-timeout-secs); then it"
-                " runs even though its group still ranks past the bound (a hold is never a"
-                " refusal). Set it below the clients' own request timeout."
+                "Longest a held request waits for its rank (capped by"
+                " --request-timeout-secs); then it enters the forced FIFO and runs even"
+                " though its group still ranks past the bound, under"
+                " --session-admission-max-forced-running (a hold is never a refusal). Set"
+                " it below the clients' own request timeout."
+            ),
+        )
+        session_admission_group.add_argument(
+            f"--{prefix}session-admission-max-forced-running",
+            type=int,
+            default=RouterArgs.session_admission_max_forced_running,
+            help=(
+                "Most held requests let through at the hold limit (from the forced FIFO,"
+                " in arrival order) running at once; each one that ends lets the next"
+                " through. Holds of one overload reach the limit together, and let"
+                " through at once they would overload the saturated engine again. A"
+                " request waits there at most --request-timeout-secs from its arrival,"
+                " then runs past the cap. Unset (default): max(1, ceil(K / 10)) for the"
+                " current --session-admission-max-active K, following run-time changes;"
+                " when set, at least 1."
             ),
         )
         session_admission_group.add_argument(

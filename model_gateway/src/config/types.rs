@@ -722,13 +722,25 @@ pub struct SessionAdmissionConfig {
     pub queue_size: usize,
     /// While more groups than `max_active` are active, hold the new requests
     /// of the groups admitted after the first `max_active` until their rank
-    /// falls within the bound (bounded by `hold_timeout_secs`). A group with
-    /// a request running has its new requests run instead.
+    /// falls within the bound (bounded by `hold_timeout_secs`, then by
+    /// `max_forced_running`). A group with a request running has its new
+    /// requests run instead.
     pub overload_hold: bool,
-    /// Longest a held request waits (capped by `request_timeout_secs`); then
-    /// it runs even though its group still ranks past the bound. Keep it
-    /// below the clients' own request timeout.
+    /// Longest a held request waits for its rank (capped by
+    /// `request_timeout_secs`); then it enters the forced FIFO, which lets
+    /// it run even though its group still ranks past the bound, under
+    /// `max_forced_running`. Keep it below the clients' own request timeout.
     pub hold_timeout_secs: u64,
+    /// Most turns let through from the forced FIFO (held requests past the
+    /// hold limit) running at once; each forced turn that ends lets the
+    /// next through, in arrival order. Holds of one stretch of overload
+    /// reach the hold limit together, and let through all at once they
+    /// would overload the saturated engine again. A request waits in the
+    /// forced FIFO at most until `request_timeout_secs` from its arrival,
+    /// then runs past the cap. `None` (unset) follows `max_active`:
+    /// `max(1, ceil(max_active / 10))`, also after a change at run time.
+    /// When set, at least 1.
+    pub max_forced_running: Option<usize>,
     /// The `Retry-After` seconds on the gate's 429s.
     pub retry_after_secs: u64,
     /// Most bytes the bodies of the parked requests (new conversations
@@ -753,6 +765,7 @@ impl Default for SessionAdmissionConfig {
             queue_size: 4096,
             overload_hold: false,
             hold_timeout_secs: 300,
+            max_forced_running: None,
             retry_after_secs: 2,
             max_buffered_body_bytes: 2 * 1024 * 1024 * 1024,
         }

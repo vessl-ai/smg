@@ -45,25 +45,45 @@
 //! queue behind this gate; the bodies the router holds are bounded by the
 //! budget plus that queue's size times the payload limit.
 //!
-//! A held request waits at most the hold limit, the smaller of
-//! `hold_timeout_secs` and the request timeout; then it runs even though its
-//! group still ranks past the bound (a hold is never a refusal, and ranks
-//! are never reordered: aging a late group forward would push the groups
-//! ahead of it, the ones the hold keeps warm in the device cache, out).
-//! Set the hold timeout below the clients' own request timeout, or a held
-//! turn outlives its client and the hold becomes a failure. The queue
-//! timeout and the hold limit count from the request's arrival, so the
-//! time its body took to arrive is part of its wait. A queued request that
-//! turns into a hold (its key or parent joins a group past the bound) is
-//! bounded by the same hold limit from its arrival once its body is in:
-//! past it, it runs at once. While its body is still being read, the read
-//! keeps the bounds it started with as a queued request (the stall timeout
-//! and the request timeout, a 408 past either), not the hold limit, so a
-//! slow upload of such a request can outlast its hold limit and then runs
-//! as soon as the read ends. The number of held
-//! requests has no bound of its own (holds are not queued; only their bodies
-//! are bounded, by the budget): each is a turn of an admitted conversation,
-//! and the conversations come from the trusted front proxy (below).
+//! A held request waits for its rank at most the hold limit, the smaller of
+//! `hold_timeout_secs` and the request timeout; then it is forced through
+//! even though its group still ranks past the bound (a hold is never a
+//! refusal, and ranks are never reordered: aging a late group forward would
+//! push the groups ahead of it, the ones the hold keeps warm in the device
+//! cache, out). Forced through does not mean at once: the request enters
+//! the forced FIFO, which lets its requests through in arrival order while
+//! fewer than `max_forced_running` of them run (by default `max(1,
+//! ceil(max_active / 10))`, following the bound as it changes); each forced
+//! turn that ends, by any path, lets the next through. The holds of one
+//! stretch of overload reach the limit together, and let through all at
+//! once they would overload again the saturated engine the hold protects;
+//! the cap bounds that, while the hold limit still bounds starvation. A
+//! request in the forced FIFO is still a hold: it is released at once,
+//! outside the cap, when its group ranks within the bound or has a request
+//! running, and it leaves when its client goes away or runs at once over
+//! the body budget. Its wait in the FIFO is bounded by the request timeout
+//! from its arrival: past it, it runs even if the cap is full (a hold is
+//! never a refusal; counted apart, as `request_timeout`). So a held
+//! request waits at most the request timeout from its arrival in all, and
+//! the cap only holds back what reaches the hold limit before the request
+//! timeout (a hold timeout at or past the request timeout leaves no time
+//! for the cap). Set the hold timeout below the clients' own request
+//! timeout, or a held turn outlives its client and the hold becomes a
+//! failure. The queue timeout, the hold limit and the request timeout
+//! count from the request's arrival, so the time its body took to arrive
+//! is part of its wait. A queued request that turns into a hold (its key or
+//! parent joins a group past the bound) is bounded by the same hold limit
+//! from its arrival once its body is in: past it, it enters the forced FIFO
+//! at once. While its body is still being read, the read keeps the bounds
+//! it started with as a queued request (the stall timeout and the request
+//! timeout, a 408 past either), not the hold limit, so a slow upload of
+//! such a request can outlast its hold limit and then enters the forced
+//! FIFO as soon as the read ends. A request held at its arrival whose read
+//! reaches the hold limit enters the forced FIFO with the rest of its body
+//! unread. The number of held requests has no bound of its own (holds are
+//! not queued; only their bodies are bounded, by the budget): each is a
+//! turn of an admitted conversation, and the conversations come from the
+//! trusted front proxy (below).
 //!
 //! Only a turn is gated: a POST to one of [`TURN_PATHS`]. Every other
 //! request on the stack (reads, cancels and deletes of stored responses,
@@ -208,6 +228,8 @@ pub struct SessionAdmission {
     parent_header: HeaderName,
     queue_timeout: Duration,
     hold_limit: Duration,
+    /// Bounds a held request's whole wait, the forced FIFO included.
+    request_timeout: Duration,
     retry_after: HeaderValue,
     /// The clocks of a queued new conversation's body read: the stall
     /// timeout and the request timeout, as for a request that enters at once.
@@ -246,8 +268,14 @@ pub struct SessionAdmissionStatus {
     pub active_sessions: usize,
     /// New conversations waiting for a slot.
     pub waiting: usize,
-    /// Requests held under overload.
+    /// Requests held under overload, those in the forced FIFO included.
     pub held: usize,
+    /// Held requests past their hold limit, waiting in the forced FIFO.
+    pub forced_waiting: usize,
+    /// Turns let through from the forced FIFO whose turn has not ended.
+    pub forced_running: usize,
+    /// The forced cap now: most turns from the forced FIFO running at once.
+    pub max_forced_running: usize,
     /// Bytes of request bodies the parked requests (waiting or held) hold
     /// in memory, each chunk charged its data plus a fixed overhead.
     pub buffered_body_bytes: usize,
@@ -259,8 +287,9 @@ pub struct SessionAdmissionStatus {
 
 impl SessionAdmission {
     /// The gate for `config`, or `None` when it is off (`max_active` 0).
-    /// A held request waits at most the hold limit, the smaller of
-    /// `config.hold_timeout_secs` and `request_timeout_secs`. A parked
+    /// A held request waits for its rank at most the hold limit, the smaller
+    /// of `config.hold_timeout_secs` and `request_timeout_secs`, then in the
+    /// forced FIFO at most until `request_timeout_secs` from its arrival. A parked
     /// request's body read is bounded by `stream_body_stall_timeout_secs`
     /// per wait on the client and, overall, by `request_timeout_secs` for a
     /// queued new conversation; a held request's read ends at the hold
@@ -284,6 +313,7 @@ impl SessionAdmission {
             overload_hold: config.overload_hold,
             expired_memory: EXPIRED_MEMORY,
             max_group_members: MAX_GROUP_MEMBERS,
+            max_forced_running: config.max_forced_running,
         });
         let hold_limit_secs = config.hold_timeout_secs.min(request_timeout_secs);
         let admission = Arc::new(Self {
@@ -292,6 +322,7 @@ impl SessionAdmission {
             parent_header: header(&config.parent_header, "parent_header")?,
             queue_timeout: Duration::from_secs(config.queue_timeout_secs),
             hold_limit: Duration::from_secs(hold_limit_secs),
+            request_timeout: Duration::from_secs(request_timeout_secs),
             retry_after: HeaderValue::from(config.retry_after_secs),
             queued_body_timeouts: RequestBodyTimeouts::new(
                 stream_body_stall_timeout_secs,
@@ -342,6 +373,9 @@ impl SessionAdmission {
             active_sessions: snapshot.active_sessions,
             waiting: snapshot.waiting,
             held: snapshot.held,
+            forced_waiting: snapshot.forced_waiting,
+            forced_running: snapshot.forced_running,
+            max_forced_running: snapshot.max_forced_running,
             buffered_body_bytes: self.buffered_body_bytes.load(Ordering::Relaxed),
             pre_first_byte_requests: self.pre_first_byte.load(Ordering::Relaxed),
             overload_hold: core.overload_hold(),
@@ -382,7 +416,7 @@ impl SessionAdmission {
                     // it). If it does, nobody will run the turn just counted:
                     // give it back now, which may admit the next in line.
                     if notify.send(grant).is_err() {
-                        core.abandon(grant.group, Instant::now());
+                        give_back(&mut core, grant);
                     }
                 }
             }
@@ -409,6 +443,8 @@ impl SessionAdmission {
             snapshot.active_sessions,
             snapshot.waiting,
             snapshot.held,
+            snapshot.forced_waiting,
+            snapshot.forced_running,
         );
         Metrics::set_session_admission_pre_first_byte(self.pre_first_byte.load(Ordering::Relaxed));
         Metrics::set_session_admission_buffered_body_bytes(
@@ -431,6 +467,7 @@ impl SessionAdmission {
             invalid_parent: self.invalid_parent.load(Ordering::Relaxed),
             held: counters.held,
             hold_forced: counters.hold_forced,
+            hold_timeout_forced: counters.hold_timeout_forced,
             hold_buffer_forced: counters.hold_buffer_forced,
         });
     }
@@ -438,12 +475,14 @@ impl SessionAdmission {
     /// A request goes past the gate: its turn (of `group`, or of none for a
     /// request without a key) counts as before its first byte until the
     /// response's first body frame, and as failed until its response head
-    /// is handed on ([`hand_turn`]).
-    fn start_request(self: &Arc<Self>, group: Option<GroupId>) -> Turn {
+    /// is handed on ([`hand_turn`]). A `forced` turn (let through from the
+    /// forced FIFO) holds its place under the forced cap until it ends.
+    fn start_request(self: &Arc<Self>, group: Option<GroupId>, forced: bool) -> Turn {
         self.pre_first_byte.fetch_add(1, Ordering::Relaxed);
         Turn {
             admission: Arc::clone(self),
             group,
+            forced,
             before_first_byte: true,
             failed: true,
         }
@@ -479,7 +518,7 @@ impl SessionAdmission {
             KeyHeader::Usable(key) => Some(key),
             KeyHeader::Absent => {
                 self.keyless.fetch_add(1, Ordering::Relaxed);
-                return Gate::Enter(self.start_request(None));
+                return Gate::Enter(self.start_request(None, false));
             }
             // Passed through as keyless (the header comes from the trusted
             // front proxy, so it is not refused), but counted apart: a proxy
@@ -490,7 +529,7 @@ impl SessionAdmission {
                     header = %self.key_header,
                     "Session admission passes a request with an unusable key header as keyless"
                 );
-                return Gate::Enter(self.start_request(None));
+                return Gate::Enter(self.start_request(None, false));
             }
         };
         let parent = self.parent(headers);
@@ -503,8 +542,8 @@ impl SessionAdmission {
             })
         });
         match (arrival, receiver) {
-            (Arrival::Keyless, _) => Gate::Enter(self.start_request(None)),
-            (Arrival::Enter(group), _) => Gate::Enter(self.start_request(Some(group))),
+            (Arrival::Keyless, _) => Gate::Enter(self.start_request(None, false)),
+            (Arrival::Enter(group), _) => Gate::Enter(self.start_request(Some(group), false)),
             (Arrival::QueueFull, _) => {
                 debug!("Session admission queue is full, returning 429");
                 Gate::Shed(self.shed(
@@ -529,7 +568,9 @@ impl SessionAdmission {
                 since: Instant::now(),
             }),
             // A parked arrival always made its channel.
-            (Arrival::Queued(_) | Arrival::Held(_), None) => Gate::Enter(self.start_request(None)),
+            (Arrival::Queued(_) | Arrival::Held(_), None) => {
+                Gate::Enter(self.start_request(None, false))
+            }
         }
     }
 
@@ -580,6 +621,9 @@ enum Gate {
 pub(crate) struct Turn {
     admission: Arc<SessionAdmission>,
     group: Option<GroupId>,
+    /// Let through from the forced FIFO: its end frees a place under the
+    /// forced cap.
+    forced: bool,
     before_first_byte: bool,
     /// The turn did not serve its group: set until the response head is
     /// handed on (a turn dropped before it, by a client that went away,
@@ -596,12 +640,16 @@ impl Drop for Turn {
             self.admission.first_byte_out();
         }
         if let Some(group) = self.group {
-            let failed = self.failed;
+            let (failed, forced) = (self.failed, self.forced);
             self.admission.with_core(|core| {
+                let now = Instant::now();
                 if failed {
-                    core.fail_turn(group, Instant::now());
+                    core.fail_turn(group, now);
                 } else {
-                    core.end_turn(group, Instant::now());
+                    core.end_turn(group, now);
+                }
+                if forced {
+                    core.end_forced(now);
                 }
             });
         }
@@ -663,15 +711,29 @@ impl Parked {
         let id = self.id;
         let queue_deadline = deadline_after(started, admission.queue_timeout);
         let hold_deadline = deadline_after(started, admission.hold_limit);
+        let request_deadline = deadline_after(started, admission.request_timeout);
         // A queued request may turn into a hold with no notification (its
-        // key or parent joins a group past the bound): it wakes at the
-        // earlier of its two deadlines, and the state machine says which
-        // one applies.
-        let mut deadline = if self.held {
-            hold_deadline
-        } else {
-            queue_deadline.min(hold_deadline)
+        // key or parent joins a group past the bound), and a hold may enter
+        // the forced FIFO with none: it wakes at the earliest of its bounds
+        // not yet reported to the state machine (the queue timeout only
+        // while it is not known to be held; a bound already past wakes it at
+        // once), and the state machine says which one applies. `reported`
+        // is the queue timeout, the hold limit and the request timeout.
+        let next_deadline = |held: bool, reported: [bool; 3]| {
+            [
+                (!held && !reported[0]).then_some(queue_deadline),
+                (!reported[1]).then_some(hold_deadline),
+                (!reported[2]).then_some(request_deadline),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            // Every bound reported: the state machine has ended the wait by
+            // now (a refusal or a pass), so this only guards a spin.
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(1))
         };
+        let mut reported = [false; 3];
+        let mut deadline = next_deadline(self.held, reported);
         // The receiver stays in `self` while the wait runs: a wait dropped
         // half-way (the client went away) leaves it to `Drop`, which reads
         // a notification that raced the cancellation and gives the turn back.
@@ -682,7 +744,7 @@ impl Parked {
             match tokio::time::timeout_at(deadline, receiver).await {
                 Ok(Ok(grant)) => {
                     self.held |= grant.held;
-                    break Some(grant.group);
+                    break Some(grant);
                 }
                 // The state machine dropped the notification unsent: only at
                 // shutdown. Let the request through.
@@ -691,32 +753,47 @@ impl Parked {
                     let now = Instant::now();
                     let queue_timeout_passed = now >= queue_deadline;
                     let hold_limit_passed = now >= hold_deadline;
+                    let request_timeout_passed = now >= request_deadline;
+                    reported = [
+                        queue_timeout_passed,
+                        hold_limit_passed,
+                        request_timeout_passed,
+                    ];
                     match admission.with_core(|core| {
-                        core.deadline(id, queue_timeout_passed, hold_limit_passed, now)
+                        core.deadline(
+                            id,
+                            queue_timeout_passed,
+                            hold_limit_passed,
+                            request_timeout_passed,
+                            now,
+                        )
                     }) {
                         Deadline::Rejected => {
                             self.done = true;
                             return Waited::QueueTimeout;
                         }
-                        // Still queued: on to the queue timeout once its hold
-                        // limit has passed (should it turn into a hold, it runs
-                        // at once), else to the earlier of the two.
+                        // Still queued: on to its next bound (should it turn
+                        // into a hold past its hold limit, it enters the
+                        // forced FIFO at once).
                         Deadline::StillQueued => {
-                            deadline = if hold_limit_passed {
-                                queue_deadline
-                            } else {
-                                queue_deadline.min(hold_deadline)
-                            };
+                            deadline = next_deadline(false, reported);
                         }
                         Deadline::StillHeld => {
-                            // A queued request turned into a hold (its parent's
-                            // group is past the limit): its bound is the hold limit.
+                            // Held (perhaps a queued request turned into a
+                            // hold): on to its hold limit, or, in the forced
+                            // FIFO, to its request timeout.
                             self.held = true;
-                            deadline = hold_deadline;
+                            deadline = next_deadline(true, reported);
                         }
+                        // Past its request timeout in the forced FIFO: it
+                        // runs outside the forced cap.
                         Deadline::Forced(group) => {
                             self.held = true;
-                            break Some(group);
+                            break Some(Grant {
+                                group,
+                                held: true,
+                                forced: false,
+                            });
                         }
                         // Admitted just now: the notification is already sent.
                         Deadline::Granted => {
@@ -737,7 +814,10 @@ impl Parked {
             warn!("Session admission lost a parked request's notification; letting it through");
         }
         // Without a group the request runs outside the gate's count.
-        Waited::Admitted(admission.start_request(outcome))
+        Waited::Admitted(admission.start_request(
+            outcome.map(|grant| grant.group),
+            outcome.is_some_and(|grant| grant.forced),
+        ))
     }
 
     /// The parked bodies reached their budget while this request read its
@@ -756,7 +836,7 @@ impl Parked {
             Deadline::Forced(group) => {
                 self.done = true;
                 Metrics::record_session_admission_hold_wait(self.since.elapsed());
-                Waited::Admitted(self.admission.start_request(Some(group)))
+                Waited::Admitted(self.admission.start_request(Some(group), false))
             }
             // Admitted already: its notification is in the channel.
             Deadline::Granted | Deadline::StillQueued | Deadline::StillHeld => self.wait().await,
@@ -813,6 +893,16 @@ enum ParkedBody {
     HoldLimit(Vec<Bytes>, Body),
     /// The read failed: the answer to send.
     Failed(Response),
+}
+
+/// Give back the turn of a grant that never ran: its group's turn and, for
+/// a forced turn, its place under the forced cap.
+fn give_back(core: &mut Core<oneshot::Sender<Grant>>, grant: Grant) {
+    let now = Instant::now();
+    core.abandon(grant.group, now);
+    if grant.forced {
+        core.end_forced(now);
+    }
 }
 
 /// `since + after`, or a deadline past any real wait when the sum does not
@@ -955,7 +1045,7 @@ impl Drop for Parked {
                     // (sent under the lock this closure holds).
                     if let Some(grant) = receiver.and_then(|mut receiver| receiver.try_recv().ok())
                     {
-                        core.abandon(grant.group, Instant::now());
+                        give_back(core, grant);
                     }
                 }
             });
@@ -1076,8 +1166,8 @@ where
             ParkedBody::OverBudget(read, rest) => {
                 (read_then_rest(read, rest), parked.over_budget().await)
             }
-            // Its hold limit has passed: the wait lets it through at once (as
-            // admitted if a grant came during the read, forced otherwise).
+            // Its hold limit has passed: the wait puts it in the forced FIFO
+            // at once (or runs it as admitted if a grant came during the read).
             ParkedBody::HoldLimit(read, rest) => (read_then_rest(read, rest), parked.wait().await),
             ParkedBody::Failed(response) => return Ok(response),
         };

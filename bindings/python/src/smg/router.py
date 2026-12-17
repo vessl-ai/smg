@@ -475,9 +475,17 @@ class Router:
             Default: 4096
         session_admission_overload_hold: Hold the new requests of the groups ranked
             past the bound while more groups than it are active. Default: False
-        session_admission_hold_timeout_secs: Longest a held request waits (capped by
-            request_timeout_secs) before it runs anyway; keep it below the clients'
-            request timeout. Default: 300
+        session_admission_hold_timeout_secs: Longest a held request waits for its
+            rank (capped by request_timeout_secs) before it enters the forced FIFO
+            and runs anyway, under session_admission_max_forced_running; keep it
+            below the clients' request timeout. Default: 300
+        session_admission_max_forced_running: Most held requests let through at
+            the hold limit running at once (the forced FIFO lets the next through,
+            in arrival order, as each ends), so holds that reach the limit
+            together do not overload the saturated engine again. A request waits
+            there at most request_timeout_secs from its arrival, then runs past
+            the cap. None follows the bound: max(1, ceil(max_active / 10)), also
+            after a change at run time; when set, at least 1. Default: None
         session_admission_retry_after_secs: Retry-After seconds on the gate's 429s.
             Default: 2
         session_admission_max_buffered_body_bytes: Most bytes the bodies of the

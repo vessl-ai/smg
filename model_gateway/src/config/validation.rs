@@ -530,6 +530,13 @@ impl ConfigValidator {
                 "Must be > 0 when session admission is enabled",
             ));
         }
+        if session.max_forced_running == Some(0) {
+            return Err(ConfigError::invalid_value(
+                "session_admission.max_forced_running",
+                0,
+                "Must be >= 1 when set (unset follows max_active)",
+            ));
+        }
         if session.max_buffered_body_bytes == 0 {
             return Err(ConfigError::invalid_value(
                 "session_admission.max_buffered_body_bytes",
@@ -5477,6 +5484,31 @@ mod tests {
         assert!(ConfigValidator::validate(&config).is_ok());
         config.session_admission.max_active = 0;
         config.session_admission.max_buffered_body_bytes = 1;
+        assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn a_forced_cap_of_zero_is_refused() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker1:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        config.session_admission.max_active = 4;
+        assert_eq!(config.session_admission.max_forced_running, None);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.session_admission.max_forced_running = Some(0);
+        assert!(matches!(
+            ConfigValidator::validate(&config),
+            Err(ConfigError::InvalidValue { ref field, .. })
+                if field == "session_admission.max_forced_running"
+        ));
+        config.session_admission.max_forced_running = Some(1);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        // With the gate off the knob is not checked.
+        config.session_admission.max_active = 0;
+        config.session_admission.max_forced_running = Some(0);
         assert!(ConfigValidator::validate(&config).is_ok());
     }
 }

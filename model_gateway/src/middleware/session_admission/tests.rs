@@ -1359,3 +1359,177 @@ async fn timeouts_too_large_for_the_clock_do_not_overflow() {
     admission.sweep(Instant::now() + IDLE);
     assert_eq!(waiting.await.unwrap(), StatusCode::OK);
 }
+
+/// Overload hold over `groups` admitted groups, each with a finished turn,
+/// the bound then lowered to one: hold limit 3 s, forced cap `cap`.
+async fn forced_gate(
+    groups: &[&str],
+    cap: Option<usize>,
+    request_timeout_secs: u64,
+) -> (Arc<SessionAdmission>, Router) {
+    let mut config = config(groups.len());
+    config.overload_hold = true;
+    config.hold_timeout_secs = 3;
+    config.max_forced_running = cap;
+    let admission = SessionAdmission::from_config(&config, request_timeout_secs, 300)
+        .unwrap()
+        .unwrap();
+    let (app, _) = app(&admission);
+    for key in groups {
+        assert_eq!(send(&app, Some(key), None).await, StatusCode::OK);
+    }
+    admission.set_max_active(1);
+    (admission, app)
+}
+
+/// A request that hangs in its route until its client goes away.
+fn hanging(app: &Router, key: &'static str) -> tokio::task::JoinHandle<()> {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let _ = app.oneshot(request(HANGING, Some(key), None)).await;
+    })
+}
+
+/// Holds that reach the hold limit together run under the forced cap, in
+/// arrival order: each forced turn that ends (cancelled by its client, or
+/// finished) lets the next through, and one cancelled while it waits in the
+/// forced FIFO leaves every count.
+#[tokio::test(start_paused = true)]
+async fn holds_reaching_the_hold_limit_together_run_under_the_forced_cap() {
+    let (admission, app) = forced_gate(&["a", "b", "c", "d", "e", "f"], Some(2), 1800).await;
+    // The holds arrive 100 ms apart, so they reach the hold limit in order.
+    let step = Duration::from_millis(100);
+    let b = hanging(&app, "b");
+    wait_until(&admission, |status| status.held == 1).await;
+    tokio::time::sleep(step).await;
+    let c = hanging(&app, "c");
+    wait_until(&admission, |status| status.held == 2).await;
+    tokio::time::sleep(step).await;
+    let d = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("d"), None).await }
+    });
+    wait_until(&admission, |status| status.held == 3).await;
+    tokio::time::sleep(step).await;
+    let e = hanging(&app, "e");
+    wait_until(&admission, |status| status.held == 4).await;
+    tokio::time::sleep(step).await;
+    let f = hanging(&app, "f");
+    wait_until(&admission, |status| status.held == 5).await;
+    // Past the hold limit: "b" and "c" run, "d", "e", "f" wait their turn.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    wait_until(&admission, |status| {
+        status.forced_running == 2 && status.forced_waiting == 3
+    })
+    .await;
+    assert_eq!(admission.status().held, 3);
+    assert!(!d.is_finished());
+    // "f" leaves the forced FIFO: every count lets it go.
+    f.abort();
+    let _ = f.await;
+    wait_until(&admission, |status| status.held == 2).await;
+    assert_eq!(admission.status().forced_waiting, 2);
+    // "b"'s client leaves: "d", first in the forced FIFO, runs and finishes,
+    // which lets "e" through.
+    b.abort();
+    let _ = b.await;
+    assert_eq!(d.await.unwrap(), StatusCode::OK);
+    wait_until(&admission, |status| {
+        status.forced_running == 2 && status.forced_waiting == 0 && status.held == 0
+    })
+    .await;
+    assert_eq!(admission.core.lock().counters().hold_forced, 4);
+    c.abort();
+    e.abort();
+    let _ = (c.await, e.await);
+    wait_until(&admission, |status| status.forced_running == 0).await;
+    let status = admission.status();
+    assert_eq!(
+        (status.max_forced_running, status.pre_first_byte_requests),
+        (2, 0)
+    );
+}
+
+/// A request in the forced FIFO waits there at most until its request
+/// timeout from its arrival, then runs past the cap, counted apart.
+#[tokio::test(start_paused = true)]
+async fn a_request_in_the_forced_fifo_runs_past_the_cap_at_its_request_timeout() {
+    let (admission, app) = forced_gate(&["a", "b", "c"], Some(1), 6).await;
+    let started = Instant::now();
+    let b = hanging(&app, "b");
+    wait_until(&admission, |status| status.held == 1).await;
+    // "c" arrives after "b", so it reaches the hold limit after "b" took the
+    // only place under the cap.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let c = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, Some("c"), None).await }
+    });
+    wait_until(&admission, |status| status.held == 2).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(admission.status().forced_waiting, 1);
+    assert!(!c.is_finished());
+    assert_eq!(c.await.unwrap(), StatusCode::OK);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(6) && waited < Duration::from_secs(7),
+        "ran after {waited:?}, expected the 6 s request timeout"
+    );
+    let counters = admission.core.lock().counters();
+    assert_eq!((counters.hold_forced, counters.hold_timeout_forced), (1, 1));
+    let status = admission.status();
+    assert_eq!(
+        (status.held, status.forced_waiting, status.forced_running),
+        (0, 0, 1)
+    );
+    b.abort();
+    let _ = b.await;
+    wait_until(&admission, |status| status.forced_running == 0).await;
+}
+
+/// A forced grant that never runs gives its place under the cap back: one
+/// nobody receives, and one whose client leaves right after it.
+#[tokio::test]
+async fn a_forced_grant_that_never_runs_frees_its_place_under_the_cap() {
+    let (admission, _app) = forced_gate(&["a", "b", "c"], Some(1), 1800).await;
+    let parked = |key: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static(key));
+        match admission.arrive(&headers) {
+            Gate::Park(parked) => parked,
+            _ => panic!("expected the request to park"),
+        }
+    };
+    let mut lost = parked("b");
+    let gone = parked("c");
+    assert_eq!(admission.status().held, 2);
+    // Lose the receiver without cancelling, then reach the hold limit: the
+    // grant goes nowhere, and its place under the cap is free again.
+    drop(lost.receiver.take());
+    lost.done = true;
+    let lost_id = lost.id;
+    drop(lost);
+    let now = Instant::now();
+    assert_eq!(
+        admission.with_core(|core| core.deadline(lost_id, true, true, false, now)),
+        Deadline::Granted
+    );
+    let status = admission.status();
+    assert_eq!(
+        (status.held, status.forced_waiting, status.forced_running),
+        (1, 0, 0)
+    );
+    // Granted from the forced FIFO, then dropped before it ran.
+    let gone_id = gone.id;
+    assert_eq!(
+        admission.with_core(|core| core.deadline(gone_id, true, true, false, now)),
+        Deadline::Granted
+    );
+    assert_eq!(admission.status().forced_running, 1);
+    drop(gone);
+    let status = admission.status();
+    assert_eq!(
+        (status.held, status.forced_waiting, status.forced_running),
+        (0, 0, 0)
+    );
+}

@@ -18,6 +18,17 @@
 //! what the running one waits on): a group whose request starts running by
 //! any path has its held requests run at once, in arrival order.
 //!
+//! A held request that reaches its hold limit does not run at once: it
+//! stays held and enters the forced FIFO, which lets its requests through
+//! in arrival order while fewer than the forced cap of them run (a forced
+//! turn runs until its turn ends, by any path). Requests held over the same
+//! stretch reach the limit together; let through all at once, they would
+//! overload the engine the hold protects. A request in the forced FIFO
+//! leaves it as any hold leaves: released when its group ranks within the
+//! limit or has a request running (not counted against the cap), cancelled,
+//! let through by the body budget, or let through past the cap once the
+//! caller says its request timeout passed (see [`Core::deadline`]).
+//!
 //! A group has at most `max_group_members` members: a child past that is a
 //! conversation of its own (it takes a slot, or waits for one). A group that
 //! never served a turn leaves at once when its only request is abandoned or
@@ -56,6 +67,9 @@ pub(crate) struct CoreConfig {
     /// Most members (conversations) in one group (at least 2); a child past
     /// it is handled as a new conversation.
     pub max_group_members: usize,
+    /// Most turns let through from the forced FIFO running at once (at
+    /// least 1); `None` follows the limit: `max(1, ceil(max_active / 10))`.
+    pub max_forced_running: Option<usize>,
 }
 
 /// Cumulative counts since start.
@@ -78,9 +92,13 @@ pub(crate) struct Counters {
     pub rejected_buffer_full: u64,
     /// Requests held under overload.
     pub held: u64,
-    /// Held requests let through at the hold limit (with a queued request
-    /// that turns into a hold past it).
+    /// Held requests let through from the forced FIFO, which they entered
+    /// at the hold limit (with a queued request that turns into a hold past
+    /// it), under the forced cap.
     pub hold_forced: u64,
+    /// Held requests let through past the forced cap because their request
+    /// timeout passed while they waited (a hold is never a refusal).
+    pub hold_timeout_forced: u64,
     /// Held requests let through at once because the bodies buffered by the
     /// parked requests reached their budget (a hold is never a refusal).
     pub hold_buffer_forced: u64,
@@ -93,7 +111,14 @@ pub(crate) struct Snapshot {
     pub active_groups: usize,
     pub active_sessions: usize,
     pub waiting: usize,
+    /// Held requests, those in the forced FIFO included.
     pub held: usize,
+    /// Held requests past their hold limit, waiting in the forced FIFO.
+    pub forced_waiting: usize,
+    /// Turns let through from the forced FIFO and not ended yet.
+    pub forced_running: usize,
+    /// The forced cap now.
+    pub max_forced_running: usize,
 }
 
 /// What became of an arriving request.
@@ -112,12 +137,15 @@ pub(crate) enum Arrival {
     QueueFull,
 }
 
-/// A parked request admitted: the group its turn counts against, and
-/// whether it was held when admitted (a queued request may turn into a hold).
+/// A parked request admitted: the group its turn counts against, whether it
+/// was held when admitted (a queued request may turn into a hold), and
+/// whether it was let through from the forced FIFO (its turn holds a place
+/// under the forced cap until [`Core::end_forced`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grant {
     pub group: GroupId,
     pub held: bool,
+    pub forced: bool,
 }
 
 /// What a parked request's deadline found.
@@ -127,9 +155,12 @@ pub(crate) enum Deadline {
     Rejected,
     /// It is queued and the queue timeout has not passed: keep waiting.
     StillQueued,
-    /// It is held and the hold limit has not passed: keep waiting.
+    /// It is held, its hold limit not passed or its place in the forced
+    /// FIFO not reached: keep waiting.
     StillHeld,
-    /// It was held past the hold limit: let through now, its turn counted.
+    /// It was held and is let through now, its turn counted, outside the
+    /// forced cap: past its request timeout in the forced FIFO, or over the
+    /// body budget.
     Forced(GroupId),
     /// It was admitted before the deadline: its notification is on its way.
     Granted,
@@ -164,13 +195,22 @@ enum ParkedState {
     Held { group: GroupId },
 }
 
+/// Which of a queued request's bounds, both counted from its arrival, had
+/// passed by its last deadline: should it turn into a hold, it enters the
+/// forced FIFO at once past its hold limit (a hold never outlasts the hold
+/// limit from the arrival once the layer has read the request's body and
+/// waits on this state machine), and runs at once past its request timeout.
+#[derive(Clone, Copy, Debug, Default)]
+struct Passed {
+    hold_limit: bool,
+    request_timeout: bool,
+}
+
 struct Parked<T> {
     notify: T,
     state: ParkedState,
-    /// Queued past its hold limit: should it turn into a hold, it runs at
-    /// once (a hold never outlasts the hold limit from the arrival once the
-    /// layer has read the request's body and waits on this state machine).
-    hold_limit_passed: bool,
+    /// For a queued request: the bounds that passed while it was queued.
+    passed: Passed,
 }
 
 pub(crate) struct Core<T> {
@@ -195,6 +235,11 @@ pub(crate) struct Core<T> {
     /// The held requests by group, in rank order: a release visits only the
     /// groups within the limit.
     holds_by_group: BTreeMap<GroupId, BTreeSet<u64>>,
+    /// The forced FIFO: held requests past their hold limit, in arrival
+    /// order (their ids). Each is still a hold of its group.
+    forced_waiting: BTreeSet<u64>,
+    /// Turns let through from the forced FIFO whose turn has not ended.
+    forced_running: usize,
     /// Remembered expired keys with the generation of their entry in
     /// `expired_order`, so a key forgotten and remembered again is not
     /// forgotten by its older entry.
@@ -226,6 +271,8 @@ impl<T> Core<T> {
             queued_count: 0,
             held_count: 0,
             holds_by_group: BTreeMap::new(),
+            forced_waiting: BTreeSet::new(),
+            forced_running: 0,
             expired: HashMap::new(),
             expired_order: VecDeque::new(),
             expired_generation: 0,
@@ -247,6 +294,9 @@ impl<T> Core<T> {
             active_sessions: self.sessions.len(),
             waiting: self.queued_count,
             held: self.held_count,
+            forced_waiting: self.forced_waiting.len(),
+            forced_running: self.forced_running,
+            max_forced_running: self.forced_cap(),
         }
     }
 
@@ -347,6 +397,15 @@ impl<T> Core<T> {
         }
     }
 
+    /// A turn let through from the forced FIFO ended by any path, or never
+    /// ran (called with [`Core::end_turn`], [`Core::fail_turn`] or
+    /// [`Core::abandon`] for its group): its place under the forced cap goes
+    /// to the oldest request in the forced FIFO.
+    pub(crate) fn end_forced(&mut self, now: Instant) {
+        self.forced_running = self.forced_running.saturating_sub(1);
+        self.release_forced(now);
+    }
+
     /// Expire the idle groups, then admit what the freed slots allow.
     pub(crate) fn sweep(&mut self, now: Instant) {
         let idle = self.config.idle_timeout;
@@ -374,22 +433,27 @@ impl<T> Core<T> {
     }
 
     /// Change the limit. Lowering it evicts nobody; raising it admits from the
-    /// queue (and releases holds) at once.
+    /// queue (and releases holds) at once. The forced cap follows it unless
+    /// it was set.
     pub(crate) fn set_max_active(&mut self, max_active: usize, now: Instant) {
         self.config.max_active = max_active.max(1);
         self.rebalance(now);
     }
 
-    /// A deadline of parked request `id` passed: `queue_timeout_passed` and
-    /// `hold_limit_passed` say which of its two, both counted from its
-    /// arrival, have. A queued request is refused past the queue timeout; a
-    /// held one runs past the hold limit. A queued request past its hold
-    /// limit is marked, so it runs at once should it turn into a hold.
+    /// A deadline of parked request `id` passed: `queue_timeout_passed`,
+    /// `hold_limit_passed` and `request_timeout_passed` say which of its
+    /// bounds, all counted from its arrival, have. A queued request is
+    /// refused past the queue timeout. A held one enters the forced FIFO
+    /// past the hold limit (and is granted from it at once if the forced cap
+    /// has room), and runs past the request timeout even while the FIFO
+    /// holds it back (a hold is never a refusal). A queued request is marked
+    /// with the bounds that passed, for when it turns into a hold.
     pub(crate) fn deadline(
         &mut self,
         id: u64,
         queue_timeout_passed: bool,
         hold_limit_passed: bool,
+        request_timeout_passed: bool,
         now: Instant,
     ) -> Deadline {
         let held_group = match self.parked.get_mut(&id) {
@@ -399,7 +463,8 @@ impl<T> Core<T> {
                 ..
             }) => Some(*group),
             Some(parked) => {
-                parked.hold_limit_passed |= hold_limit_passed;
+                parked.passed.hold_limit |= hold_limit_passed;
+                parked.passed.request_timeout |= request_timeout_passed;
                 None
             }
         };
@@ -412,8 +477,17 @@ impl<T> Core<T> {
             }
             Some(_) if !hold_limit_passed => Deadline::StillHeld,
             Some(group) => {
+                if self.forced_waiting.insert(id) {
+                    self.release_forced(now);
+                    if !self.parked.contains_key(&id) {
+                        return Deadline::Granted;
+                    }
+                }
+                if !request_timeout_passed {
+                    return Deadline::StillHeld;
+                }
                 self.unpark(id);
-                self.counters.hold_forced += 1;
+                self.counters.hold_timeout_forced += 1;
                 self.start_turn(group, now);
                 Deadline::Forced(group)
             }
@@ -503,14 +577,15 @@ impl<T> Core<T> {
             Parked {
                 notify,
                 state,
-                hold_limit_passed: false,
+                passed: Passed::default(),
             },
         );
         id
     }
 
-    /// Remove parked request `id`, keeping the counts, the waiting index and
-    /// the group's hold count right; `None` when it is not parked.
+    /// Remove parked request `id`, keeping the counts, the waiting index,
+    /// the group's hold count and the forced FIFO right; `None` when it is
+    /// not parked.
     fn unpark(&mut self, id: u64) -> Option<Parked<T>> {
         let parked = self.parked.remove(&id)?;
         match &parked.state {
@@ -520,6 +595,7 @@ impl<T> Core<T> {
             }
             ParkedState::Held { group } => {
                 self.held_count -= 1;
+                self.forced_waiting.remove(&id);
                 if let Some(entry) = self.groups.get_mut(group) {
                     entry.holds = entry.holds.saturating_sub(1);
                 }
@@ -543,7 +619,7 @@ impl<T> Core<T> {
             Parked {
                 notify,
                 state: ParkedState::Held { group },
-                hold_limit_passed: false,
+                passed: Passed::default(),
             },
         );
         self.holds_by_group.entry(group).or_default().insert(id);
@@ -737,7 +813,7 @@ impl<T> Core<T> {
     }
 
     /// Admit from the queue while slots are free, then release the holds the
-    /// current ranks allow.
+    /// current ranks allow and the forced turns the forced cap allows.
     fn rebalance(&mut self, now: Instant) {
         while self.order.len() < self.config.max_active && self.queued_count > 0 {
             let Some(id) = self.queue.pop_front() else {
@@ -749,7 +825,7 @@ impl<T> Core<T> {
             let Some(Parked {
                 notify,
                 state: ParkedState::Queued { key, parent },
-                hold_limit_passed,
+                passed,
             }) = self.unpark(id)
             else {
                 continue;
@@ -760,20 +836,29 @@ impl<T> Core<T> {
                 // regains room. Should it be reached, the request goes in as
                 // a rider does, held if its group ranks past the limit.
                 Some(place) => {
-                    self.admit_rider(id, notify, &key, place, hold_limit_passed, now);
+                    self.admit_rider(id, notify, &key, place, passed, now);
                 }
                 None => {
                     // A new group within the limit: never held.
                     self.counters.admitted += 1;
                     let group = self.open_group(&key, now);
                     self.start_turn(group, now);
-                    self.ready.push((notify, Grant { group, held: false }));
+                    self.ready.push((
+                        notify,
+                        Grant {
+                            group,
+                            held: false,
+                            forced: false,
+                        },
+                    ));
                 }
             }
             self.release_riders(&[&key], now);
         }
         self.compact_queue();
         self.release_holds(now);
+        // The forced cap may have grown with the limit.
+        self.release_forced(now);
     }
 
     /// Admit held request `id` into `group`: its turn starts and its
@@ -782,8 +867,14 @@ impl<T> Core<T> {
     fn grant_held(&mut self, id: u64, group: GroupId, now: Instant) {
         if let Some(parked) = self.unpark(id) {
             self.count_turn(group, now);
-            self.ready
-                .push((parked.notify, Grant { group, held: true }));
+            self.ready.push((
+                parked.notify,
+                Grant {
+                    group,
+                    held: true,
+                    forced: false,
+                },
+            ));
         }
     }
 
@@ -836,12 +927,12 @@ impl<T> Core<T> {
             let Some(Parked {
                 notify,
                 state: ParkedState::Queued { key, .. },
-                hold_limit_passed,
+                passed,
             }) = self.unpark(id)
             else {
                 continue;
             };
-            self.admit_rider(id, notify, &key, (group, attach), hold_limit_passed, now);
+            self.admit_rider(id, notify, &key, (group, attach), passed, now);
             // The rider's key just became active: whoever waits on it rides
             // too. A key active already had its waiters pushed when it became
             // active (in this call, or a rider of it would not be left), so
@@ -857,33 +948,53 @@ impl<T> Core<T> {
     /// Admit queued request `id`, just unparked, into `group` (where
     /// [`Core::rider_group`] sends it), attaching its `key` first if
     /// `attach`: it runs, or is held if the group ranks past the limit under
-    /// overload hold (let through at once if its hold limit passed while it
-    /// was queued).
+    /// overload hold. A hold whose hold limit passed while it was queued
+    /// enters the forced FIFO at once; one whose request timeout passed
+    /// runs at once.
     fn admit_rider(
         &mut self,
         id: u64,
         notify: T,
         key: &str,
         (group, attach): (GroupId, bool),
-        hold_limit_passed: bool,
+        passed: Passed,
         now: Instant,
     ) {
         if attach {
             self.attach(key, group);
         }
         let held = self.is_held(group);
-        if held && hold_limit_passed {
-            // Its hold limit passed while it was queued: a hold of no
-            // time, let through at once.
+        if held && passed.request_timeout {
+            // A hold of no time, past its request timeout: it runs at once,
+            // outside the forced cap.
             self.counters.held += 1;
-            self.counters.hold_forced += 1;
+            self.counters.hold_timeout_forced += 1;
             self.start_turn(group, now);
-            self.ready.push((notify, Grant { group, held: true }));
+            self.ready.push((
+                notify,
+                Grant {
+                    group,
+                    held: true,
+                    forced: false,
+                },
+            ));
         } else if held {
             self.insert_hold(id, notify, group, now);
+            if passed.hold_limit {
+                // Its hold limit passed while it was queued.
+                self.forced_waiting.insert(id);
+                self.release_forced(now);
+            }
         } else {
             self.start_turn(group, now);
-            self.ready.push((notify, Grant { group, held: false }));
+            self.ready.push((
+                notify,
+                Grant {
+                    group,
+                    held: false,
+                    forced: false,
+                },
+            ));
         }
     }
 
@@ -932,6 +1043,47 @@ impl<T> Core<T> {
         }
     }
 
+    /// The most turns let through from the forced FIFO that run at once.
+    fn forced_cap(&self) -> usize {
+        self.config
+            .max_forced_running
+            .unwrap_or_else(|| self.config.max_active.div_ceil(10))
+            .max(1)
+    }
+
+    /// Let the oldest requests of the forced FIFO through while fewer than
+    /// the forced cap of its turns run. Each runs as a turn of its group,
+    /// so the group's other holds run with it ([`Core::start_turn`]): they
+    /// are requests of a group with a turn running, not counted against the
+    /// cap.
+    fn release_forced(&mut self, now: Instant) {
+        while self.forced_running < self.forced_cap() {
+            let Some(id) = self.forced_waiting.pop_first() else {
+                break;
+            };
+            let Some(Parked {
+                notify,
+                state: ParkedState::Held { group },
+                ..
+            }) = self.unpark(id)
+            else {
+                // Only holds enter the forced FIFO, and every exit leaves it.
+                continue;
+            };
+            self.counters.hold_forced += 1;
+            self.forced_running += 1;
+            self.start_turn(group, now);
+            self.ready.push((
+                notify,
+                Grant {
+                    group,
+                    held: true,
+                    forced: true,
+                },
+            ));
+        }
+    }
+
     /// Drop the queue's stale ids once they outnumber the live ones.
     fn compact_queue(&mut self) {
         if self.queue.len() > 2 * self.queued_count + 64 {
@@ -954,6 +1106,7 @@ mod tests {
             overload_hold: false,
             expired_memory: 1024,
             max_group_members: 4096,
+            max_forced_running: None,
         }
     }
 
@@ -1088,8 +1241,14 @@ mod tests {
         let Arrival::Queued(id) = core.arrive(Some("b"), None, now, || "b") else {
             panic!("expected Queued");
         };
-        assert_eq!(core.deadline(id, false, true, now), Deadline::StillQueued);
-        assert_eq!(core.deadline(id, true, true, now), Deadline::Rejected);
+        assert_eq!(
+            core.deadline(id, false, true, false, now),
+            Deadline::StillQueued
+        );
+        assert_eq!(
+            core.deadline(id, true, true, false, now),
+            Deadline::Rejected
+        );
         assert_eq!(core.counters().rejected_queue_timeout, 1);
         assert_eq!(core.snapshot().waiting, 0);
         // Its slot in line is gone: the next sweep admits nobody for it.
@@ -1430,10 +1589,34 @@ mod tests {
             panic!("expected Held");
         };
         // The queue timeout does not apply to a hold.
-        assert_eq!(core.deadline(id, true, false, now), Deadline::StillHeld);
-        assert_eq!(core.deadline(id, true, true, now), Deadline::Forced(b));
+        assert_eq!(
+            core.deadline(id, true, false, false, now),
+            Deadline::StillHeld
+        );
+        // At the hold limit it enters the forced FIFO, and the forced cap
+        // has room: it is granted at once, as a forced turn.
+        assert_eq!(core.deadline(id, true, true, false, now), Deadline::Granted);
+        assert_eq!(
+            core.take_ready(),
+            vec![(
+                "b2",
+                Grant {
+                    group: b,
+                    held: true,
+                    forced: true
+                }
+            )]
+        );
         assert_eq!(core.counters().hold_forced, 1);
-        assert_eq!(core.snapshot().held, 0);
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.held,
+                snapshot.forced_waiting,
+                snapshot.forced_running
+            ),
+            (0, 0, 1)
+        );
     }
 
     #[test]
@@ -1812,7 +1995,7 @@ mod tests {
         assert_eq!(core.waiting_on.len(), 5);
         assert_eq!(core.cancel(cancelled, t0), Cancel::Removed);
         assert_eq!(
-            core.deadline(timed_out, true, false, t0),
+            core.deadline(timed_out, true, false, false, t0),
             Deadline::Rejected
         );
         core.end_turn(a, t0);
@@ -1847,14 +2030,16 @@ mod tests {
                 grant,
                 Grant {
                     group: b,
-                    held: true
+                    held: true,
+                    forced: false
                 }
             );
         }
     }
 
-    /// A queued request whose hold limit passed while it waited runs at once
-    /// when it turns into a hold, counted as forced.
+    /// A queued request whose hold limit passed while it waited enters the
+    /// forced FIFO when it turns into a hold, and runs at once when the
+    /// forced cap has room, counted as forced.
     #[test]
     fn a_queued_request_past_its_hold_limit_runs_at_once_when_it_turns_into_a_hold() {
         let mut core = overload_core(2);
@@ -1867,10 +2052,13 @@ mod tests {
             panic!("expected Queued");
         };
         // Its hold limit passes, its queue timeout not yet: it keeps waiting.
-        assert_eq!(core.deadline(x, false, true, t0), Deadline::StillQueued);
+        assert_eq!(
+            core.deadline(x, false, true, false, t0),
+            Deadline::StillQueued
+        );
         // "p" joins "b"'s group, past the bound: "x" rides along and, past
-        // its hold limit, runs at once; "b" then has a request running, so
-        // "p" runs too.
+        // its hold limit, enters the forced FIFO and runs at once (the cap
+        // has room); "b" then has a request running, so "p" runs too.
         assert_eq!(enter(core.arrive(Some("p"), Some("b"), t0, || "p")), b);
         let ready = core.take_ready();
         assert_eq!(ready.len(), 1);
@@ -1879,7 +2067,8 @@ mod tests {
             ready[0].1,
             Grant {
                 group: b,
-                held: true
+                held: true,
+                forced: true
             }
         );
         assert_eq!((core.snapshot().waiting, core.snapshot().held), (0, 0));
@@ -1949,7 +2138,8 @@ mod tests {
             panic!("expected Held");
         };
         // Let through at the hold limit, it runs: its subagent's call runs too.
-        assert_eq!(core.deadline(id, true, true, t0), Deadline::Forced(b));
+        assert_eq!(core.deadline(id, true, true, false, t0), Deadline::Granted);
+        assert_eq!(ready_labels(&mut core), vec!["b3"]);
         assert_eq!(
             enter(core.arrive(Some("b-sub2"), Some("b"), t0, || "bs2")),
             b
@@ -1986,6 +2176,11 @@ mod tests {
         assert_eq!(indexed, parked);
         assert_eq!(core.held_count, parked.len());
         assert!(core.holds_by_group.values().all(|ids| !ids.is_empty()));
+        // The forced FIFO holds only holds.
+        assert!(core
+            .forced_waiting
+            .iter()
+            .all(|id| parked.iter().any(|&(_, held)| held == *id)));
         for (group, entry) in &core.groups {
             let indexed = core.holds_by_group.get(group).map_or(0, BTreeSet::len);
             assert_eq!(entry.holds as usize, indexed, "group {group}");
@@ -2029,12 +2224,10 @@ mod tests {
         assert_eq!(ready_labels(&mut core), vec!["h"]);
         assert_eq!(core.cancel(holds[3], t0), Cancel::Removed);
         assert_hold_index(&core);
-        // The hold limit lets "p" run, and the other "d" holds with it.
-        assert_eq!(
-            core.deadline(p, true, true, t0),
-            Deadline::Forced(groups[3])
-        );
-        assert_eq!(ready_labels(&mut core), vec!["h", "x"]);
+        // The hold limit lets "p" run (from the forced FIFO, which has room),
+        // and the other "d" holds with it.
+        assert_eq!(core.deadline(p, true, true, false, t0), Deadline::Granted);
+        assert_eq!(ready_labels(&mut core), vec!["h", "x", "p"]);
         assert_hold_index(&core);
         assert_eq!(core.holds_by_group.len(), 1);
         // The bound rises to two: "b" is released, the index empties.
@@ -2068,13 +2261,10 @@ mod tests {
         held(core.arrive(Some("d"), None, t0, || "d1"));
         assert_hold_index(&core);
 
-        // The hold limit lets "b1" run: "b2" runs with it, and a later
-        // request of "b" runs at once.
-        assert_eq!(
-            core.deadline(b1, true, true, t0),
-            Deadline::Forced(groups[1])
-        );
-        assert_eq!(ready_labels(&mut core), vec!["b2"]);
+        // The hold limit lets "b1" run (from the forced FIFO, which has
+        // room): "b2" runs with it, and a later request of "b" runs at once.
+        assert_eq!(core.deadline(b1, true, true, false, t0), Deadline::Granted);
+        assert_eq!(ready_labels(&mut core), vec!["b2", "b1"]);
         assert_eq!(enter(core.arrive(Some("b"), None, t0, || "b3")), groups[1]);
         assert_eq!(core.groups[&groups[1]].inflight, 3);
         assert_hold_index(&core);
@@ -2086,24 +2276,29 @@ mod tests {
         assert_hold_index(&core);
 
         // A queued request past its hold limit rides into "d" as its parent
-        // joins it, and runs at once: "d1", held before it, runs too, and so
-        // does the parent's own request.
+        // joins it, and runs at once from the forced FIFO ("b1"'s forced
+        // turn ended first, so the cap of one has room): "d1", held before
+        // it, runs too, and so does the parent's own request.
+        core.end_turn(groups[1], t0);
+        core.end_forced(t0);
         let Arrival::Queued(x) = core.arrive(Some("x"), Some("p"), t0, || "x") else {
             panic!("expected Queued");
         };
-        assert_eq!(core.deadline(x, false, true, t0), Deadline::StillQueued);
+        assert_eq!(
+            core.deadline(x, false, true, false, t0),
+            Deadline::StillQueued
+        );
         assert_eq!(
             enter(core.arrive(Some("p"), Some("d"), t0, || "p")),
             groups[3]
         );
         let ready = core.take_ready();
-        let labels: Vec<&str> = ready.iter().map(|(label, _)| *label).collect();
-        assert_eq!(labels, vec!["d1", "x"]);
-        assert!(ready.iter().all(|(_, grant)| *grant
-            == Grant {
-                group: groups[3],
-                held: true
-            }));
+        let grant = |forced| Grant {
+            group: groups[3],
+            held: true,
+            forced,
+        };
+        assert_eq!(ready, vec![("d1", grant(false)), ("x", grant(true))]);
         assert_eq!(core.groups[&groups[3]].inflight, 3);
         assert_eq!(core.snapshot().held, 0);
         assert_hold_index(&core);
@@ -2116,5 +2311,239 @@ mod tests {
             ),
             (6, 2, 1)
         );
+    }
+
+    /// `count` groups admitted with nothing running, then the bound lowered
+    /// to `max_active`, under overload hold with the forced cap `cap`.
+    fn forced_core(
+        count: usize,
+        max_active: usize,
+        cap: Option<usize>,
+        t0: Instant,
+    ) -> (Core<&'static str>, Vec<GroupId>) {
+        let mut config = config(count);
+        config.overload_hold = true;
+        config.max_forced_running = cap;
+        let mut core = Core::new(config);
+        let groups = (0..count)
+            .map(|i| {
+                let key = format!("g{i}");
+                let group = enter(core.arrive(Some(&key), None, t0, || "x"));
+                core.end_turn(group, t0);
+                group
+            })
+            .collect();
+        core.set_max_active(max_active, t0);
+        (core, groups)
+    }
+
+    /// Holds that reach the hold limit together do not all run: the forced
+    /// cap lets that many through, and each forced turn that ends lets the
+    /// next through, in arrival order.
+    #[test]
+    fn holds_reaching_the_hold_limit_together_run_under_the_forced_cap() {
+        use Deadline::{Granted, StillHeld};
+        let t0 = Instant::now();
+        let (mut core, groups) = forced_core(6, 1, Some(2), t0);
+        let labels = ["h1", "h2", "h3", "h4", "h5"];
+        let ids: Vec<u64> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| held(core.arrive(Some(&format!("g{}", i + 1)), None, t0, || *label)))
+            .collect();
+        let outcomes: Vec<Deadline> = ids
+            .iter()
+            .map(|&id| core.deadline(id, true, true, false, t0))
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![Granted, Granted, StillHeld, StillHeld, StillHeld]
+        );
+        assert_eq!(ready_labels(&mut core), vec!["h1", "h2"]);
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.held,
+                snapshot.forced_waiting,
+                snapshot.forced_running,
+                snapshot.max_forced_running
+            ),
+            (3, 3, 2, 2)
+        );
+        // A deadline of a request already in the forced FIFO changes nothing.
+        assert_eq!(core.deadline(ids[2], true, true, false, t0), StillHeld);
+        assert!(core.take_ready().is_empty());
+        // Each forced turn that ends lets the oldest waiting one through.
+        core.end_turn(groups[2], t0);
+        core.end_forced(t0);
+        assert_eq!(ready_labels(&mut core), vec!["h3"]);
+        core.fail_turn(groups[1], t0);
+        core.end_forced(t0);
+        assert_eq!(ready_labels(&mut core), vec!["h4"]);
+        core.abandon(groups[3], t0);
+        core.end_forced(t0);
+        assert_eq!(ready_labels(&mut core), vec!["h5"]);
+        assert_eq!(core.counters().hold_forced, 5);
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.held,
+                snapshot.forced_waiting,
+                snapshot.forced_running
+            ),
+            (0, 0, 2)
+        );
+        assert_hold_index(&core);
+        // The last two end: nothing waits, nothing runs.
+        core.end_forced(t0);
+        core.end_forced(t0);
+        assert_eq!(core.snapshot().forced_running, 0);
+    }
+
+    /// A request in the forced FIFO leaves it as any hold leaves: released
+    /// at once, outside the cap, when its group ranks within the bound or
+    /// has a request running; removed when cancelled; let through past the
+    /// cap at its request timeout.
+    #[test]
+    fn a_request_in_the_forced_fifo_leaves_as_a_hold_leaves() {
+        let t0 = Instant::now();
+        let (mut core, groups) = forced_core(5, 1, Some(1), t0);
+        let b1 = held(core.arrive(Some("g1"), None, t0, || "b1"));
+        let c1 = held(core.arrive(Some("g2"), None, t0, || "c1"));
+        let d1 = held(core.arrive(Some("g3"), None, t0, || "d1"));
+        let d2 = held(core.arrive(Some("g3"), None, t0, || "d2"));
+        let e1 = held(core.arrive(Some("g4"), None, t0, || "e1"));
+        for id in [b1, c1, d1, e1] {
+            core.deadline(id, true, true, false, t0);
+        }
+        assert_eq!(ready_labels(&mut core), vec!["b1"]);
+        assert_eq!(core.snapshot().forced_waiting, 3);
+
+        // The bound rises to three: "c1"'s group ranks within it, so "c1"
+        // runs at once, as a hold released by rank, outside the cap.
+        core.set_max_active(3, t0);
+        assert_eq!(
+            core.take_ready(),
+            vec![(
+                "c1",
+                Grant {
+                    group: groups[2],
+                    held: true,
+                    forced: false
+                }
+            )]
+        );
+        let snapshot = core.snapshot();
+        assert_eq!((snapshot.forced_waiting, snapshot.forced_running), (2, 1));
+        assert_hold_index(&core);
+
+        // "d2" (not past its hold limit) runs over the body budget: its group
+        // has a request running, so "d1" leaves the forced FIFO with it.
+        assert_eq!(core.over_budget(d2, t0), Deadline::Forced(groups[3]));
+        assert_eq!(
+            core.take_ready(),
+            vec![(
+                "d1",
+                Grant {
+                    group: groups[3],
+                    held: true,
+                    forced: false
+                }
+            )]
+        );
+        let snapshot = core.snapshot();
+        assert_eq!((snapshot.forced_waiting, snapshot.forced_running), (1, 1));
+        assert_hold_index(&core);
+
+        // "e1" is cancelled: every index lets it go, and the next forced
+        // turn that ends lets nothing through.
+        assert_eq!(core.cancel(e1, t0), Cancel::Removed);
+        let snapshot = core.snapshot();
+        assert_eq!((snapshot.held, snapshot.forced_waiting), (0, 0));
+        assert!(core.forced_waiting.is_empty());
+        assert_eq!(core.groups[&groups[4]].holds, 0);
+        assert_hold_index(&core);
+        core.end_turn(groups[1], t0);
+        core.end_forced(t0);
+        assert!(core.take_ready().is_empty());
+        assert_eq!(core.snapshot().forced_running, 0);
+        assert_eq!(core.counters().hold_forced, 1);
+
+        // A request past its request timeout in the forced FIFO runs at once,
+        // past the cap, and takes no place under it.
+        let (mut core, groups) = forced_core(3, 1, Some(1), t0);
+        let x = held(core.arrive(Some("g1"), None, t0, || "x"));
+        let y = held(core.arrive(Some("g2"), None, t0, || "y"));
+        core.deadline(x, true, true, false, t0);
+        assert_eq!(core.deadline(y, true, true, false, t0), Deadline::StillHeld);
+        assert_eq!(ready_labels(&mut core), vec!["x"]);
+        assert_eq!(
+            core.deadline(y, true, true, true, t0),
+            Deadline::Forced(groups[2])
+        );
+        let counters = core.counters();
+        assert_eq!((counters.hold_forced, counters.hold_timeout_forced), (1, 1));
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.held,
+                snapshot.forced_waiting,
+                snapshot.forced_running
+            ),
+            (0, 0, 1)
+        );
+        assert_hold_index(&core);
+    }
+
+    /// Unset, the forced cap follows the bound, `max(1, ceil(max_active /
+    /// 10))`, also when the bound changes at run time.
+    #[test]
+    fn the_default_forced_cap_follows_the_bound() {
+        let t0 = Instant::now();
+        let (mut core, groups) = forced_core(25, 10, None, t0);
+        assert_eq!(core.snapshot().max_forced_running, 1);
+        let ids: Vec<u64> = (21..24)
+            .map(|i| held(core.arrive(Some(&format!("g{i}")), None, t0, || "h")))
+            .collect();
+        for &id in &ids {
+            core.deadline(id, true, true, false, t0);
+        }
+        assert_eq!(core.take_ready().len(), 1);
+        assert_eq!(core.snapshot().forced_waiting, 2);
+        // Groups 21 to 23 still rank past a bound of 20, whose cap is two:
+        // one more forced turn runs.
+        core.set_max_active(20, t0);
+        let ready = core.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].1,
+            Grant {
+                group: groups[22],
+                held: true,
+                forced: true
+            }
+        );
+        let snapshot = core.snapshot();
+        assert_eq!(
+            (
+                snapshot.max_forced_running,
+                snapshot.forced_waiting,
+                snapshot.forced_running
+            ),
+            (2, 1, 2)
+        );
+        // A bound of one keeps a cap of one; lowering it stops nothing that runs.
+        core.set_max_active(1, t0);
+        assert_eq!(core.snapshot().max_forced_running, 1);
+        assert_eq!(core.snapshot().forced_running, 2);
+        core.end_forced(t0);
+        assert!(core.take_ready().is_empty());
+        core.end_forced(t0);
+        assert_eq!(core.take_ready().len(), 1);
+        // A cap that was set does not follow the bound.
+        let (mut core, _) = forced_core(3, 1, Some(4), t0);
+        assert_eq!(core.snapshot().max_forced_running, 4);
+        core.set_max_active(100, t0);
+        assert_eq!(core.snapshot().max_forced_running, 4);
     }
 }

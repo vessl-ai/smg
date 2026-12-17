@@ -912,7 +912,15 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_session_admission_held",
-        "Conversation-level admission: requests held under overload (their group ranks past the bound)"
+        "Conversation-level admission: requests held under overload (their group ranks past the bound), those in the forced FIFO included"
+    );
+    describe_gauge!(
+        "smg_session_admission_forced_waiting",
+        "Conversation-level admission: held requests past their hold limit, waiting in the forced FIFO for a place under the forced cap"
+    );
+    describe_gauge!(
+        "smg_session_admission_forced_running",
+        "Conversation-level admission: turns let through from the forced FIFO whose turn has not ended (at most the forced cap, unless the cap fell meanwhile)"
     );
     describe_gauge!(
         "smg_session_admission_buffered_body_bytes",
@@ -952,7 +960,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_hold_forced_total",
-        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: waited the hold limit; buffer_full: the parked bodies reached their budget)"
+        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: reached the hold limit, then let through from the forced FIFO under the forced cap; request_timeout: waited the request timeout, let through past the forced cap; buffer_full: the parked bodies reached their budget)"
     );
     describe_histogram!(
         "smg_session_admission_queue_wait_duration_seconds",
@@ -1976,6 +1984,7 @@ pub struct SessionAdmissionTotals {
     pub invalid_parent: u64,
     pub held: u64,
     pub hold_forced: u64,
+    pub hold_timeout_forced: u64,
     pub hold_buffer_forced: u64,
 }
 
@@ -2244,12 +2253,16 @@ impl Metrics {
         active_sessions: usize,
         waiting: usize,
         held: usize,
+        forced_waiting: usize,
+        forced_running: usize,
     ) {
         gauge!("smg_session_admission_max_active").set(max_active as f64);
         gauge!("smg_session_admission_active_groups").set(active_groups as f64);
         gauge!("smg_session_admission_active_sessions").set(active_sessions as f64);
         gauge!("smg_session_admission_waiting").set(waiting as f64);
         gauge!("smg_session_admission_held").set(held as f64);
+        gauge!("smg_session_admission_forced_waiting").set(forced_waiting as f64);
+        gauge!("smg_session_admission_forced_running").set(forced_running as f64);
     }
 
     /// Requests past the conversation gate whose response has sent no body
@@ -2288,6 +2301,7 @@ impl Metrics {
         counter!("smg_session_admission_held_requests_total").absolute(totals.held);
         for (reason, total) in [
             ("hold_limit", totals.hold_forced),
+            ("request_timeout", totals.hold_timeout_forced),
             ("buffer_full", totals.hold_buffer_forced),
         ] {
             counter!("smg_session_admission_hold_forced_total", "reason" => reason).absolute(total);

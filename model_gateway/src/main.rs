@@ -1344,16 +1344,30 @@ struct ServingArgs {
     /// new requests of the groups admitted after the first
     /// --session-admission-max-active until their rank falls within the
     /// bound (running requests are untouched, and a group with a request
-    /// running has its new requests run too; a hold waits at most
-    /// --session-admission-hold-timeout-secs)
+    /// running has its new requests run too; a hold waits for its rank at
+    /// most --session-admission-hold-timeout-secs, then runs under
+    /// --session-admission-max-forced-running)
     #[arg(long, help_heading = "Session Admission")]
     session_admission_overload_hold: bool,
 
-    /// Longest a held request waits (capped by --request-timeout-secs); then
-    /// it runs even though its group still ranks past the bound (a hold is
-    /// never a refusal). Set it below the clients' own request timeout
+    /// Longest a held request waits for its rank (capped by
+    /// --request-timeout-secs); then it enters the forced FIFO and runs even
+    /// though its group still ranks past the bound, under
+    /// --session-admission-max-forced-running (a hold is never a refusal).
+    /// Set it below the clients' own request timeout
     #[arg(long, default_value_t = 300, help_heading = "Session Admission")]
     session_admission_hold_timeout_secs: u64,
+
+    /// Most held requests let through at the hold limit (from the forced
+    /// FIFO, in arrival order) running at once; each one that ends lets the
+    /// next through. Holds of one overload reach the limit together, and let
+    /// through at once they would overload the saturated engine again. A
+    /// request waits there at most --request-timeout-secs from its arrival,
+    /// then runs past the cap. Unset (default): max(1, ceil(K / 10)) for the
+    /// current --session-admission-max-active K, following run-time changes;
+    /// when set, at least 1
+    #[arg(long, help_heading = "Session Admission")]
+    session_admission_max_forced_running: Option<usize>,
 
     /// Retry-After seconds on the gate's 429 responses
     #[arg(long, default_value_t = 2, help_heading = "Session Admission")]
@@ -3292,6 +3306,22 @@ mod tests {
                 "--routing-key-headers {bad:?} should be rejected"
             );
         }
+    }
+
+    /// The forced cap is unset unless given, and a cap of zero is refused.
+    #[test]
+    fn session_admission_forced_cap_flag_flows_into_router_config() {
+        let config = |extra: &[&str]| {
+            let mut args = vec!["--session-admission-max-active", "4"];
+            args.extend_from_slice(extra);
+            cli_args_from(&args).to_router_config(vec![], vec![])
+        };
+        let unset = config(&[]).unwrap();
+        assert_eq!(unset.session_admission.max_forced_running, None);
+        assert_eq!(unset.session_admission.hold_timeout_secs, 300);
+        let set = config(&["--session-admission-max-forced-running", "3"]).unwrap();
+        assert_eq!(set.session_admission.max_forced_running, Some(3));
+        assert!(config(&["--session-admission-max-forced-running", "0"]).is_err());
     }
 
     #[test]
