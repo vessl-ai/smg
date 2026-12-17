@@ -1183,9 +1183,10 @@ where
     // which takes it out of the queue or the holds. A queued new
     // conversation's read is bounded as if it had entered at once (the
     // request timeout), a request held at its arrival by its hold limit,
-    // where it runs at once. A queued request that turns into a hold during the
-    // read keeps the queued bound until the read ends; its hold limit
-    // applies from the wait (see the module docs).
+    // where it runs at once. A queued request that turns into a hold during
+    // the read keeps the queued bound until the read ends; its hold limit,
+    // still counted from its arrival, applies once the wait starts (see the
+    // module docs).
     let (parts, body) = request.into_parts();
     let held = parked.held;
     let timeouts = if held {
