@@ -61,10 +61,12 @@
 //! the cap bounds that, while the hold limit still bounds starvation. A
 //! request in the forced FIFO is still a hold: it is released at once,
 //! outside the cap, when its group ranks within the bound or has a request
-//! running, and it leaves when its client goes away or runs at once over
-//! the body budget. Its wait in the FIFO is bounded by the request timeout
-//! from its arrival: past it, it runs even if the cap is full (a hold is
-//! never a refusal; counted apart, as `request_timeout`). So a held
+//! running (for example when another hold of its group runs over the body
+//! budget: its own body is complete by then, so the budget never lets it
+//! through by itself), and it leaves when its client goes away. Its wait
+//! in the FIFO is bounded by the request timeout from its arrival: past
+//! it, it runs even if the cap is full (a hold is never a refusal; counted
+//! apart, as `request_timeout`). So a held
 //! request waits at most the request timeout from its arrival in all, and
 //! the cap only holds back what reaches the hold limit before the request
 //! timeout (a hold timeout at or past the request timeout leaves no time
@@ -280,7 +282,9 @@ pub struct SessionAdmissionStatus {
     pub held: usize,
     /// Held requests past their hold limit, waiting in the forced FIFO.
     pub forced_waiting: usize,
-    /// Turns let through from the forced FIFO whose turn has not ended.
+    /// Forced turns not ended yet: let through from the forced FIFO, or at
+    /// the hold limit with their body still being read (which may take it
+    /// past the cap for a while).
     pub forced_running: usize,
     /// The forced cap now: most turns from the forced FIFO running at once.
     pub max_forced_running: usize,

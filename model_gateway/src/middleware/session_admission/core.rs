@@ -25,13 +25,14 @@
 //! stretch reach the limit together; let through all at once, they would
 //! overload the engine the hold protects. A request in the forced FIFO
 //! leaves it as any hold leaves: released when its group ranks within the
-//! limit or has a request running (not counted against the cap), cancelled,
-//! let through by the body budget, or let through past the cap once the
-//! caller says its request timeout passed (see [`Core::deadline`]). A held
-//! request whose body is still being read at its hold limit does not enter
-//! the forced FIFO: it runs at once as a forced turn, taking a place under
-//! the forced cap even when the cap is full (see
-//! [`Core::hold_limit_mid_body`]).
+//! limit or has a request running (not counted against the cap; a hold of
+//! its group running over the body budget is one such case, while its own
+//! body is complete before it enters the FIFO), cancelled, or let through
+//! past the cap once the caller says its request timeout passed (see
+//! [`Core::deadline`]). A held request whose body is still being read at
+//! its hold limit does not enter the forced FIFO: it runs at once as a
+//! forced turn, taking a place under the forced cap even when the cap is
+//! full (see [`Core::hold_limit_mid_body`]).
 //!
 //! A group has at most `max_group_members` members: a child past that is a
 //! conversation of its own (it takes a slot, or waits for one). A group that
