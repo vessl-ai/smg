@@ -12,6 +12,7 @@ import errno
 import logging
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -46,6 +47,62 @@ def _bracket_if_ipv6(host: str) -> str:
 def _zmq_ipc_url(port: int) -> str:
     """Per-worker ipc:// URL. The port keeps it unique across DP-free workers."""
     return f"ipc://{_ZMQ_SOCKET_DIR}/engine-{port}"
+
+
+def _installed_vllm_version() -> str:
+    """The version the installed vLLM reports, empty when it cannot be imported."""
+    try:
+        from vllm.version import __version__
+    except ImportError:
+        return ""
+    return __version__
+
+
+def _release_of(version: str) -> tuple[int, int, int] | None:
+    """The ``(major, minor, patch)`` a version string starts with; ``None`` for a
+    development or unreadable one."""
+    release = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if release is None:
+        return None
+    major, minor, patch = release.groups()
+    return int(major), int(minor), int(patch)
+
+
+_DEVICE_NORMALIZE_FLAGS = ("--mm-device-do-normalize", "--no-mm-device-do-normalize")
+
+
+def _device_normalize_flag(backend_args: list[str]) -> str | None:
+    """The flag that has a direct ZMQ vLLM engine normalize pixels on device exactly when
+    the gateway sends their raw bytes (``SMG_VLLM_ENCODER_INPUT_DTYPE=uint8``), not
+    normalized floats. An engine without the flag takes floats only: ``None`` for them, and
+    raw bytes are refused. The handshake does not report the engine's choice, so the
+    launcher owns it."""
+    wire_dtype = os.environ.get("SMG_VLLM_ENCODER_INPUT_DTYPE", "").strip().lower()
+    sends_raw_bytes = wire_dtype in ("uint8", "u8")
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+
+        engine_has_flag = hasattr(EngineArgs, "mm_device_do_normalize")
+    except ImportError:
+        engine_has_flag = False
+    if not engine_has_flag:
+        if sends_raw_bytes:
+            raise ValueError(
+                f"SMG_VLLM_ENCODER_INPUT_DTYPE={wire_dtype!r} has the gateway send raw pixel bytes "
+                "over ZMQ, but this vLLM has no --mm-device-do-normalize to normalize them; "
+                "unset it to send normalized floats"
+            )
+        return None
+    flag = _DEVICE_NORMALIZE_FLAGS[0] if sends_raw_bytes else _DEVICE_NORMALIZE_FLAGS[1]
+    for arg in backend_args:
+        if arg.split("=", 1)[0] in _DEVICE_NORMALIZE_FLAGS and arg != flag:
+            logger.warning(
+                "Dropping %s: the gateway sends %s pixels over ZMQ, so the engine runs with %s",
+                arg,
+                "raw" if sends_raw_bytes else "normalized",
+                flag,
+            )
+    return flag
 
 
 def _backend_arg_int(backend_args: list[str], flag: str, default: int) -> int:
@@ -344,6 +401,24 @@ class VllmWorkerLauncher(WorkerLauncher):
             env.pop("SMG_VLLM_SERVICER_IMPL", None)
         elif impl in ("python", "rust"):
             env["SMG_VLLM_SERVICER_IMPL"] = impl
+        if getattr(args, "connection_mode", "grpc") == "zmq":
+            # The gateway's ZMQ link holds a vLLM engine of a release past 0.34.0 to 128 stop
+            # ids (`StopIdCaps`); the module's version is the one the engine reports.
+            cap = env.get("VLLM_MAX_STOP_TOKEN_IDS")
+            try:
+                followed = cap is None or int(cap) == 128
+            except ValueError:
+                followed = False
+            if not followed:
+                version = _installed_vllm_version()
+                release = _release_of(version)
+                if release is None or release > (0, 34, 0):
+                    raise ValueError(
+                        f"VLLM_MAX_STOP_TOKEN_IDS={cap!r} is not followed by the gateway's ZMQ "
+                        f"connection, which holds vLLM {version or '(release unknown)'} to the "
+                        "default of 128 stop token ids. Unset it, or use --connection-mode grpc, "
+                        "whose servicer reads it."
+                    )
         return env
 
     def _get_tp_size(self, args: argparse.Namespace) -> int:
@@ -414,19 +489,20 @@ class VllmWorkerLauncher(WorkerLauncher):
             "--data-parallel-rpc-port",
             str(rpc_port),
         ]
-        cmd.extend(
-            self._filter_backend_args(
-                backend_args,
-                [
-                    "--model",
-                    "--headless",
-                    "--data-parallel-size",
-                    "--data-parallel-size-local",
-                    "--data-parallel-address",
-                    "--data-parallel-rpc-port",
-                ],
-            )
-        )
+        launcher_flags = [
+            "--model",
+            "--headless",
+            "--data-parallel-size",
+            "--data-parallel-size-local",
+            "--data-parallel-address",
+            "--data-parallel-rpc-port",
+        ]
+        device_normalize_flag = _device_normalize_flag(backend_args)
+        if device_normalize_flag is not None:
+            launcher_flags += _DEVICE_NORMALIZE_FLAGS
+        cmd.extend(self._filter_backend_args(backend_args, launcher_flags))
+        if device_normalize_flag is not None:
+            cmd.append(device_normalize_flag)
         return cmd
 
 

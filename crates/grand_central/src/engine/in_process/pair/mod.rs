@@ -174,7 +174,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
             Session, SessionCountedUnder, WireModes, WorkerId,
         },
-        TokenKey,
+        RefusedPlaces, TokenKey,
     },
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -224,6 +224,13 @@ pub trait PairAdmission: fmt::Debug {
     fn open_sides(&self) -> (bool, bool) {
         (false, false)
     }
+
+    /// Borrowed prefill and decode hints from the worker snapshot, in list order.
+    /// A draw uses a hint only for a gate it tests, then checks the live gate.
+    /// `open_sides` requires an authoritative answer independently of these hints.
+    fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
+        (None, None)
+    }
 }
 
 /// What a pair's host answered of the places one decision's draws asked
@@ -240,13 +247,9 @@ pub(super) struct GatesRead {
     decodes: Vec<(u32, bool)>,
 }
 
-/// The mask of the stream a pair's whole pass draws from behind a draw of
-/// the pair that its host's admission refused: the request's seed under
-/// it. The refused draw read the seed's own stream, and a whole pass that
-/// read the same values again would pick by the place that draw named:
-/// with several places refused, the places the host admits would not be
-/// picked alike. The mask is that pass's alone: the decision's trace keeps
-/// the request's seed. No other site derives that stream.
+/// A refused row or a lost rank can spend the values the whole pass
+/// would pick by. Reusing them biases the pick among the open places.
+/// Only that pass masks the seed. The trace keeps the request's seed.
 /// [`Draw`](crate::Draw) lists every stream a decision opens.
 const REFUSED_DRAW_STREAM: u64 = 0x6a09_e667_f3bc_c908;
 
@@ -982,6 +985,7 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
+            false,
             NoStep,
             room,
         );
@@ -1049,6 +1053,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
+            false,
             stepped,
             room,
         );
@@ -1102,7 +1107,8 @@ impl<'a> PairLists<'a> {
     /// The word is stated to the engine's scratch as a single request's
     /// is ([`Live::unread`]), for the prefill side's run: a pair's trace
     /// is that side's. The decode side's pick is joined under it and
-    /// names no best row of its own under any document.
+    /// names no best row of its own under any document. A request whose
+    /// controller passed it (`passed`, [`Made::passed`]) reads no verdict.
     ///
     /// The decode decided again is handed `held`, the target its pair
     /// holds, and `decided`, the pair's first decision where its caller
@@ -1121,7 +1127,7 @@ impl<'a> PairLists<'a> {
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word and its own room"
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
     )]
     fn decide_sides<'p, 'h, const TREES: bool>(
         &self,
@@ -1137,6 +1143,7 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
+        passed: bool,
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
@@ -1159,7 +1166,8 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let verdicts = engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let read = || engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let verdicts = (!passed).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
             .unread(unread);
@@ -1244,17 +1252,11 @@ impl<'a> PairLists<'a> {
             // with a session key ask nothing more: none pays the
             // question that would refuse it. A retry
             // names the workers it tried on any list, with ranks or
-            // without, and is decided whole. The admission is asked
-            // behind the word, which read the classes' own, and behind the
-            // engine's own question and the lists': of each place a draw
-            // names a record of, where that record is written, and of no
-            // other place. A pair no draw is asked of pays none of it, and
-            // a pair whose draws give up leaves for the whole pass, which
-            // stamps the rows asked from the answers and asks the host of
-            // every other place. The refusal is written on the prefill
-            // list's records, and the list's pairs behind it are told no at
-            // the word. A place no draw names is not asked: where the host
-            // would refuse it, the pair is the draws' all the same.
+            // without, and is decided whole. Ask for sets only after the
+            // engine and both lists allow a pick of two. A host call can
+            // change the availability the pass relies on at rest.
+            // If the draws give up after a gate refusal, the prefill list
+            // holds off further draws for the window above.
             //
             // The whole pass behind a refused draw reads the request's
             // facts with a seed of its own (`apart`): by the seed as it
@@ -1301,25 +1303,21 @@ impl<'a> PairLists<'a> {
                 } = &mut buffers.gates;
                 asked_prefills.clear();
                 asked_decodes.clear();
-                // A row a draw writes takes its host's answer of its place,
-                // asked there and once: the host is asked of the places the
-                // draws name and of no other. Where the draws give up, the
-                // whole pass below reads the answers kept here.
+                // Ask once per drawn place. A fallback reuses those answers
+                // and asks the host about the remaining places.
                 let mut prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
                     let asks = || admission.has_capacity(at);
                     row.has_capacity = GatesRead::once(asked_prefills, row.position, asks);
-                    row.has_capacity
                 };
                 let mut decode_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
                     let asks = || admission.has_room(at);
                     row.has_room = GatesRead::once(asked_decodes, row.position, asks);
-                    row.has_room
                 };
-                let drawn = PoolRecords::decide_pair_drawn(
+                let Err(fallback) = PoolRecords::decide_pair_drawn(
                     spec.engine(),
                     facts,
                     cx,
@@ -1330,11 +1328,10 @@ impl<'a> PairLists<'a> {
                             (decode_workers, &decode_live, &mut decode_stamp),
                         ),
                     ],
+                    || admission.refused_places(),
                     [prefills.taken(), decodes.taken()],
-                    &mut buffers.scratch,
-                    room,
-                );
-                if drawn {
+                    (&mut buffers.scratch, room),
+                ) else {
                     // The draws wrote the pair's decision into the room: as
                     // their value it was copied there once more. A draw
                     // that gave up leaves the room to the pass below, which
@@ -1346,7 +1343,7 @@ impl<'a> PairLists<'a> {
                     // row, as a side that reads none is shown.
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return;
-                }
+                };
                 if buffers.gates.asked() {
                     read = Some(&buffers.gates);
                     // The host's admission was asked of a place ahead of
@@ -1361,15 +1358,15 @@ impl<'a> PairLists<'a> {
                     });
                     decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
-                        // The copy of the facts is this road's alone: a
-                        // pair no drawn place of which is refused runs
-                        // none of it.
-                        apart = RequestFacts {
-                            seed: facts.seed ^ REFUSED_DRAW_STREAM,
-                            ..*facts
-                        };
-                        facts = &apart;
+                        prefill_records.refused_draw(&fallback, facts.now_micros);
                     }
+                }
+                if fallback.retried() {
+                    apart = RequestFacts {
+                        seed: facts.seed ^ REFUSED_DRAW_STREAM,
+                        ..*facts
+                    };
+                    facts = &apart;
                 }
             }
             // No call of the host stands between the word's read
@@ -2743,7 +2740,7 @@ pub(super) fn decide<'p>(
     let room = &mut decision;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        NoStep, room,
+        false, NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -2819,12 +2816,12 @@ pub(super) fn judge_first(
 /// side's shadow said beside it, and a decode decided again what its
 /// decode side's said, for the caller to count. A request declined for
 /// its wires has no shadow: no profile decided it. `unread` is the word
-/// of the decision's trace, and `room` is where the decision is written
-/// ([`PairLists::decide_sides`]).
+/// of the decision's trace, `passed` the controller's ([`Made::passed`]),
+/// and `room` where the decision is written ([`PairLists::decide_sides`]).
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word and its own room"
+    reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its controller's word and its own room"
 )]
 fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -2839,6 +2836,7 @@ fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
+    passed: bool,
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -2859,7 +2857,7 @@ fn decide_with<'p, 'h>(
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, stepped, room,
+            unread, passed, stepped, room,
         );
         return;
     }
@@ -2868,7 +2866,7 @@ fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        stepped, room,
+        passed, stepped, room,
     );
 }
 
@@ -3040,11 +3038,11 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// `unread` says that nobody reads the best rows of the decision's trace
 /// ([`PairLists::decide_sides`]): the engine's own call says it of a first
 /// decision it keeps behind a placement. `late` is the request as that
-/// call made it, for an admission's two roads alone: each reads off it
-/// whether the decision is its call's first ask, and the hold the ticket
-/// the pair's host hands back. The decision is handed the word and not
-/// the request: handed the request, it kept one register more through the
-/// placing call, 1 to 7 instructions a decision, counted with Callgrind.
+/// call made it. An admission's two roads read off it whether the decision
+/// is its call's first ask, and the hold the ticket the pair's host hands
+/// back. The decision is handed a word of it, whether its controller passed
+/// it ([`Made::passed`]): handed the request, it kept one register more
+/// through the placing call, 1 to 7 instructions a decision, counted with Callgrind.
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request and its answer's room"
@@ -3107,9 +3105,10 @@ pub(super) fn decided<'p, 'h>(
             }
         }
     };
+    let passed = late.is_some_and(Made::passed);
     decided_beside(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        shadowed, answer,
+        passed, shadowed, answer,
     );
 }
 
@@ -3244,21 +3243,10 @@ pub(super) fn decided_again<'p, 'h>(
     let shadowed = own.document.any_shadow;
     // The call's answer is built here, and answered as a value.
     let mut answer = unanswered();
+    let (held, into) = (Some(held), &mut answer);
     decided_beside(
-        own,
-        lists,
-        request,
-        Some(held),
-        loads,
-        now,
-        token_key,
-        hashed,
-        sends_to,
-        counted,
-        lends,
-        unread,
-        shadowed,
-        &mut answer,
+        own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
+        false, shadowed, into,
     );
     answer
 }
@@ -3272,7 +3260,7 @@ pub(super) fn decided_again<'p, 'h>(
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its shadows' word and its answer's room"
+    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its controller's word, its shadows' word and its answer's room"
 )]
 fn decided_beside<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -3287,6 +3275,7 @@ fn decided_beside<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     unread: bool,
+    passed: bool,
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -3307,7 +3296,7 @@ fn decided_beside<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        NoStep, into,
+        passed, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -3385,9 +3374,10 @@ fn decided_holding<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
+    let passed = late.is_some_and(Made::passed);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        NoStep, into,
+        passed, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -3460,9 +3450,10 @@ fn decided_sizing<'p, 'h>(
     );
     let first = (None, None);
     let into = &mut answer.decision;
+    let passed = late.is_some_and(Made::passed);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        stepped, into,
+        passed, stepped, into,
     );
     // A decision that reached no column was declined ahead of it.
     let facts = &request.facts;
@@ -3566,9 +3557,10 @@ fn decided_settling<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
+    let passed = late.is_some_and(Made::passed);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        NoStep, into,
+        passed, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);

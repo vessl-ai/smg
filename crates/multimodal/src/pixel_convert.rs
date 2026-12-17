@@ -113,6 +113,7 @@ pub(crate) fn write_f32(
 /// image for the one-pass writers (the patch layout and the normalization
 /// together): the vector formula where it reproduces the tables, the tables
 /// otherwise. `None` for the `uint8` wire, which has nothing to convert.
+#[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
         tables: Box<[[u16; 256]; 3]>,
@@ -291,6 +292,67 @@ impl WireWriter {
             return true;
         }
         false
+    }
+}
+
+/// The `bfloat16` words of a byte-to-value table written straight from
+/// interleaved pixels by the vector formula, for whole patches. It is made
+/// only where the formula gives the table's narrowed word for every byte of
+/// every channel, on x86-64 with AVX2, so what it writes is the tables'
+/// words; elsewhere none is made.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone)]
+pub(crate) struct PatchFormula {
+    formula: Bf16Formula,
+    /// Each channel's word for a padding cell, the word of byte 0.
+    pad: [[u8; 2]; 3],
+}
+
+/// See the x86-64 form: no target but x86-64 makes one.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone, Debug)]
+pub(crate) enum PatchFormula {}
+
+#[cfg(target_arch = "x86_64")]
+impl std::fmt::Debug for PatchFormula {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PatchFormula").finish_non_exhaustive()
+    }
+}
+
+impl PatchFormula {
+    /// The formula of `norm`, if it reproduces `table` narrowed to
+    /// `bfloat16` for all 768 bytes. A check of every entry: made once, where
+    /// the table is made.
+    pub(crate) fn of_table(table: &[[f32; 256]; 3], norm: &PixelNorm) -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tables = table.map(|channel| channel.map(f32_to_bf16_bits));
+            let formula = Bf16Formula::reproducing(norm, &tables)?;
+            let pad = [0, 1, 2].map(|channel: usize| tables[channel][0].to_le_bytes());
+            Some(Self { formula, pad })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (table, norm);
+            None
+        }
+    }
+
+    /// Writes `rgb`'s patches of `layout` into `dst`, two bytes a cell.
+    pub(crate) fn write(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout.cells().and_then(|cells| cells.checked_mul(2))
+        );
+        #[cfg(target_arch = "x86_64")]
+        self.formula.write_patches(dst, rgb, layout, self.pad);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, rgb, layout);
+            match *self {}
+        }
     }
 }
 
@@ -623,6 +685,7 @@ mod formula {
     /// `bfloat16` half-up on the bit pattern: cheaper than a division and
     /// than round-to-nearest-even, and exactly the table's value whenever
     /// [`Self::reproducing`] says so, which is the only time it runs.
+    #[derive(Debug, Clone)]
     pub(crate) struct Bf16Formula {
         scale: f32,
         offset: [f32; 3],
@@ -704,6 +767,7 @@ mod formula {
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
+    #[derive(Debug)]
     pub(crate) struct F32Formula {
         scale: f32,
         offset: [f32; 3],
