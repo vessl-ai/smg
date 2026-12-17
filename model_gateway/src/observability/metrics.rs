@@ -964,7 +964,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_session_admission_hold_forced_total",
-        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: reached the hold limit, then let through from the forced FIFO under the forced cap, or at once past it with its body still being read; request_timeout: waited the request timeout, let through past the forced cap; buffer_full: the parked bodies reached their budget)"
+        "Conversation-level admission: held requests let through before their rank allowed, by reason (hold_limit: reached the hold limit, then let through from the forced FIFO under the forced cap, or at once with its body still being read, taking a place under the cap even when it is full; request_timeout: waited the request timeout, let through past the forced cap; buffer_full: the parked bodies reached their budget)"
     );
     describe_histogram!(
         "smg_session_admission_queue_wait_duration_seconds",

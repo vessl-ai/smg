@@ -100,7 +100,8 @@ pub(crate) struct Counters {
     /// Held requests let through from the forced FIFO, which they entered
     /// at the hold limit (with a queued request that turns into a hold past
     /// it), under the forced cap; and held requests let through at once at
-    /// the hold limit with their body still being read, over the cap.
+    /// the hold limit with their body still being read, taking a place under
+    /// the cap even when it is full.
     pub hold_forced: u64,
     /// Held requests let through past the forced cap because their request
     /// timeout passed while they waited (a hold is never a refusal).
