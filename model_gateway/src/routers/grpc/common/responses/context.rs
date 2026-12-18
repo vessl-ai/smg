@@ -1,6 +1,6 @@
 //! Shared context for /v1/responses endpoint handlers
 //!
-//! This context is used by both regular and harmony response implementations.
+//! This context is used by the Responses implementation of the regular pipeline.
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use crate::routers::{
 
 /// Context for /v1/responses endpoint
 ///
-/// Used by both regular and harmony implementations.
+/// Used by the regular implementation.
 /// All fields are Arc/shared references, so cloning this context is cheap.
 #[derive(Clone)]
 pub(crate) struct ResponsesContext {
@@ -42,7 +42,9 @@ pub(crate) struct ResponsesContext {
 
     pub mcp_format_registry: FormatRegistry,
 
-    /// Storage hook request context extracted from HTTP headers by middleware.
+    /// This request's storage-hook context (the middleware's header-derived
+    /// task-local), derived by the route in the request task; `None` in the
+    /// contexts the router stores at start-up, outside any request.
     pub request_context: Option<StorageRequestContext>,
 
     /// The background responses in flight (shared by every context of the

@@ -23,6 +23,7 @@ use crate::{
     codec::{decode_msgpack, dtype::ModelDtype, encode_msgpack, OpaqueValue},
     protocol::{
         handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage},
+        sglang::request::{ENCODER_DISPATCH_ERROR_REQ_TAG, ENCODER_DISPATCH_ERROR_WIRE_FIELDS},
         vllm::{
             output::{EngineCoreOutputs, UtilityCallOutput, UtilityOutput},
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
@@ -74,11 +75,13 @@ impl IpcNamespace {
 /// A default post-init ready response for mock engines.
 pub fn default_ready_response() -> EngineCoreReadyResponse {
     EngineCoreReadyResponse {
+        sglang_managed: None,
         max_model_len: 1024 * 1024,
         num_gpu_blocks: 0,
         block_size: 16,
         dp_stats_address: None,
         dtype: ModelDtype::Float32,
+        multimodal_encoder_dtype: None,
         vllm_version: "test-vllm-version".to_string(),
         world_size: 1,
         data_parallel_size: 1,
@@ -105,6 +108,25 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         spatial_merge_size: None,
         image_token_id: None,
         video_token_id: None,
+        vision_patch_size: None,
+        vision_downsample_ratio: None,
+    }
+}
+
+/// [`default_ready_response`] as an SGLang plugin reports it: with its release
+/// and the encode dispatch's failure notice among its declared structs.
+pub fn sglang_ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: "sglang-0.5.21".to_string(),
+        // The plugin of 0.5.20 and later declares the encode dispatch's
+        // failure notice; the scheduler is then sent media to encode.
+        positional_layouts: std::collections::BTreeMap::from([(
+            ENCODER_DISPATCH_ERROR_REQ_TAG.to_string(),
+            ENCODER_DISPATCH_ERROR_WIRE_FIELDS
+                .map(str::to_string)
+                .to_vec(),
+        )]),
+        ..default_ready_response()
     }
 }
 
@@ -324,7 +346,8 @@ pub async fn wait_for_endpoint(endpoint: &str) -> Result<()> {
 pub struct MockEngineHandshake {
     handshake: DealerSocket,
     identity: PeerIdentity,
-    init: HandshakeInitMessage,
+    /// The INIT message the frontend sent in response to HELLO.
+    pub init: HandshakeInitMessage,
 }
 
 /// Dial a frontend-owned handshake endpoint and complete HELLO → INIT,

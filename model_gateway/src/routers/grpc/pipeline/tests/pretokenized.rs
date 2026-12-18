@@ -138,7 +138,7 @@ impl Bed {
         .await;
         let worker_registry = Arc::new(WorkerRegistry::new());
         register_worker_with_labels(&worker_registry, port, WorkerType::Regular, labels);
-        let deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
             None,
@@ -243,6 +243,13 @@ fn json_body(body: &bytes::Bytes) -> Value {
         .unwrap_or_else(|e| panic!("json body: {e}: {}", String::from_utf8_lossy(body)))
 }
 
+/// The request was answered 200, or the body says why not.
+#[track_caller]
+fn answered_ok(status: http::StatusCode, body: &bytes::Bytes) {
+    let body = String::from_utf8_lossy(body);
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+}
+
 /// The `data:` payloads of an SSE body that ends with `[DONE]`.
 fn sse_events(body: &bytes::Bytes) -> Vec<Value> {
     let body = String::from_utf8_lossy(body);
@@ -263,12 +270,7 @@ async fn ids_reach_the_worker_as_sent_without_an_encode() {
 
     let (status, body) = bed.generate(ids_request(false)).await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     let body = json_body(&body);
     assert!(body.is_object(), "one prompt answers as one object: {body}");
     assert_eq!(
@@ -304,12 +306,7 @@ async fn a_text_request_on_the_same_path_encodes_once() {
         }))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     let body = json_body(&body);
     assert_eq!(
         bed.tokenizer.encodes(),
@@ -332,7 +329,7 @@ async fn a_streamed_ids_request_reports_the_ids_count_on_every_event() {
 
     let (status, body) = bed.generate(ids_request(true)).await;
 
-    assert_eq!(status, http::StatusCode::OK);
+    answered_ok(status, &body);
     let events = sse_events(&body);
     assert!(!events.is_empty(), "{}", String::from_utf8_lossy(&body));
     for event in &events {
@@ -422,6 +419,58 @@ async fn an_id_past_the_vocabulary_is_refused_before_any_worker_call() {
     assert_eq!(bed.tokenizer.encodes(), 0);
 }
 
+/// A stop token id is judged by the bound of the prompt's ids, on the generate and the
+/// completions request alike: one the model does not know is refused before any worker call,
+/// naming the id and the bound.
+#[tokio::test]
+async fn a_stop_token_id_past_the_vocabulary_is_refused_before_any_worker_call() {
+    let unknown = VOCAB as u32 + 500;
+    let generate = Bed::new(Endpoint::Chat).await;
+    let completion = Bed::new(Endpoint::Completion).await;
+
+    let answers = [
+        (
+            &generate,
+            generate
+                .generate(json!({
+                    "model": MODEL,
+                    "input_ids": [1, 2, 3],
+                    "sampling_params": {"max_new_tokens": 8, "stop_token_ids": [7, unknown]},
+                    "stream": false,
+                }))
+                .await,
+        ),
+        (
+            &completion,
+            completion
+                .complete(json!({
+                    "model": MODEL,
+                    "prompt": [1, 2, 3],
+                    "max_tokens": 8,
+                    "stop_token_ids": [7, unknown],
+                    "stream": false,
+                }))
+                .await,
+        ),
+    ];
+
+    for (bed, (status, body)) in answers {
+        let body = json_body(&body);
+        assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "stop_token_ids_invalid_id", "{body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("'{unknown}' is not a token of this model")),
+            "the refusal names the id: {body}"
+        );
+        assert!(
+            message.contains(&format!("holds {VOCAB} tokens")),
+            "the refusal names the vocabulary: {body}"
+        );
+        assert!(bed.seen_ids().is_empty(), "no worker is spoken to");
+    }
+}
+
 /// The engine's embedding table is padded past the tokenizer's last id and the engine samples
 /// over the padded logits, so an id from that gap is one the model itself can emit: when a
 /// worker reports its table size, such an id passes as it would on the engine.
@@ -440,12 +489,7 @@ async fn an_id_inside_the_reported_embedding_table_reaches_the_worker() {
         }))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     assert_eq!(
         bed.seen_ids(),
         vec![ids],
@@ -492,12 +536,7 @@ async fn an_added_token_above_the_vocabulary_reaches_the_worker() {
         }))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     assert_eq!(
         bed.seen_ids(),
         vec![ids],
@@ -514,12 +553,7 @@ async fn a_completion_token_prompt_reaches_the_worker_as_sent_without_an_encode(
         .complete(json!({"model": MODEL, "prompt": IDS, "max_tokens": 4}))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     let body = json_body(&body);
     assert_eq!(body["object"], "text_completion", "{body}");
     assert_eq!(
@@ -554,12 +588,7 @@ async fn a_completion_text_prompt_on_the_same_path_encodes_once() {
         .complete(json!({"model": MODEL, "prompt": "Hello world", "max_tokens": 4}))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     let body = json_body(&body);
     assert_eq!(
         bed.tokenizer.encodes(),
@@ -579,12 +608,7 @@ async fn a_batch_of_completion_token_prompts_is_one_engine_request_per_prompt() 
         .complete(json!({"model": MODEL, "prompt": [IDS, HELLO_WORLD], "max_tokens": 4}))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     let body = json_body(&body);
     // The batch's requests are dispatched together; the stub records them as they land.
     let mut seen = bed.seen_ids();
@@ -625,12 +649,7 @@ async fn an_echoed_completion_token_prompt_opens_with_its_decode() {
         .complete(json!({"model": MODEL, "prompt": HELLO_WORLD, "max_tokens": 4, "echo": true}))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     let body = json_body(&body);
     assert_eq!(
         body["choices"][0]["text"], "Hello worldParis",
@@ -659,7 +678,7 @@ async fn a_streamed_completion_token_prompt_reports_the_ids_count_in_its_usage()
         }))
         .await;
 
-    assert_eq!(status, http::StatusCode::OK);
+    answered_ok(status, &body);
     let events = sse_events(&body);
     assert!(!events.is_empty(), "{}", String::from_utf8_lossy(&body));
     let text: String = events
@@ -734,12 +753,7 @@ async fn an_added_token_above_the_vocabulary_reaches_the_worker_on_the_completio
         .complete(json!({"model": MODEL, "prompt": ids, "max_tokens": 4}))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     assert_eq!(
         bed.seen_ids(),
         vec![ids],
@@ -758,12 +772,7 @@ async fn a_completion_id_inside_the_reported_embedding_table_reaches_the_worker(
         .complete(json!({"model": MODEL, "prompt": ids, "max_tokens": 4}))
         .await;
 
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    answered_ok(status, &body);
     assert_eq!(
         bed.seen_ids(),
         vec![ids],

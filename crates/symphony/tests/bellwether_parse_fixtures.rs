@@ -72,9 +72,11 @@
 //! empty reasoning string for an answer without a thought is read as the reference's absent one;
 //! a case it reads differently fails the run, whatever the reference says of it, unless the case
 //! is listed in [`KNOWN_DIFFERENCES`] (a marker inside text, which each reader reads its own way:
-//! the library's reading of it is reported, not held against the parser), and a request the
-//! library refused is counted. Each set's summary line is followed by one per library that
-//! witnessed a case of it.
+//! the library's reading of it is reported, not held against the parser) or its wrong reading of
+//! the case is recorded in [`LIBRARY_DEFECTS`] (bellwether's `waivers/library_defects.toml`:
+//! reported beside the parser's reading, never held against it, and failing the run once the
+//! library reads the case as the parser does again), and a request the library refused is
+//! counted. Each set's summary line is followed by one per library that witnessed a case of it.
 //!
 //! A fourth test corrupts the recorded outputs: three seeded corruptions of every sampled case of
 //! every recorded model (a span deleted or doubled, one of the table's own markers or a cut one
@@ -117,8 +119,10 @@ use serde::Deserialize;
 use symphony::{
     adapt,
     formats::{for_model, groups, table_for, Table},
-    CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Input, ParseError,
-    Parser, Text, TokenSpan,
+    grammar::Options,
+    shape::CallLayout,
+    Bound, CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Grammar,
+    Input, ParseError, Parser, Text, TokenSpan,
 };
 
 const FIXTURES_ENV: &str = "BELLWETHER_FIXTURES";
@@ -170,6 +174,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("qwen3-0.6b", GenerationPrompt::ModelWritesTheThought),
     ("qwen3-235b-a22b", GenerationPrompt::ModelWritesTheThought),
     ("qwen3-30b-a3b", GenerationPrompt::ModelWritesTheThought),
+    (
+        "qwen3-nemotron-235b-a22b-genrm",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
     // The 2507 line, Qwen3-Next and Qwen3-VL split into instruct, with no thought, and thinking,
     // whose template always opens the thought in the prompt.
     ("qwen3-4b-instruct-2507", GenerationPrompt::Plain),
@@ -187,6 +195,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
         "qwen3-235b-a22b-thinking-2507",
         GenerationPrompt::AlwaysOpensTheThought,
     ),
+    ("pacore-8b", GenerationPrompt::AlwaysOpensTheThought),
     ("qwen3-next-80b-a3b-instruct", GenerationPrompt::Plain),
     (
         "qwen3-next-80b-a3b-thinking",
@@ -195,6 +204,17 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("qwen3-vl-2b-instruct", GenerationPrompt::Plain),
     ("qwen3-vl-4b-instruct", GenerationPrompt::Plain),
     ("qwen3-vl-8b-instruct", GenerationPrompt::Plain),
+    // The AesCode pair are Qwen3-VL-8B-Instruct checkpoints by their `also` names; bellwether records
+    // them as members of the Visual-ERM group, whose sets replay through that table.
+    ("aescode-8b", GenerationPrompt::Plain),
+    ("aescode-32b", GenerationPrompt::Plain),
+    // Visual-ERM is that group's bellwether primary (the AesCode pair carries its files): its sets replay
+    // under their own slug too.
+    ("visual-erm", GenerationPrompt::Plain),
+    // WeVisOne-VL-4B and -2B write the Qwen3-VL template over a tokenizer of their own (one group, the
+    // 4B its primary): JSON calls, no thought; bellwether records each checkpoint's own sets.
+    ("wevisone-vl-4b", GenerationPrompt::Plain),
+    ("wevisone-vl-2b", GenerationPrompt::Plain),
     ("qwen3-vl-30b-a3b-instruct", GenerationPrompt::Plain),
     ("qwen3-vl-32b-instruct", GenerationPrompt::Plain),
     ("qwen3-vl-235b-a22b-instruct", GenerationPrompt::Plain),
@@ -249,6 +269,9 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("qwen3.5-2b", GenerationPrompt::OpensTheThoughtWhenAsked),
     ("qwen3.5-4b", GenerationPrompt::OpensTheThought),
     ("qwen3.5-9b", GenerationPrompt::OpensTheThought),
+    // UserRepGen-4B is a member of the Qwen3.5-9B group: its group's sets replay through the table
+    // its `also` name resolves to.
+    ("userrepgen-4b", GenerationPrompt::OpensTheThought),
     ("qwen3.5-27b", GenerationPrompt::OpensTheThought),
     ("qwen3.5-35b-a3b", GenerationPrompt::OpensTheThought),
     ("qwen3.5-122b-a10b", GenerationPrompt::OpensTheThought),
@@ -266,6 +289,107 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // an older template without a thought; the recorded outputs follow the former.
     ("qwen-agentworld-35b-a3b", GenerationPrompt::OpensTheThought),
     ("qwen-drive-1.0-4b", GenerationPrompt::OpensTheThought),
+    // Ripple-65B-Preview writes Qwen3's JSON calls under ChatML, and its generation prompt ends at
+    // the turn opener under every thinking kwarg: the model writes its own `<think>` or not.
+    ("ripple-65b-preview", GenerationPrompt::ModelDecides),
+    // Ornith-1.5-122B writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
+    // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
+    ("ornith-1.5-122b", GenerationPrompt::OpensTheThought),
+    // ZAYA1 writes Qwen 3.5's tagged calls between call markers of its own under ChatML, with the
+    // thought opened in the prompt (`<think>\n`).
+    ("zaya1-74b-preview", GenerationPrompt::OpensTheThought),
+    ("zaya1-8b", GenerationPrompt::OpensTheThought),
+    // MemT-1.0-Nano writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
+    // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
+    ("memt-1.0-nano", GenerationPrompt::OpensTheThought),
+    // Sage-A1.5 writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
+    // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
+    ("sage-a1.5", GenerationPrompt::OpensTheThought),
+    // Naive-N0.5-Flash writes MiMo's tagged calls under ChatML (the value between the tags
+    // directly, nothing after the close); its prompt ends bare (the model writes its own thought),
+    // and thinking off closes it in the prompt as `<think></think>`.
+    ("naive-n0.5-flash", GenerationPrompt::ModelWritesTheThought),
+    // flint writes GLM's keyed calls with nothing between the tags under a bare marker frame; its
+    // prompt ends bare at `<|assistant|>` under every kwarg (the model writes the thought or not).
+    ("flint", GenerationPrompt::ModelDecides),
+    // GLM5.3-Flash-E192-DGX-Spark writes GLM's keyed calls with nothing between the tags; its
+    // prompt opens the thought under every kwarg (an effort line, no thinking switch).
+    (
+        "glm5.3-flash-e192-dgx-spark",
+        GenerationPrompt::AlwaysOpensTheThought,
+    ),
+    // Kolibri-1 writes Qwen 3's JSON calls under ChatML; its prompt ends bare (the model writes its
+    // own thought); thinking off closes it in the prompt as the empty `<think>` block.
+    ("kolibri-1", GenerationPrompt::ModelWritesTheThought),
+    // Spark-X2.6 writes GLM's keyed calls with nothing between the tags under a DeepSeek-style
+    // frame; the prompt opens the thought after `<|Bot|>` (`<think>`, no newline), or writes a
+    // bare `</think>` there when the request turns thinking off.
+    ("spark-x2.6-4b", GenerationPrompt::OpensTheThought),
+    // MiniMax-M3.1-Flash ships a template of its own in M3's spelling (the thought closed with
+    // `</mm:think>`, an XML tree of arguments); the generation prompt adds nothing.
+    ("minimax-m3.1-flash", GenerationPrompt::ModelDecides),
+    // A quantized Qwen 3.8 27B with a template of its own: Qwen 3.5's tagged calls under ChatML,
+    // the thought opened in the prompt (`<think>\n`), closed as an empty block under thinking off.
+    (
+        "qwen3.8-27b-w4a16-autoround-rtx3090",
+        GenerationPrompt::OpensTheThought,
+    ),
+    // OvisOCR3 writes Qwen 3.5's tagged calls under ChatML with a template of its own: the thought
+    // opened in the prompt only when the request turns thinking on, closed as an empty block otherwise.
+    ("ovisocr3", GenerationPrompt::OpensTheThoughtWhenAsked),
+    // SilentVision-52M writes content alone under ChatML (its template has no tool syntax and no
+    // thinking switch); the generation prompt is the assistant header and nothing more.
+    ("silentvision-52m", GenerationPrompt::Plain),
+    // Mage-VL-Cowork writes Qwen3's JSON calls under ChatML with Qwen 3.5's thinking switch: the
+    // thought opened in the prompt (`<think>\n`) and closed there when the request turns thinking
+    // off.
+    ("mage-vl-cowork", GenerationPrompt::OpensTheThought),
+    // Flora-Rewarder and Flora-Captioner are Qwen3.5-27B fine-tunes with templates of their own.
+    // The Rewarder writes Qwen 3.5's tagged calls and opens the thought only when the request asks
+    // for it (closed otherwise, by default too); the Captioner's template declares no tools and
+    // never opens or renders a thought: content alone, read with the plain table.
+    ("flora-rewarder", GenerationPrompt::OpensTheThoughtWhenAsked),
+    ("flora-captioner", GenerationPrompt::Plain),
+    // MiniMax-H3-Image-PE is a Qwen3.8-27B fine-tune (the hub's base-model tag) that ships the
+    // base's chat template byte for byte: ChatML, Qwen 3.5's tagged calls, and the thought opened
+    // in the prompt (closed there when the request turns thinking off).
+    ("minimax-h3-image-pe", GenerationPrompt::OpensTheThought),
+    // MiniCPM-V 4.7 (the 35B-A3B on a Qwen 3.5 mixture-of-experts text stack, the 1B on the dense
+    // one, each with its own tokenizer) ships one chat template for both: ChatML, Qwen 3.5's tagged
+    // calls, and the thought opened in the prompt only when the request asks for it (closed there
+    // otherwise, by default too, as Qwen3.5-2B's).
+    (
+        "minicpm-v-4.7-1b",
+        GenerationPrompt::OpensTheThoughtWhenAsked,
+    ),
+    (
+        "minicpm-v-4.7-35b-a3b",
+        GenerationPrompt::OpensTheThoughtWhenAsked,
+    ),
+    // MiniCPM-OCR-1.0 (its own OCR stack) and MiniCPM-OCR-Jev (a Qwen 3.5 stack) each ship a chat
+    // template and a tokenizer of their own with the MiniCPM-V-4.7 prompt shapes: ChatML, Qwen 3.5's
+    // tagged calls, and the thought opened in the prompt only when the request asks for it.
+    (
+        "minicpm-ocr-1.0",
+        GenerationPrompt::OpensTheThoughtWhenAsked,
+    ),
+    (
+        "minicpm-ocr-jev",
+        GenerationPrompt::OpensTheThoughtWhenAsked,
+    ),
+    // The LightOnOCR-3 line: the 4B and the 0.8B (a Qwen 3.5 stack) write the MiniCPM-OCR prompt
+    // shapes under templates of their own (the 0.8B's is MiniCPM-OCR-Jev's byte for byte): ChatML,
+    // Qwen 3.5's tagged calls, the thought opened in the prompt only when the request asks for it;
+    // the 1B (a Mistral 3 stack under ChatML markers) renders no tool section and no thought.
+    (
+        "lightonocr-3-4b",
+        GenerationPrompt::OpensTheThoughtWhenAsked,
+    ),
+    (
+        "lightonocr-3-0.8b",
+        GenerationPrompt::OpensTheThoughtWhenAsked,
+    ),
+    ("lightonocr-3-1b", GenerationPrompt::Plain),
     // DeepSeek V4.1 writes DSML and opens the thought in the prompt (`<think>`, no newline).
     ("deepseek-v4.1-flash", GenerationPrompt::OpensTheThought),
     // DeepSeek V4 writes the DSML spelling before V4.1's and opens the thought in the prompt as
@@ -344,11 +468,41 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("webworld-32b", GenerationPrompt::ModelWritesTheThought),
     ("webworld-14b", GenerationPrompt::ModelWritesTheThought),
     ("k-exaone-236b-a23b", GenerationPrompt::OpensTheThought),
+    // Youtu-Parsing-Omni writes Qwen3's thinking switch under turn headers of its own
+    // (`<|begin_of_text|>assistant\n`, the group's opener) and declares no tools; bellwether
+    // recorded one content case of it (the rest refused), and a thought the model writes is
+    // reasoning, as the switch says.
+    (
+        "youtu-parsing-omni",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
     ("hermes-4-14b", GenerationPrompt::Plain),
     ("granite-4.1-3b", GenerationPrompt::Plain),
+    ("granite-switch-4.1-8b", GenerationPrompt::Plain),
+    ("granite-4.1-3b-llmon-preview", GenerationPrompt::Plain),
     ("ai21-jamba2-3b", GenerationPrompt::Plain),
     ("step-3.5-flash", GenerationPrompt::AlwaysOpensTheThought),
+    // Step-5-Preview writes ChatML after a DeepSeek-style beginning-of-sentence marker, the tools
+    // with Qwen 3.5's tagged call format, and `<think>` whatever the request says.
+    ("step-5-preview", GenerationPrompt::AlwaysOpensTheThought),
     ("nanbeige4.2-3b", GenerationPrompt::OpensTheThought),
+    ("nanbeige4.3-33b", GenerationPrompt::OpensTheThought),
+    // Arete-27B (a Qwen 3.5 stack) writes Qwen 3.5's prompt shapes with a reasoning-effort sentence
+    // in the system turn.
+    ("arete-27b", GenerationPrompt::OpensTheThought),
+    // LBS-27B writes Qwen 3.5's prompt shapes with a reasoning-effort sentence in the system turn
+    // (Arete-27B's template, the same bytes); SingVL_S1_4B and ZoomGain-9B write
+    // Qwen 3.5's own.
+    ("lbs-27b", GenerationPrompt::OpensTheThought),
+    ("singvl-s1-4b", GenerationPrompt::OpensTheThought),
+    ("zoomgain-9b", GenerationPrompt::OpensTheThought),
+    // ZwZ2 writes Qwen 3.5's shapes under a template of its own: a default system turn that asks
+    // for the reasoning and an `<answer>` block, and the thought opened only when the request
+    // turns thinking on (closed in the prompt otherwise, as Qwen3.5-2B's); bellwether's reference
+    // refused the thought-bearing probes, so each slug's common set holds eleven of the sixteen
+    // cases and its turns set eight of the twelve.
+    ("zwz2-27b", GenerationPrompt::OpensTheThoughtWhenAsked),
+    ("zwz2-9b", GenerationPrompt::OpensTheThoughtWhenAsked),
     // MiMo writes Qwen 3.5's tags with the value between them directly, and its own `<think>`.
     ("mimo-v2.5", GenerationPrompt::ModelWritesTheThought),
     // The V2.6 line writes the same tags with no newline between them; the generation prompt
@@ -374,8 +528,26 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     // Keyed arguments, each family under its own markers; the prompt opens the thought, Hy4's
     // whatever the request says.
+    ("hy4", GenerationPrompt::AlwaysOpensTheThought),
+    ("hy4-flash", GenerationPrompt::AlwaysOpensTheThought),
     ("hy4-preview", GenerationPrompt::AlwaysOpensTheThought),
+    // Hy V3 (Hy-Memory) writes Hy4's grammar under the plain markers, with K2-Horizon's newlines
+    // and `<tool_sep>` after the name; its prompt closes the thought unless the request's
+    // `reasoning_effort` asks for one.
+    (
+        "hy-memory-30b-a3b",
+        GenerationPrompt::OpensTheThoughtByEffort,
+    ),
+    // LongCat writes GLM 4.5 and 4.6's keyed spelling under `longcat_`-prefixed tags, each call
+    // bare after the content; its template writes the thinking switch into the user turn
+    // (`/think_on` under `enable_thinking`, `/think_off` otherwise, the default) and opens the
+    // thought in the prompt only when it is on (`<longcat_think>` alone), closing an empty one
+    // otherwise (the tail's newlines are not read, its markers are); bellwether's reference
+    // refused the thought-bearing probes, so the common set holds eleven of the sixteen cases
+    // and the turns set eight of the twelve.
+    ("longcat-2.5", GenerationPrompt::OpensTheThoughtWhenAsked),
     ("ling-3.0-flash", GenerationPrompt::OpensTheThought),
+    ("ling-3.1-flash", GenerationPrompt::OpensTheThought),
     // GLM writes Ling's syntax with nothing between the tags; its prompt opens the thought
     // whatever the request says (the template has no thinking switch).
     ("glm-5.3-flash", GenerationPrompt::AlwaysOpensTheThought),
@@ -390,16 +562,85 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // assistant turn without a thinking field, so bellwether records five of its sixteen common
     // cases, the reasoning ones and the thinking-on call.
     ("k2-horizon-36b", GenerationPrompt::AlwaysOpensTheThought),
+    // The Jais 3 line (two groups: the dense checkpoints under the 32B, the MoVA one on its own
+    // tokenizer) writes K2-Horizon's shape on a template of its own: the thought opened by the
+    // prompt whatever `enable_thinking` says (`reasoning_effort` picks the tag, `<ifm|think>` by
+    // default, as K2-Horizon's), the calls in the block; its render set lacks every case
+    // with an assistant turn in the history but the one carrying reasoning content, and each
+    // parse set holds the thinking-on call, the reasoning cases and three turn shapes.
+    ("jais-3-32b-fp8", GenerationPrompt::AlwaysOpensTheThought),
+    (
+        "jais-3-mova-36b-a4b-fp8",
+        GenerationPrompt::AlwaysOpensTheThought,
+    ),
     ("iquest-q1", GenerationPrompt::OpensTheThought),
     // Content and nothing else: templates without a thought or a call syntax, whose parse sets
     // hold content alone.
     ("tinyllama-1.1b-chat-v1.0", GenerationPrompt::Plain),
     ("phi-4-mini-instruct", GenerationPrompt::Plain),
     ("phi-4-multimodal-instruct", GenerationPrompt::Plain),
+    // MiDashengLM-spatial writes a Qwen2.5-Omni-shaped template that renders neither the tools nor
+    // a thought, so the model is never told a call syntax: content alone (bellwether's reference
+    // refused every call and reasoning probe, leaving three common cases and two turn shapes).
+    ("midashenglm-spatial", GenerationPrompt::Plain),
+    // Checkpoints whose template writes neither a call nor a thought: every reference bellwether
+    // recorded for them is content alone, and the plain table reads it as it stands.
+    ("audio-flamingo-3-hf", GenerationPrompt::Plain),
+    ("bar-2x7b-base", GenerationPrompt::Plain),
+    ("bitcpm-cann-3b-unquantized", GenerationPrompt::Plain),
+    ("minicpm4-8b-marlin-vllm", GenerationPrompt::Plain),
+    (
+        "minicpm4-8b-eagle-frspec-qat-cpmcu",
+        GenerationPrompt::Plain,
+    ),
+    ("caprl-internvl3.5-8b", GenerationPrompt::Plain),
+    ("internvl3-5-8b-hf", GenerationPrompt::Plain),
+    ("cogalign-llava-ov-0-5b", GenerationPrompt::Plain),
+    (
+        "deep-ignorance-unfiltered-instruct-test",
+        GenerationPrompt::Plain,
+    ),
+    ("dogr", GenerationPrompt::Plain),
+    ("dots.mocr", GenerationPrompt::Plain),
+    ("dots.ocr.base", GenerationPrompt::Plain),
     // Python calls: Olmo 3 has no thought; LFM2.5's template adds nothing to the turn opener in
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
     ("lfm2.5-1.2b-instruct", GenerationPrompt::ModelDecides),
+    // LFM2.5-VL-450M's template writes no thought marker and a string argument between double
+    // quotes as it is, no escape: the `lfm2.5_quoted` table reads its calls.
+    ("lfm2.5-vl-450m", GenerationPrompt::Plain),
+    ("lfm2.5-vl-450m-extract", GenerationPrompt::Plain),
+    // The base and small checkpoints write a string argument between single quotes as it is:
+    // the `lfm2.5_single_quoted` table reads their calls.
+    ("lfm2.5-2.6b-base", GenerationPrompt::Plain),
+    ("lfm2.5-230m-base", GenerationPrompt::Plain),
+    ("lfm2.5-8b-a1b-base", GenerationPrompt::Plain),
+    ("lfm2.5-230m", GenerationPrompt::ModelDecides),
+    ("lfm2.5-8b-a1b", GenerationPrompt::ModelDecides),
+    // LFM2.5-24B-A2B's template opens the thought in the prompt whatever the request says (`<think>`
+    // after the assistant header, no newline, in both thinking settings of its render set).
+    ("lfm2.5-24b-a2b", GenerationPrompt::AlwaysOpensTheThought),
+    // The LFM2 line and LFM2.5's base, Japanese and vision checkpoints: their templates end the
+    // generation prompt at the assistant header and write no thought marker; LFM2.5's table
+    // reads the Python calls the four with a tool template write.
+    ("lfm2-1.2b", GenerationPrompt::Plain),
+    ("lfm2-1.2b-rag", GenerationPrompt::Plain),
+    ("lfm2-2.6b", GenerationPrompt::Plain),
+    ("lfm2-2.6b-exp", GenerationPrompt::Plain),
+    ("lfm2-2.6b-longevity", GenerationPrompt::Plain),
+    ("lfm2-350m-extract", GenerationPrompt::Plain),
+    ("lfm2-350m-math", GenerationPrompt::Plain),
+    ("lfm2-350m-pii-extract-jp", GenerationPrompt::Plain),
+    ("lfm2-8b-a1b", GenerationPrompt::Plain),
+    ("lfm2-vl-1.6b", GenerationPrompt::Plain),
+    ("lfm2-vl-3b", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-base", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-jp", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-jp-202606", GenerationPrompt::Plain),
+    ("lfm2.5-350m-base", GenerationPrompt::Plain),
+    ("lfm2.5-vl-1.6b", GenerationPrompt::Plain),
+    ("lfm2.5-vl-1.6b-extract", GenerationPrompt::Plain),
     // Llama 4's list stands bare in the turn after the content, every value between double
     // quotes; the template has no thought and ends the generation prompt with the opener and two
     // newlines, which the shared tail does not write and the replay does not need.
@@ -410,6 +651,14 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     // A bare JSON list of calls, or content; no thought.
     ("llama-xlam-2-8b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-1b-fc-r", GenerationPrompt::Plain),
+    // Command: the prompt ends at the turn opener and the model writes each part's markers itself;
+    // Command R v01's template has none of them, and its answer stands bare.
+    (
+        "command-a-reasoning-08-2025",
+        GenerationPrompt::ModelDecides,
+    ),
+    ("c4ai-command-r-v01", GenerationPrompt::Plain),
     // The Mistral list behind `[TOOL_CALLS]`; Mistral Small 3's template renders no tool call,
     // so its recorded sets hold content alone, and no thought.
     ("mistral-small-24b-instruct-2501", GenerationPrompt::Plain),
@@ -425,9 +674,19 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // request says (a system message carries the reasoning effort); the model writes the thought
     // or not, and its markers are its own.
     ("inkling", GenerationPrompt::ModelDecides),
+    // Inkling 2: the template writes no turn opener (the model writes `<|message_model|>` itself),
+    // so the output starts between the messages; the replay feeds the last message's close alone.
+    ("inkling-2-small", GenerationPrompt::ModelOpensTheTurn),
     // MiniCPM5: the model writes its own `<think>`, as Qwen3 does; thinking off closes it in the
     // prompt.
     ("minicpm5-2b", GenerationPrompt::ModelWritesTheThought),
+    // MiniCPM5-1B and its Base and SFT checkpoints: the prompt shapes of MiniCPM5-2B.
+    ("minicpm5-1b", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-base", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-sft", GenerationPrompt::ModelWritesTheThought),
+    // colgrep-agent-2B (a MiniCPM5-2B fine-tune) writes the MiniCPM5-2B base template: the same
+    // prompt shapes, the model writing its own `<think>`.
+    ("colgrep-agent-2b", GenerationPrompt::ModelWritesTheThought),
     // dots3: the model writes its own `<think>`, as Qwen3 does; thinking off closes it in the
     // prompt.
     ("dots3-note-prev", GenerationPrompt::ModelWritesTheThought),
@@ -437,6 +696,16 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // Gemma 4: the prompt is the turn's opener alone, whatever the request says (the template opens
     // the thought channel only after a tool response); the model writes `<|channel>thought` or not.
     ("gemma-4-e4b-it", GenerationPrompt::ModelDecides),
+    // OTel-2.0-LLM-31B-IT (a Gemma 4 stack) writes Gemma 4's template with a comment block added at
+    // the generation prompt and nothing else: the prompt is the turn's opener alone; the model
+    // writes `<|channel>thought` or not.
+    ("otel-2.0-llm-31b-it", GenerationPrompt::ModelDecides),
+    // Nemotron 3.5 Bolt-E4B writes a Nemotron-modified Gemma 4 template: the prompt is the turn's opener
+    // alone, and a request that turns thinking on puts `<|think|>` in a system turn instead.
+    (
+        "nvidia-nemotron-3.5-bolt-e4b-bf16",
+        GenerationPrompt::ModelDecides,
+    ),
     // Qwen3's JSON calls under other templates (bellwether main 5bcd7b0b0): each as its own
     // template writes the thought.
     ("agentcpm-explore", GenerationPrompt::ModelWritesTheThought),
@@ -503,14 +772,46 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
         "nvidia-nemotron-labs-3-puzzle-75b-a9b-bf16",
         GenerationPrompt::OpensTheThought,
     ),
+    // The Nemotron 3.5 Super-VL and Bolt-74B, Dory and NLD-Uni templates and the Sports-Basketball
+    // template (Nemotron 3 Nano Omni) write the Lightning prompt (`<think>\n` opened,
+    // `<think></think>` when the request turns thinking off) with their own additions elsewhere in
+    // the turn (a media macro, an effort or budget suffix on the user turn, an assistant turn's
+    // content parts written as a Python list repr).
+    (
+        "nvidia-nemotron-3.5-super-vl-120b-a12b-bf16",
+        GenerationPrompt::OpensTheThought,
+    ),
+    (
+        "nvidia-nemotron-3.5-bolt-74b-a9b-bf16",
+        GenerationPrompt::OpensTheThought,
+    ),
+    (
+        "nvidia-nemotron-labs-dory1.0-4b-bf16",
+        GenerationPrompt::OpensTheThought,
+    ),
+    ("nld-uni", GenerationPrompt::OpensTheThought),
+    (
+        "nvidia-nemotronlabs-ai-for-media-sports-basketball",
+        GenerationPrompt::OpensTheThought,
+    ),
+    // The LFM3 line (LFM3-1.7B, LFM3-VL-2B, d1-2B) writes Qwen 3.5's tagged calls under ChatML and opens
+    // the thought in the prompt (`<think>`, no newline), closed at once (`<think></think>`) when the
+    // request turns thinking off; LFM3-Omni-2B's template opens it only when the request asks.
+    ("lfm3-1.7b", GenerationPrompt::OpensTheThought),
+    ("lfm3-vl-2b", GenerationPrompt::OpensTheThought),
+    ("d1-2b", GenerationPrompt::OpensTheThought),
+    ("lfm3-omni-2b", GenerationPrompt::OpensTheThoughtWhenAsked),
     // GLM 4.5's keyed spelling (a newline after the name, each key and each value); the model
     // writes its own `<think>`, closed in the prompt when thinking is off.
     ("glm-4.5v", GenerationPrompt::ModelWritesTheThought),
+    ("glyph", GenerationPrompt::ModelWritesTheThought),
     ("glm-4.6v", GenerationPrompt::ModelWritesTheThought),
     ("glm-4.6v-flash", GenerationPrompt::ModelWritesTheThought),
     // GLM's compact keyed spelling; the prompt opens the thought, or closes it when the request
-    // turns thinking off; GLM-5.3 opens it whatever the request says.
+    // turns thinking off; GLM-5.3 opens it whatever the request says. Atria-Dawn writes the
+    // preview's template.
     ("atria-dawn-preview", GenerationPrompt::OpensTheThought),
+    ("atria-dawn", GenerationPrompt::OpensTheThought),
     ("glm-4.7", GenerationPrompt::OpensTheThought),
     ("glm-4.7-flash", GenerationPrompt::OpensTheThought),
     ("glm-5", GenerationPrompt::OpensTheThought),
@@ -538,6 +839,9 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("ministral-3-8b-instruct-2512-bf16", GenerationPrompt::Plain),
     ("mistral-medium-3.5-128b", GenerationPrompt::ModelDecides),
     ("mistral-small-4-119b-2603", GenerationPrompt::ModelDecides),
+    // Mistral Large 4's template ends at `[/INST]` whatever the request says (reasoning_effort rides in
+    // its `[MODEL_SETTINGS]` block); the model writes `[THINK]` itself or not.
+    ("mistral-large-4-1t-a52b", GenerationPrompt::ModelDecides),
     // Llama Nemotron: one JSON list of calls between `<TOOLCALL>` and `</TOOLCALL>`. The Super
     // template has a thought the model writes itself (`/no_think` in the system prompt closes it
     // in the prompt; the request's switch changes nothing); the Nano and DLER templates have none.
@@ -587,6 +891,17 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     ("caller", GenerationPrompt::Plain),
     ("caprl-3b", GenerationPrompt::Plain),
+    ("zerogui-osworld-7b", GenerationPrompt::Plain),
+    ("videochat-r1-7b-caption", GenerationPrompt::Plain),
+    ("ui-venus-navi-72b", GenerationPrompt::Plain),
+    ("ui-venus-ground-72b", GenerationPrompt::Plain),
+    ("ui-tars-2b-sft", GenerationPrompt::Plain),
+    ("thyme-rl", GenerationPrompt::Plain),
+    ("scalecua-32b", GenerationPrompt::Plain),
+    ("olmocr-2-7b-1025", GenerationPrompt::Plain),
+    ("jedi-7b-1080p", GenerationPrompt::Plain),
+    ("evisrag-7b", GenerationPrompt::Plain),
+    ("cosmos-reason1-7b", GenerationPrompt::Plain),
     ("caprl-eval-3b", GenerationPrompt::Plain),
     ("cogalign-internvl2-5-mpo-4b", GenerationPrompt::Plain),
     ("crispers-7b-v1", GenerationPrompt::Plain),
@@ -638,6 +953,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // FunctionGemma: Gemma's calls between `<start_function_call>` and `<end_function_call>`,
     // `<escape>` around a string and `None` for a null; the template has no thought.
     ("functiongemma-270m-it", GenerationPrompt::Plain),
+    ("beam-1.0-501b-a23b", GenerationPrompt::ModelDecides),
 ];
 
 /// What the replay knows about a table beyond the registry: the spelling of its thought's
@@ -662,10 +978,13 @@ impl Recorded for Table {
             Self::MinimaxM3 => ("<mm:think>", "</mm:think>"),
             Self::KimiK3 => ("<|open|>think<|sep|>", "<|close|>think<|sep|>"),
             Self::MuseSpark => (" to=self<|message|>", "<|eom|>"),
-            Self::Inkling => ("<|content_thinking|>", "<|end_message|>"),
+            Self::Inkling | Self::Inkling2 => ("<|content_thinking|>", "<|end_message|>"),
             Self::Gemma4 => ("<|channel>thought\n", "<channel|>"),
             Self::K2Horizon => ("<ifm|think>", "</ifm|think>"),
+            Self::LongCat => ("<longcat_think>", "</longcat_think>"),
+            Self::Command => ("<|START_THINKING|>", "<|END_THINKING|>"),
             Self::MistralV13 => ("[THINK]", "[/THINK]"),
+            Self::Beam => ("<|channel|>analysis<|message|>", "<|end|>"),
             _ => ("<think>", "</think>"),
         }
     }
@@ -675,17 +994,20 @@ impl Recorded for Table {
     /// separators=(",", ":"))` does: a case whose arguments differ from the reference's only so,
     /// equal as values, is counted as respelled, not as a difference.
     fn respells_arguments(self) -> bool {
-        matches!(self, Self::Inkling | Self::Gemma4 | Self::FunctionGemma)
+        matches!(
+            self,
+            Self::Inkling | Self::Inkling2 | Self::Gemma4 | Self::FunctionGemma
+        )
     }
 
-    /// Whether the table's template writes every value between double quotes without escaping
-    /// a quote inside it (Llama 4's `"%s"`): what the template wrote for a string argument that
-    /// holds a `"` does not say where the value ends, so the parser reads it back only when the
-    /// quotes inside pair up with nothing between a pair that would end or reopen the value, and
-    /// a case that differs and whose reference holds one is counted apart from the differences
-    /// (`docs/tables.md`).
+    /// Whether the table's template writes a string between double quotes without escaping a
+    /// quote inside it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): what the
+    /// template wrote for a string argument that holds a `"` does not say where the value ends,
+    /// so the parser reads it back only when the quotes inside pair up with nothing between a
+    /// pair that would end or reopen the value, and a case that differs and whose reference holds
+    /// one is counted apart from the differences (`docs/tables.md`).
     fn quotes_values(self) -> bool {
-        matches!(self, Self::Llama4)
+        matches!(self, Self::Llama4 | Self::Lfm2_5Quoted)
     }
 
     /// Whether the table's list of calls stands bare after the content, so that the table reads
@@ -702,12 +1024,12 @@ impl Recorded for Table {
     /// call's tags.
     fn known_differences(self, slug: &str, prompt: GenerationPrompt) -> Vec<KnownDifference> {
         let list = match self {
-            Self::Qwen3 | Self::Qwen2_5 => KNOWN_DIFFERENCES,
-            Self::Qwen3Tagged | Self::Qwen3TaggedDirect => KNOWN_TAGGED_DIFFERENCES,
+            Self::Qwen3 | Self::Qwen2_5 | Self::Ripple => KNOWN_DIFFERENCES,
+            Self::Qwen3Tagged | Self::Qwen3TaggedDirect | Self::Step5 => KNOWN_TAGGED_DIFFERENCES,
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
-            // Inkling, Gemma 4 and the plain table read neither of the probes' Qwen markers:
-            // `</think>` stays reasoning text and the fenced `<tool_call>` block stays content,
-            // as the reference says.
+            // Inkling, Gemma 4, LongCat, gpt-oss, Ergo, Beam and the plain table read neither of the
+            // probes' Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>`
+            // block stays content, as the reference says.
             Self::SeedOss
             | Self::Hy4
             | Self::Olmo3
@@ -718,28 +1040,42 @@ impl Recorded for Table {
             | Self::MuseSpark
             | Self::K2Horizon
             | Self::Inkling
+            | Self::Inkling2
             | Self::Gemma4
             | Self::FunctionGemma
+            | Self::Command
             | Self::Mistral
             | Self::MistralV13
+            | Self::LongCat
+            | Self::GptOss
+            | Self::Ergo
+            | Self::Beam
+            | Self::Sarashina
             | Self::Plain => &[],
             // Ling and GLM read `<tool_call>` and `</think>`, so their two probes are the
-            // tagged ones' (no call comes of the fence); IQuest, the DSML tables, Kimi K2, LFM2.5,
-            // MiniMax M2, MiniCPM5, dots3 and Llama Nemotron read `</think>` but not
+            // tagged ones' (no call comes of the fence); IQuest, Hy V3 (whose `<tool_call>` opens a
+            // call inside its block alone), the DSML tables, Kimi K2, LFM2.5,
+            // MiniMax M2, Step 3, MiniCPM5, dots3, Llama Nemotron and Zaya read `</think>` but not
             // `<tool_call>`.
             Self::Ling | Self::Glm | Self::Glm4 => KNOWN_TAGGED_DIFFERENCES,
             Self::IQuest
+            | Self::HyV3
             | Self::DeepSeekV3_2
             | Self::DeepSeekV3
             | Self::DeepSeekV3_1
             | Self::DeepSeekV4
             | Self::DeepSeekV4_1
             | Self::KimiK2
+            | Self::Kimi
             | Self::Lfm2_5
+            | Self::Lfm2_5Quoted
+            | Self::Lfm2_5SingleQuoted
             | Self::MinimaxM2
+            | Self::Steptml
             | Self::MiniCpm5
             | Self::Dots3
-            | Self::LlamaNemotron => KNOWN_REASONING_PROBE,
+            | Self::LlamaNemotron
+            | Self::Zaya => KNOWN_REASONING_PROBE,
             Self::MinimaxM3 => KNOWN_M3_DIFFERENCES,
         };
         // A template that writes no thought for the probe's request leaves the reasoning out, so
@@ -770,9 +1106,11 @@ impl Recorded for Table {
                 | Self::Qwen3TaggedDirect
                 | Self::SeedOss
                 | Self::Hy4
+                | Self::HyV3
                 | Self::Ling
                 | Self::IQuest
                 | Self::Glm
+                | Self::LongCat
         ) {
             allowed.push(Allowance::DeclaredTypeConflict);
         }
@@ -822,6 +1160,11 @@ enum GenerationPrompt {
     /// otherwise `<think>\n\n</think>\n\n`, and the output starts in content. The reverse of
     /// [`Self::OpensTheThought`]'s default, so a request without the switch gets no thought.
     OpensTheThoughtWhenAsked,
+    /// Hy V3 (Hy-Memory): `<think>` (the thought opened, no newline) when the request's
+    /// `reasoning_effort` is `low` or `high`, so the output starts inside the thought; otherwise
+    /// (`no_think`, the template's default) `<think></think>`, and the output starts in content.
+    /// `enable_thinking` moves nothing in this template.
+    OpensTheThoughtByEffort,
     /// Qwen3: nothing, and the model writes its own `<think>`; thinking off closes it in the
     /// prompt as above.
     ModelWritesTheThought,
@@ -838,6 +1181,11 @@ enum GenerationPrompt {
     /// so the output starts inside the thought; otherwise (the default) its closer alone, which
     /// closes a thought never opened and leaves the output in content.
     MarkerAlone,
+    /// Inkling 2: the template writes no turn opener at all (the model writes `<|message_model|>`
+    /// itself, whatever the request says), so the generation prompt ends with the last message's
+    /// close and the output starts between the messages, where the table's unopened row starts
+    /// it (`Format::unopened_turn_starts_in`). The replay feeds that close alone, and no opener.
+    ModelOpensTheTurn,
 }
 
 impl GenerationPrompt {
@@ -848,13 +1196,20 @@ impl GenerationPrompt {
     /// that starts a turn the prompt opens no turn for in a state of its own (DeepSeek V4: inside
     /// the thought) reads a tail with no opener as such a turn, whatever the tail closed, so the
     /// opener is what tells the closed thought of a thinking-off request from an unopened turn;
-    /// a table without a turn opener gets the tail alone, as before.
+    /// a table without a turn opener gets the tail alone, as before, as does a template that
+    /// writes none (`Self::ModelOpensTheTurn`: the tail is the last message's close, and the
+    /// turn starts unopened).
     fn text(self, fixture: &Fixture, format: &Format, table: Table) -> String {
         self.text_for(&fixture.request, format, table)
     }
 
     fn text_for(self, request: &Request, format: &Format, table: Table) -> String {
-        let mut text = format.turn_opener().unwrap_or_default().to_string();
+        // A template that writes no turn opener feeds none: the tail alone leaves the turn
+        // unopened, as the prompt does.
+        let mut text = match self {
+            Self::ModelOpensTheTurn => String::new(),
+            _ => format.turn_opener().unwrap_or_default().to_string(),
+        };
         text.push_str(&self.tail_for(request, table));
         text
     }
@@ -866,6 +1221,8 @@ impl GenerationPrompt {
         let opened = format!("{open}\n");
         let closed = format!("{open}\n\n{close}\n\n");
         match (self, request.thinking_off()) {
+            // The close of the last message, the user's, which the model's messages end with too.
+            (Self::ModelOpensTheTurn, _) => close.to_string(),
             (Self::Plain | Self::ModelDecides, _) | (Self::ModelWritesTheThought, false) => {
                 String::new()
             }
@@ -877,6 +1234,10 @@ impl GenerationPrompt {
             }
             (Self::OpensTheThoughtOrClosesIt, _) => opened,
             (Self::OpensTheThoughtOrTheAnswer, false) => opened,
+            (Self::OpensTheThoughtByEffort, _) if request.effort_asks_for_a_thought() => {
+                open.to_string()
+            }
+            (Self::OpensTheThoughtByEffort, _) => format!("{open}{close}"),
             (Self::OpensTheThoughtWhenAsked, _) if request.thinking_on() => opened,
             (Self::OpensTheThoughtWhenAsked, _) => closed,
             (Self::MarkerAlone, _) if request.thinking_on() => open.to_string(),
@@ -890,7 +1251,10 @@ impl GenerationPrompt {
     fn writes_no_thought_unasked(self) -> bool {
         matches!(
             self,
-            Self::Plain | Self::OpensTheThoughtWhenAsked | Self::MarkerAlone
+            Self::Plain
+                | Self::OpensTheThoughtWhenAsked
+                | Self::OpensTheThoughtByEffort
+                | Self::MarkerAlone
         )
     }
 }
@@ -919,7 +1283,15 @@ const MEASURED_OPENERS: &[(&str, &str)] = &[
         "granite-4.1-3b",
         "<|start_of_role|>assistant<|end_of_role|>",
     ),
+    (
+        "granite-switch-4.1-8b",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    // The template writes two characters it draws anew at every render before the role
+    // header's close mark, so the replay starts at that mark, the last text every render shares.
+    ("granite-4.1-3b-llmon-preview", "<|close|>"),
     ("laguna-xs.2", "<assistant>"),
+    ("spark-x2.6-4b", "<｜start▁of▁sentence｜><|Bot|>"),
     ("a.x-3.1-light", "<|im_start|><|assistant|>"),
     ("a.x-4.0", "<|im_start|><|assistant|>"),
     ("a.x-4.0-light", "<|im_start|><|assistant|>"),
@@ -968,15 +1340,19 @@ const MEASURED_OPENERS: &[(&str, &str)] = &[
         "llama-3.3-nemotron-70b-reward-principle",
         "<|start_header_id|>assistant<|end_header_id|>",
     ),
+    ("youtu-parsing-omni", "<|begin_of_text|>assistant\n"),
 ];
 
 /// What a recorded model's own chat template writes after the thought's close before a call,
 /// where it is not its table's, measured against the rendered prompts (bellwether's
 /// `render/common.jsonl`, `tools-call-arguments-object`): the NVIDIA Nemotron 3 groups and Step
 /// 3.5 Flash write `</think>\n<tool_call>` where the Qwen 3.5 template behind their table writes
-/// two newlines.
+/// two newlines; the Nemotron 3.5 Super-VL and Bolt-74B, Dory, NLD-Uni and Sports-Basketball
+/// templates write the same one newline, and the LFM3 and d1 templates write the call right after
+/// the close.
 /// The registry's groups carry it as the group's `after`; the test after the next reads the
-/// rendered prompts themselves where the tree holds them.
+/// rendered prompts themselves where the tree holds them (the recorded thinking-on call where the
+/// rendered call turn carries no thought, as d1-2B's does not).
 const MEASURED_AFTER: &[(&str, &str)] = &[
     ("cosmos3-edge", "\n"),
     ("cosmos3-edge-policy-droid", "\n"),
@@ -988,7 +1364,16 @@ const MEASURED_AFTER: &[(&str, &str)] = &[
     ("nvidia-nemotron-3.5-lightning-30b-a3b-bf16", "\n"),
     ("nvidia-nemotron-labs-3-elastic-30b-a3b-bf16", "\n"),
     ("nvidia-nemotron-labs-3-puzzle-75b-a9b-bf16", "\n"),
+    ("nvidia-nemotron-3.5-super-vl-120b-a12b-bf16", "\n"),
+    ("nvidia-nemotron-3.5-bolt-74b-a9b-bf16", "\n"),
+    ("nvidia-nemotron-labs-dory1.0-4b-bf16", "\n"),
+    ("nld-uni", "\n"),
+    ("nvidia-nemotronlabs-ai-for-media-sports-basketball", "\n"),
     ("step-3.5-flash", "\n"),
+    ("lfm3-1.7b", ""),
+    ("lfm3-vl-2b", ""),
+    ("lfm3-omni-2b", ""),
+    ("d1-2b", ""),
 ];
 
 #[test]
@@ -1024,13 +1409,16 @@ fn every_measured_opener_and_text_after_the_close_is_the_registrys() {
 
 /// The text after the thought's close before a call, read from each recorded model's rendered
 /// `tools-call-arguments-object` (`render/common.jsonl`, the reference's `text`: the assistant
-/// turn that made the call),
+/// turn that made the call), or from its recorded `call-single-thinking-on` (`parse/common.jsonl`,
+/// the reference's `text`: the same oracle's rendering of the assistant turn that made the call)
+/// where the rendered call turn carries no thought,
 /// is the registry's for it: the table's layout, or the group's own `after`. Skipped where the
 /// tree is not given; a model the tree has not recorded, a table without a thought layout or a
 /// close, dots3, whose template writes the call's own lead before every block, and a turn whose
 /// template wrote text of the message there, are not read; a tree under which nothing is read
 /// fails, and so does a measured group ([`MEASURED_AFTER`]) the tree records but this test cannot
-/// read.
+/// read. Muse Spark's text after the close is the next message's opener, read as the rest's
+/// prefix; every other table's is the layout whitespace before the call's first tag.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -1066,30 +1454,90 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
         if format.name() == "dots3" {
             continue;
         }
-        let Some(sets) = sets_of(&root, slug, "render").unwrap_or_else(|e| panic!("{e}")) else {
+        let (render, parse) = (
+            sets_of(&root, slug, "render").unwrap_or_else(|e| panic!("{e}")),
+            sets_of(&root, slug, "parse").unwrap_or_else(|e| panic!("{e}")),
+        );
+        if render.is_none() && parse.is_none() {
             continue;
-        };
-        let Ok(text) = fs::read_to_string(sets.dir.join("common.jsonl")) else {
-            continue;
-        };
-        let Some(rendered) = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|case| {
-                case["id"]
-                    .as_str()
-                    .is_some_and(|id| id.ends_with("/render/tools-call-arguments-object"))
+        }
+        // The rendered call turn, else the recorded thinking-on call: a template that writes no
+        // thought into the history's call turn shows its text after the close there alone.
+        let sources = [
+            (
+                "the rendered call turn",
+                render,
+                "/render/tools-call-arguments-object",
+            ),
+            (
+                "the recorded thinking-on call",
+                parse,
+                "/parse/call-single-thinking-on",
+            ),
+        ];
+        let texts: Vec<(&str, String)> = sources
+            .into_iter()
+            .filter_map(|(source, sets, suffix)| Some((source, sets?, suffix)))
+            .filter_map(|(source, sets, suffix)| {
+                let text = fs::read_to_string(sets.dir.join("common.jsonl")).ok()?;
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|case| case["id"].as_str().is_some_and(|id| id.ends_with(suffix)))
+                    .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))
+                    .map(|text| (source, text))
             })
-            .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))
-        else {
-            unread("no rendered tools-call-arguments-object with a reference text".to_string());
+            .collect();
+        if texts.is_empty() {
+            unread(
+                "no rendered tools-call-arguments-object nor recorded call-single-thinking-on \
+                 with a reference text"
+                    .to_string(),
+            );
             continue;
-        };
-        let Some(at) = rendered.find(close) else {
-            unread(format!("no {close:?} in the rendered call turn"));
+        }
+        // A close counts only when a call follows it: a template whose history call turn writes
+        // no thought (d1-Omni-2B's `<|im_start|>assistant\n<tool_call>`) leaves the generation
+        // prompt's own closed thought as the text's only close, with nothing after it, and that
+        // says nothing about the call; the next source is read instead. The first close decides:
+        // every later close's rest is a suffix of the first one's, so a tag after a later close
+        // is a tag after the first.
+        // A close that stands before the thought's opener ends an earlier message, not the
+        // thought (Beam's `<|end|>` closes the system's and the developer's messages too): there
+        // the close is read behind the opener.
+        let opener = Table::named(format.name()).map_or("<think>", |table| table.think_markers().0);
+        let Some((source, rendered, at)) = texts.iter().find_map(|(source, text)| {
+            let from = text
+                .find(opener)
+                .filter(|&open| text.find(close).is_some_and(|first| first < open))
+                .unwrap_or(0);
+            text[from..]
+                .find(close)
+                .map(|at| from + at)
+                .filter(|at| text[at + close.len()..].contains('<'))
+                .map(|at| (*source, text, at))
+        }) else {
+            unread(format!(
+                "no {close:?} followed by a call in the rendered call turn or the recorded \
+                 thinking-on call"
+            ));
             continue;
         };
         let rest = &rendered[at + close.len()..];
+        let after = &*thought.after;
+        // A table whose text after the close is the next message's opener (Muse Spark's
+        // `<|start|>assistant`) is read as the rest's prefix; every other table's is the layout
+        // whitespace before the call's first tag.
+        if after.starts_with('<') {
+            if !rest.starts_with(after) {
+                wrong.push(format!(
+                    "{slug} ({}): the template writes {:?} after {close:?} before the call in {source}, the registry {after:?}",
+                    format.name(),
+                    rest.get(..after.len()).unwrap_or(rest)
+                ));
+            }
+            read.push(*slug);
+            continue;
+        }
         let between = &rest[..rest.find('<').unwrap_or(rest.len())];
         // A turn whose template wrote text of the message between the close and the call (a
         // `None` for a content the request left out) says nothing about the layout.
@@ -1099,26 +1547,290 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
             ));
             continue;
         }
-        if between != &*thought.after {
+        if between != after {
             wrong.push(format!(
-                "{slug} ({}): the template writes {between:?} after {close:?} before the call, the registry {:?}",
-                format.name(),
-                &*thought.after
+                "{slug} ({}): the template writes {between:?} after {close:?} before the call in {source}, the registry {after:?}",
+                format.name()
             ));
         }
         read.push(*slug);
     }
     eprintln!(
-        "{} recorded models' rendered call turns read: {}",
+        "{} recorded models' text after the close read: {}",
         read.len(),
         read.join(", ")
     );
     assert!(
         !read.is_empty(),
-        "no rendered call turn read under {}: is it the fixtures/ directory?",
+        "no text after the close read under {}: is it the fixtures/ directory?",
         root.display()
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The tags a call of the Qwen3 table and of its tagged form stands between, one pair a call.
+const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
+
+/// The texts a call of `format` stands between where every call has a tag of its own, as the
+/// table's tag writes them: the text that opens a call in free text, and the table's terminal
+/// that tag ends with. None for a table whose tag does not open in free text or ends with no
+/// terminal of the table (a call the end of its arguments closes), and for one whose tag is
+/// written from its layout: such a call begins with its lead, which holds the call's name, so
+/// what stands between two of them is no fixed text.
+fn call_tags(format: &Format) -> Option<(String, String)> {
+    if format
+        .layout()
+        .is_some_and(|layout| layout.call != CallLayout::default())
+    {
+        return None;
+    }
+    let tool: Tool = serde_json::from_value(serde_json::json!({
+        "type": "function",
+        "function": {"name": "f"},
+    }))
+    .ok()?;
+    let mut tag = format.grammar_for(&[tool], Options::default())?;
+    // The tags stand last, behind what the table writes before them.
+    while let Grammar::Sequence(parts) = tag {
+        tag = parts.into_iter().next_back()?;
+    }
+    let Grammar::TriggeredTags { triggers, tags, .. } = tag else {
+        return None;
+    };
+    let end = match &tags.first()?.end {
+        Bound::Text(text) => text,
+        Bound::Texts(texts) => texts.first()?,
+    };
+    let close = format
+        .terminal_texts()
+        .filter(|terminal| !terminal.is_empty() && end.ends_with(terminal))
+        .max_by_key(|terminal| terminal.len())?;
+    Some((triggers.into_iter().next()?, close.to_string()))
+}
+
+/// The text between two calls of one turn, read from each recorded model's recorded
+/// `calls-parallel-two` (`parse/common.jsonl`, the reference's `text`: the oracle's rendering of
+/// the assistant turn that made the two calls), or from its rendered
+/// `tools-history-parallel-calls` (`render/common.jsonl`, the reference's `text`: the prompt whose
+/// history holds such a turn) where the tree holds no such recorded turn, is one the tag of a
+/// required turn takes there: the registry's for the model (the layout's text between calls),
+/// that text twice, or nothing, since the tag takes that text after a call once or twice or
+/// leaves it out. The models of every table whose layout says such a text and whose calls each
+/// stand in a tag of their own ([`call_tags`]) are read, the groups with a template of their own
+/// ([`MEASURED_AFTER`]) among them; a turn whose calls stand in one block holds no two such tags
+/// and is not read. Skipped where the tree is not given; a model the tree has not
+/// recorded and a table whose layout says no text between calls are not read; a tree under which
+/// nothing is read fails, and so does a measured group the tree records but this test cannot
+/// read.
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "the skip notice and the count are test diagnostic output"
+)]
+fn every_recorded_models_text_between_two_calls_is_one_its_tag_takes() {
+    let Some(root) = std::env::var_os(FIXTURES_ENV).map(PathBuf::from) else {
+        eprintln!(
+            "skipping: {FIXTURES_ENV} is not set; \
+             point it at the fixtures/ directory of a bellwether checkout"
+        );
+        return;
+    };
+    let (mut read, mut none, mut twice, mut wrong) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (slug, _) in MODELS {
+        let model = model_of(slug);
+        let format = for_model(&model).unwrap_or_else(|| panic!("{slug}: not in the registry"));
+        let Some(expected) = format
+            .layout()
+            .and_then(|layout| layout.between_calls.as_deref())
+        else {
+            continue;
+        };
+        let Some((open, close)) = call_tags(&format) else {
+            continue;
+        };
+        let (open, close) = (open.as_str(), close.as_str());
+        // The recorded turn first: it holds the calls alone, where a rendered prompt shows the
+        // tags in its template's instructions too.
+        let sets = [
+            ("parse", "/parse/calls-parallel-two"),
+            ("render", "/render/tools-history-parallel-calls"),
+        ]
+        .map(|(kind, suffix)| {
+            let sets = sets_of(&root, slug, kind).unwrap_or_else(|e| panic!("{e}"));
+            (sets, suffix)
+        });
+        if sets.iter().all(|(sets, _)| sets.is_none()) {
+            continue;
+        }
+        let [recorded, rendered] = sets.map(|(sets, suffix)| {
+            let text = fs::read_to_string(sets?.dir.join("common.jsonl")).ok()?;
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|case| case["id"].as_str().is_some_and(|id| id.ends_with(suffix)))
+                .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))
+        });
+        let between = between_two_calls_of(recorded.as_deref(), rendered.as_deref(), open, close);
+        let Some((source, between)) = between else {
+            // A measured group the tree records must be read: a rendering that cannot be read
+            // as this test reads it would leave its text unchecked without a word.
+            if MEASURED_AFTER.iter().any(|(measured, _)| measured == slug) {
+                wrong.push(format!(
+                    "{slug}: no two calls between {open:?} and {close:?} in the recorded \
+                     calls-parallel-two nor in the rendered tools-history-parallel-calls"
+                ));
+            }
+            continue;
+        };
+        if between.is_empty() {
+            none.push(*slug);
+        } else if between == expected.repeat(2) {
+            twice.push(*slug);
+        } else if between != expected {
+            wrong.push(format!(
+                "{slug} ({}): the template writes {:?} between two calls in {source}, the registry {expected:?}",
+                format.name(),
+                between.chars().take(80).collect::<String>()
+            ));
+        }
+        read.push(*slug);
+    }
+    eprintln!(
+        "{} recorded models' text between two calls read: {}; {} of them write nothing there: {}; \
+         {} write the registry's text twice: {}",
+        read.len(),
+        read.join(", "),
+        none.len(),
+        none.join(", "),
+        twice.len(),
+        twice.join(", ")
+    );
+    assert!(
+        !read.is_empty(),
+        "no text between two calls read under {}: is it the fixtures/ directory?",
+        root.display()
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The text between the last two calls of `text`, each call between the tags `open` and `close`:
+/// what stands between the last call's opening tag and the close before it. None when `text`
+/// holds no two such calls.
+fn between_the_last_two_calls<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let second = text.rfind(open)?;
+    let first = text[..second].rfind(close)?;
+    // The close ends a call of its own: an opening tag stands before it.
+    text[..first]
+        .contains(open)
+        .then(|| &text[first + close.len()..second])
+}
+
+/// The text between two calls of a model and where it stands: in its recorded turn where the
+/// tree holds one, in its rendered history where the tree holds none. A recorded turn that holds
+/// no two calls has them in one block and is not read in the prompt instead: a prompt whose
+/// instructions show the block's tags would give what stands from their close to the turn's
+/// block as a text between two calls.
+fn between_two_calls_of<'a>(
+    recorded: Option<&'a str>,
+    rendered: Option<&'a str>,
+    open: &str,
+    close: &str,
+) -> Option<(&'static str, &'a str)> {
+    let (source, text) = recorded
+        .map(|text| ("the recorded two calls", text))
+        .or_else(|| rendered.map(|text| ("the rendered history of two calls", text)))?;
+    Some((source, between_the_last_two_calls(text, open, close)?))
+}
+
+#[test]
+fn a_recorded_turn_of_one_block_is_not_read_in_the_prompt_instead() {
+    // The tags of a table whose calls stand in one block are the block's: its recorded turn
+    // holds one pair of them, and its prompt shows them in the template's instructions too.
+    let (open, close) = ("<calls>", "</calls>");
+    let recorded = "<calls>\n<call>a</call>\n<call>b</call>\n</calls>";
+    let rendered = format!("Print <calls> first and </calls> last.<user>hi<assistant>{recorded}");
+    assert_eq!(
+        between_the_last_two_calls(&rendered, open, close),
+        Some(" last.<user>hi<assistant>"),
+        "the prompt alone reads as two calls"
+    );
+    assert_eq!(
+        between_two_calls_of(Some(recorded), Some(&rendered), open, close),
+        None
+    );
+    // Where the tree holds no recorded turn the rendered history is the one read, and the
+    // recorded turn where it holds both.
+    let (open, close) = CALL_TAGS;
+    let recorded = "<tool_call>a</tool_call>\n<tool_call>b</tool_call>";
+    let rendered = format!("<assistant>{recorded}<user>hi<assistant>");
+    assert_eq!(
+        between_two_calls_of(None, Some(&rendered), open, close),
+        Some(("the rendered history of two calls", "\n"))
+    );
+    assert_eq!(
+        between_two_calls_of(Some(recorded), Some(&rendered), open, close),
+        Some(("the recorded two calls", "\n"))
+    );
+    assert_eq!(between_two_calls_of(None, None, open, close), None);
+}
+
+#[test]
+fn the_text_between_two_calls_is_read_between_the_last_calls_tags() {
+    let (open, close) = CALL_TAGS;
+    // The tags a table's calls are read by are its own: these two for the Qwen3 tables.
+    for table in [Table::Qwen3, Table::Qwen3Tagged] {
+        assert_eq!(
+            call_tags(&table.format()),
+            Some((open.to_string(), close.to_string())),
+            "{}",
+            table.name()
+        );
+    }
+    // A table whose tag is written from its layout has no such pair, whatever text it says.
+    for table in [Table::MuseSpark, Table::KimiK2] {
+        assert_eq!(call_tags(&table.format()), None, "{}", table.name());
+    }
+    // Every other table whose layout says that text and whose calls each stand in a tag built
+    // from its markers has its pair, so the fixture case reads its models and skips none of them
+    // without a word; the calls of `mistral_v13` alone end with no terminal of the table.
+    for table in Table::ALL {
+        let format = table.format();
+        let says = format.layout().is_some_and(|layout| {
+            layout.between_calls.is_some() && layout.call == CallLayout::default()
+        });
+        if says && !matches!(table, Table::MistralV13) {
+            assert!(call_tags(&format).is_some(), "{}", table.name());
+        }
+    }
+    let between = |text| between_the_last_two_calls(text, open, close);
+    assert_eq!(
+        between("<tool_call>\n{\"name\": \"a\"}\n</tool_call>\n<tool_call>\n{\"name\": \"b\"}\n</tool_call>"),
+        Some("\n")
+    );
+    assert_eq!(
+        between("<tool_call>\n{\"name\": \"a\"}\n</tool_call><tool_call>\n{\"name\": \"b\"}\n</tool_call>"),
+        Some(""),
+        "a template that writes nothing between two calls"
+    );
+    // A prompt shows the tags in its instructions before the history: the last two calls count.
+    assert_eq!(
+        between(
+            "within <tool_call></tool_call> XML tags:\n<tool_call>\n{}\n</tool_call><|im_end|>\n\
+             <|im_start|>assistant\n<tool_call>\n{\"name\": \"a\"}\n</tool_call>\n\n<tool_call>\n\
+             {\"name\": \"b\"}\n</tool_call><|im_end|>\n"
+        ),
+        Some("\n\n")
+    );
+    assert_eq!(
+        between("<tool_call>\n{\"name\": \"a\"}\n</tool_call>"),
+        None,
+        "one call"
+    );
+    assert_eq!(
+        between("</tool_call>\n<tool_call>\n{}"),
+        None,
+        "a close no call opened"
+    );
 }
 
 /// A slug's recorded sets of one kind under the tree: their directory, and the primary whose sets
@@ -1425,6 +2137,8 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
     ("glm-5", "parse/reasoning-with-marker-text"),
     ("glm-5.1", "parse/reasoning-with-marker-text"),
     ("glm-5.2", "parse/reasoning-with-marker-text"),
+    // The template of glm-4.5v: its recorded set holds the fence probe and not the reasoning probe.
+    ("glyph", "parse/reasoning-with-marker-text"),
     // Its template renders no `reasoning_content`, so bellwether refused the reasoning probe's
     // request (the recorded common set holds the fence probe and ten more, not it).
     (
@@ -1437,6 +2151,30 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
     ("kimi-k2-thinking", "parse/reasoning-with-marker-text"),
     ("kimi-k2.5", "parse/reasoning-with-marker-text"),
     ("kimi-k2.6", "parse/reasoning-with-marker-text"),
+    // bellwether's reference refused every case but the thought-bearing ones for these templates:
+    // each slug's common set records the thinking-on call and the four reasoning cases, five of the
+    // sixteen, and no fence probe.
+    ("d1-2b", "parse/content-with-marker-in-code-fence"),
+    ("lfm2.5-24b-a2b", "parse/content-with-marker-in-code-fence"),
+    // Youtu-Parsing-Omni: the set is the one content case bellwether could record (the template
+    // renders no thought in history), so the qwen3 table's two listed probes are not among its
+    // fixtures.
+    ("youtu-parsing-omni", "parse/reasoning-with-marker-text"),
+    (
+        "youtu-parsing-omni",
+        "parse/content-with-marker-in-code-fence",
+    ),
+    // bellwether's round trip refuses a parse case whose rendered turn stringifies the content
+    // parts (bellwether #318): this template writes an assistant turn's content as a Python list
+    // repr, so its common set holds six call probes and neither the reasoning nor the fence probe.
+    (
+        "nvidia-nemotronlabs-ai-for-media-sports-basketball",
+        "parse/reasoning-with-marker-text",
+    ),
+    (
+        "nvidia-nemotronlabs-ai-for-media-sports-basketball",
+        "parse/content-with-marker-in-code-fence",
+    ),
 ];
 
 /// The reasoning probe: its reasoning holds a `</think>`, which every table with that marker
@@ -1475,6 +2213,31 @@ const KNOWN_REASONING_PROBE: &[KnownDifference] = &[REASONING_PROBE];
 /// is not this family's marker, so it stays reasoning text, as the reference says.
 const KNOWN_M3_DIFFERENCES: &[KnownDifference] = &[FENCE_PROBE];
 
+/// A case a library witness reads wrongly where the reference and the parser agree, recorded in
+/// bellwether's `waivers/library_defects.toml` with the library's version: the library's reading is
+/// reported beside the parser's and not held against it. An entry is stale when the library reads
+/// the case as the parser does again, and the run says so. `id` keeps the slug: a library's defect
+/// is one model's.
+struct LibraryDefect {
+    library: &'static str,
+    id: &'static str,
+    reason: &'static str,
+}
+
+const LIBRARY_DEFECTS: &[LibraryDefect] = &[LibraryDefect {
+    library: "deepseek-recipe",
+    id: "deepseek-v4.1-flash/parse/tau2-o4-mini-2025-04-16-telecom-workflow-default-150-10",
+    reason: "the library cuts a quoted parameter name at its first space and hands arguments that \
+             are no longer JSON; the parser and the reference keep the whole name (bellwether \
+             waivers/library_defects.toml, deepseek-recipe 0.2.0)",
+}];
+
+fn library_defect(library: &str, id: &str) -> Option<&'static LibraryDefect> {
+    LIBRARY_DEFECTS
+        .iter()
+        .find(|defect| defect.library == library && defect.id == id)
+}
+
 /// The case's id after its slug: what [`KnownDifference::id`] names.
 fn after_slug(id: &str) -> &str {
     id.split_once('/').map_or(id, |(_, rest)| rest)
@@ -1501,16 +2264,27 @@ struct Fixture {
 }
 
 /// The parts of the case's request the replay needs: the tools, which type a tagged call's values,
-/// and whether the request turned thinking off, which decides the prompt's tail.
+/// whether the request turned thinking off, which decides the prompt's tail, and whether it asked
+/// for a JSON answer, which the engine reads with its JSON-answer option.
 #[derive(Default, Deserialize)]
 struct Request {
     #[serde(default)]
     tools: Vec<Tool>,
     #[serde(default)]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    response_format: Option<ResponseFormat>,
 }
 
 impl Request {
+    /// Whether the request asked for a JSON answer (`json_object` or `json_schema`), as the
+    /// gateway reads the same field: the engine then takes `Engine::reads_json_answer`.
+    fn json_answer(&self) -> bool {
+        self.response_format
+            .as_ref()
+            .is_some_and(|format| matches!(format.kind.as_str(), "json_object" | "json_schema"))
+    }
+
     fn thinking_off(&self) -> bool {
         self.enable_thinking() == Some(false)
     }
@@ -1528,6 +2302,17 @@ impl Request {
             == Some(false)
     }
 
+    /// Whether the request's `reasoning_effort`, the switch Hy V3's template reads, asks for a
+    /// thought: `low` or `high`; `no_think`, the default, and anything else leave it closed.
+    fn effort_asks_for_a_thought(&self) -> bool {
+        matches!(
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|kwargs| kwargs.reasoning_effort.as_deref()),
+            Some("low" | "high")
+        )
+    }
+
     fn enable_thinking(&self) -> Option<bool> {
         self.chat_template_kwargs
             .as_ref()
@@ -1539,6 +2324,15 @@ impl Request {
 struct ChatTemplateKwargs {
     enable_thinking: Option<bool>,
     thinking: Option<bool>,
+    reasoning_effort: Option<String>,
+}
+
+/// The request's `response_format`, by its `type` alone: the schema of a `json_schema` answer is
+/// the engine's constraint, not the reader's.
+#[derive(Deserialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -1744,7 +2538,7 @@ fn qwen3_parse_fixtures_match_the_reference() {
     } = parity(
         &fixtures,
         &ids,
-        &|fixture| Engine::new(format.clone(), Declared::of(&fixture.request.tools)),
+        &|fixture| engine_for(&format, fixture),
         &|_| String::new(),
         Rules {
             known_differences: KNOWN_DIFFERENCES,
@@ -1946,7 +2740,7 @@ fn replay_model(root: &std::path::Path, slug: &str, prompt: GenerationPrompt) ->
     } = parity(
         &fixtures,
         &ids,
-        &|fixture| Engine::new(format.clone(), Declared::of(&fixture.request.tools)),
+        &|fixture| engine_for(&format, fixture),
         &|fixture| prompt.text(fixture, &format, table),
         Rules {
             known_differences: &known_differences,
@@ -2305,8 +3099,10 @@ fn parity(
             out.push_str(&format!("  {:34} {}\n", "", listed_case.reason));
         }
         // A library that read the case has to have read it as the parser did, whatever the
-        // reference says of the case; a library that refused the request read nothing, and an
-        // engine's witness reads nothing either.
+        // reference says of the case, unless its wrong reading is recorded in `LIBRARY_DEFECTS`
+        // (reported, never held against the parser, stale once it reads as the parser does); a
+        // library that refused the request read nothing, and an engine's witness reads nothing
+        // either.
         for (library, witness) in &fixture.witnesses {
             let tally = by_library.entry(library).or_default();
             match witness.said() {
@@ -2318,9 +3114,27 @@ fn parity(
                             ""
                         ));
                     }
+                    if library_defect(library, &fixture.id).is_some() {
+                        failures.push(format!(
+                            "{}: recorded as a wrong reading of {library} but read as the parser \
+                             now; remove it from LIBRARY_DEFECTS and from bellwether's \
+                             waivers/library_defects.toml",
+                            fixture.id
+                        ));
+                    }
                 }
                 Some(read) => {
                     tally.differently += 1;
+                    if let Some(defect) = library_defect(library, &fixture.id) {
+                        // The library's own wrong reading, recorded with its version: reported
+                        // beside the parser's reading, never held against the parser.
+                        out.push_str(&format!(
+                            "  {:34} {library} reads it wrongly, as recorded: {}; it read: \
+                             {read:?}\n",
+                            "", defect.reason
+                        ));
+                        continue;
+                    }
                     out.push_str(&format!(
                         "  {:34} {library} reads it differently: {read:?}\n",
                         ""
@@ -2600,6 +3414,17 @@ fn python_spelling(value: &serde_json::Value) -> String {
         serde_json::Value::Bool(false) => "False".to_string(),
         serde_json::Value::Null => "None".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// The engine for a case: the table with the request's tools, and the JSON-answer option where the
+/// request asked for a JSON answer, as the gateway builds it.
+fn engine_for(format: &Format, fixture: &Fixture) -> Engine {
+    let engine = Engine::new(format.clone(), Declared::of(&fixture.request.tools));
+    if fixture.request.json_answer() {
+        engine.reads_json_answer()
+    } else {
+        engine
     }
 }
 
@@ -3312,7 +4137,7 @@ fn corrupt_model(
             outputs += 1;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 check_corrupted(
-                    &|| Engine::new(format.clone(), Declared::of(&fixture.request.tools)),
+                    &|| engine_for(&format, fixture),
                     &prompt_text,
                     &text,
                     &finish,
@@ -3808,6 +4633,104 @@ fn the_corpus_replay_reads_a_v3_2_set_recorded_in_chat_mode_without_the_reasonin
             );
         }
     }
+}
+
+/// The witness rule's second exception, which the sampled corpus run does not reach (the set
+/// [`LIBRARY_DEFECTS`] records lies outside the pinned sample): a one-case set under the recorded
+/// slug, written here with the recorded id and a witness of the recorded library, replayed twice.
+/// With the library reading the call's parameter under another name the case stays bitwise
+/// against the reference, nothing fails, and the report carries the recorded reason beside the
+/// library's actual reading; with the library reading the case as the parser does the run fails
+/// naming the stale entry. The prompt is stated as opening the thought when asked, so the
+/// family's expected list holds no probe and the one-case set is whole.
+#[test]
+fn a_recorded_library_defect_is_reported_and_fails_once_the_library_reads_as_the_parser() {
+    // The test drives a V4.1 DSML call through a `deepseek-recipe` witness, so it needs that
+    // entry; once the stale rule retires it, the test needs a synthetic entry of its own.
+    let defect = LIBRARY_DEFECTS
+        .iter()
+        .find(|defect| {
+            defect.library == "deepseek-recipe" && defect.id.starts_with("deepseek-v4.1-flash/")
+        })
+        .expect(
+            "no deepseek-recipe defect on deepseek-v4.1-flash is recorded; give this test a \
+             synthetic entry",
+        );
+    let (slug, _) = defect
+        .id
+        .split_once('/')
+        .expect("the recorded id carries its slug");
+    assert!(
+        MODELS.iter().any(|(recorded, _)| *recorded == slug),
+        "{slug}: not among the recorded models"
+    );
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("library-defect-replay-{}", std::process::id()));
+    let dir = root.join(slug).join("parse");
+    fs::create_dir_all(&dir).expect("the set's directory");
+    let block = concat!(
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n",
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    );
+    let message = |arguments: &str| {
+        serde_json::json!({
+            "content": "Checking now.",
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": arguments}}]
+        })
+    };
+    let replay = |witness_arguments: &str| {
+        let case = serde_json::json!({
+            "id": defect.id,
+            "request": {"chat_template_kwargs": {"enable_thinking": false}},
+            "reference": {
+                "text": format!("Checking now.\n\n{block}"),
+                "message": message("{\"city\": \"Paris\"}"),
+                "finish_reason": "tool_calls",
+            },
+            "witnesses": {
+                defect.library: {
+                    "message": message(witness_arguments),
+                    "finish_reason": "tool_calls",
+                }
+            },
+        });
+        fs::write(dir.join("common.jsonl"), case.to_string() + "\n").expect("the set");
+        match replay_model(&root, slug, GenerationPrompt::OpensTheThoughtWhenAsked) {
+            Replayed::Compared {
+                report, failures, ..
+            } => (report, failures),
+            Replayed::Skipped(why) => (why, vec!["the slug was skipped".to_string()]),
+        }
+    };
+    let (report, failures) = replay("{\"cit\": \"Paris\"}");
+    let (stale_report, stale_failures) = replay("{\"city\": \"Paris\"}");
+    fs::remove_dir_all(&root).expect("the tree removed");
+    assert!(
+        failures.is_empty(),
+        "the recorded wrong reading failed the run: {failures:#?}\n{report}"
+    );
+    let verdict = report
+        .lines()
+        .find(|line| line.ends_with(defect.id))
+        .map_or("not in the report", str::trim_start);
+    assert!(verdict.starts_with("bitwise"), "{verdict}\n{report}");
+    let recorded = format!(
+        "{} reads it wrongly, as recorded: {}; it read: ",
+        defect.library, defect.reason
+    );
+    assert!(
+        report.contains(&recorded) && report.contains("\\\"cit\\\""),
+        "the recorded line with the library's reading is not in the report:\n{report}"
+    );
+    let stale = format!(
+        "{}: recorded as a wrong reading of {} but read as the parser now",
+        defect.id, defect.library
+    );
+    assert!(
+        stale_failures.len() == 1 && stale_failures[0].starts_with(&stale),
+        "{stale_failures:#?}\n{stale_report}"
+    );
 }
 
 /// Spins until `ready` holds, for at most ten seconds, so that a test waiting on another thread's

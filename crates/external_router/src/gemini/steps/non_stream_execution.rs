@@ -3,10 +3,7 @@
 //! Transition: NonStreamRequest → ProcessResponse (no tool calls)
 //!                               | NonStreamRequest (MCP tool loop — Phase 2)
 
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
 use crate::{
@@ -17,6 +14,9 @@ use crate::{
     },
     header_utils::ApiProvider,
     retry::{is_request_timeout, request_timeout_response},
+    upstream_body::{
+        read_response_body_limited, ReadBodyResult, ERROR_BODY_TOO_LARGE, MAX_ERROR_RESPONSE_SIZE,
+    },
     worker::redacted_url,
 };
 
@@ -54,8 +54,8 @@ pub(crate) async fn non_stream_request_execution(
     let provider = ApiProvider::Gemini;
     let auth_header = provider.extract_auth_header(ctx.input.headers.as_ref(), worker.api_key());
     let request_builder = provider.apply_headers(
-        ctx.components
-            .client
+        worker
+            .http_client()
             .post(upstream_url)
             .json(&payload)
             .timeout(ctx.components.request_timeout),
@@ -69,7 +69,7 @@ pub(crate) async fn non_stream_request_execution(
         // around (see `request_timeout_response`).
         Err(e) if is_request_timeout(&e) => {
             worker.record_outcome(504);
-            tracing::warn!(url = %redacted_url(upstream_url), error = %e, "Request to worker timed out");
+            tracing::warn!(url = %redacted_url(upstream_url), error = %e.without_url(), "Request to worker timed out");
             return Err(request_timeout_response(
                 "Upstream worker request timed out",
             ));
@@ -77,6 +77,7 @@ pub(crate) async fn non_stream_request_execution(
         Err(e) => {
             let status = if e.is_timeout() { 504 } else { 502 };
             worker.record_outcome(status);
+            let e = e.without_url();
             tracing::warn!(url = %redacted_url(upstream_url), error = %e, "Request to worker failed");
 
             return if e.is_timeout() {
@@ -97,14 +98,23 @@ pub(crate) async fn non_stream_request_execution(
     worker.record_outcome(status.as_u16());
 
     if !status.is_success() {
-        let status = StatusCode::from_u16(response.status().as_u16())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
-        let body = response.text().await.unwrap_or_else(|e| {
-            tracing::warn!("Failed to read upstream error body: {e}");
-            String::new()
-        });
-        let body = error::sanitize_error_body(&body);
+        // Within the capped reader's bound, as the crate's other relays read
+        // an error body: one past it is not passed on.
+        let body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
+            ReadBodyResult::Ok(body) => error::sanitize_error_body(&body),
+            ReadBodyResult::TooLarge => {
+                return Err(error::create_error(
+                    status,
+                    "upstream_error",
+                    ERROR_BODY_TOO_LARGE,
+                ));
+            }
+            ReadBodyResult::Error(e) => {
+                tracing::warn!(url = %redacted_url(upstream_url), error = %e, "Failed to read upstream error body");
+                String::new()
+            }
+        };
         let mut resp = (status, body).into_response();
         if let Some(content_type) = content_type {
             resp.headers_mut()
@@ -114,7 +124,7 @@ pub(crate) async fn non_stream_request_execution(
     }
 
     // Parse response body
-    let response_json: Value = match response.json().await {
+    let response_json: Value = match response.json().await.map_err(reqwest::Error::without_url) {
         Ok(r) => r,
         Err(e) if is_request_timeout(&e) => {
             tracing::warn!(url = %redacted_url(upstream_url), error = %e, "Upstream response timed out");
@@ -140,65 +150,5 @@ pub(crate) async fn non_stream_request_execution(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{sync::Arc, time::Duration};
-
-    use axum::http::StatusCode;
-    use openai_protocol::interactions::InteractionsRequest;
-    use serde_json::json;
-
-    use super::non_stream_request_execution;
-    use crate::{
-        gemini::context::{RequestContext, SharedComponents},
-        tenant::{TenantKey, TenantRequestMeta},
-        test_support::{
-            http_client, StubWorker, StubWorkers, CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
-        },
-    };
-
-    /// A request context past worker selection and request building, its
-    /// worker at `worker_url`.
-    fn context_for(worker_url: &str) -> RequestContext {
-        let components = SharedComponents {
-            client: http_client(),
-            workers: Arc::new(StubWorkers::default()),
-            request_timeout: Duration::from_secs(5),
-        };
-        let request: InteractionsRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi"})).expect("a request");
-        let mut ctx = RequestContext::new(
-            Arc::new(request),
-            None,
-            None,
-            TenantRequestMeta::new(TenantKey::new("t")),
-            Arc::new(components),
-        );
-        ctx.processing.worker = Some(StubWorker::at(worker_url));
-        ctx.processing.upstream_url = Some(format!("{worker_url}/v1beta/interactions"));
-        ctx.processing.payload = Some(json!({}));
-        ctx
-    }
-
-    /// The step's lines name the worker masked: a worker registered with
-    /// credentials at a port nobody listens on fails the send, and the
-    /// failure line carries the masked address, never the credentials. The
-    /// capture is the tracing subscriber itself, so the rendering is read as
-    /// a log reader would.
-    #[tracing_test::traced_test]
-    #[tokio::test]
-    async fn a_failed_send_names_the_worker_masked_in_its_line() {
-        let mut ctx = context_for(CREDENTIALED_WORKER_URL);
-
-        let Err(response) = non_stream_request_execution(&mut ctx).await else {
-            panic!("a failed send");
-        };
-
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert!(!logs_contain("secret"));
-        assert!(!logs_contain("user:"));
-        assert!(logs_contain("Request to worker failed"));
-        assert!(logs_contain(&format!(
-            "{MASKED_WORKER_URL}/v1beta/interactions"
-        )));
-    }
-}
+#[path = "../../../tests/unit/gemini/steps/non_stream_execution/tests.rs"]
+mod tests;

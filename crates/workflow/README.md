@@ -19,7 +19,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-wfaas = "1.0"
+wfaas = "2.0"
 ```
 
 ## Quick Start
@@ -252,6 +252,12 @@ Options:
 - `FailureAction::FailWorkflow` - Entire workflow fails (default)
 - `FailureAction::ContinueNextStep` - Skip failed step, continue workflow
 - `FailureAction::RetryIndefinitely` - Keep retrying until manual intervention
+
+A panic in a step's `execute` method or `run_if` condition is logged and treated as a failure with the
+error text `Step failed`; its failure action applies, and no further attempt is made whatever its retry
+policy says. The step reads `Failed` when the action ends the workflow and `Skipped` when the action
+continues it. A panic in an `on_success` or `on_failure` hook is also logged and leaves the outcome the
+step has written, as a hook that returns an error does.
 
 ## Conditional Execution
 

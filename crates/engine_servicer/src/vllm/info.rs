@@ -4,6 +4,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use engine_zmq_adapter::ZmqDialect;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::vllm_proto as vllm;
 use tonic::Status;
@@ -11,7 +12,7 @@ use tracing::info;
 
 use super::{State, HEALTHY, SERVER_TYPE};
 use crate::{
-    load_report::{rank_entries, rank_entry, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
     servicer::proto_token_ids,
 };
 
@@ -113,12 +114,16 @@ pub(super) async fn server_info(state: &State) -> vllm::GetServerInfoResponse {
     let mut info = server_facts(state);
     // Advertised only while the backend answers and the engine takes
     // multimodal input (a `--language-model-only` engine must not draw media
-    // references), as the Python servicer advertises it.
+    // references), as the Python servicer advertises it. Per-item hints and
+    // per-item detail ride the same gate; only smg's pipeline applies them,
+    // and the Python servicer, whose processors do not, never advertises them.
     if let Some(gate) = state.media.as_ref() {
         if state.model.supports_vision && gate.processor.probe().await {
             info.mm_processor = gate.processor.name().to_string();
             info.mm_media_ref_schemes = gate.processor.schemes();
             info.mm_processor_source = gate.processor.source().to_string();
+            info.mm_item_hints = gate.processor.applies_item_hints();
+            info.mm_item_detail = gate.processor.applies_item_detail();
         }
     }
     info
@@ -126,9 +131,9 @@ pub(super) async fn server_info(state: &State) -> vllm::GetServerInfoResponse {
 
 fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
     let ready = state.shared.ready();
-    // The ranks this servicer serves (the gateway expands the worker into
-    // that many under `--dp-aware`): the connected engines, as `GetLoads`
-    // counts them, not the handshake's figure.
+    // The ranks this servicer serves (the gateway registers the worker as
+    // that many rank workers): the connected engines, as `GetLoads` counts
+    // them, not the handshake's figure.
     let data_parallel_size =
         i32::try_from(state.shared.rank_count(state.model.data_parallel_size)).unwrap_or(i32::MAX);
     let model = &state.model;
@@ -173,22 +178,12 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
         engine_reasoning_parser: model.engine_reasoning_parser.clone(),
         constrained_decoding_start: model.constrained_decoding_start.clone(),
         structural_tag_vocabulary: model.structural_tag_vocabulary.clone(),
+        // The cache partition fields the adapter's translation reads.
+        cache_partition_fields: ZmqDialect::Vllm
+            .cache_partition_fields()
+            .unwrap_or_default()
+            .to_string(),
         ..Default::default()
-    }
-}
-
-/// The handshake's capacity figures every rank's entry carries.
-struct Capacity {
-    max_running_requests: i32,
-    max_total_num_tokens: i32,
-}
-
-impl Capacity {
-    fn of(state: &State) -> Self {
-        Self {
-            max_running_requests: state.shared.running_window(state.model.max_num_seqs),
-            max_total_num_tokens: state.shared.kv_capacity_tokens(),
-        }
     }
 }
 
@@ -209,11 +204,13 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     vllm::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
         token_usage: figures.usage,
+        active_token_usage: load.active_token_usage,
         utilization: figures.usage,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
@@ -221,6 +218,8 @@ fn reported_entry(
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
         cache_hit_rate: estimate.cache_hit_rate,
+        // The engine's own report states no named value.
+        values: Vec::new(),
     }
 }
 
@@ -236,6 +235,7 @@ fn reported_entry(
 fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> vllm::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     vllm::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
@@ -256,10 +256,10 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> vllm::S
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoadsResponse, Status> {
     let client = state.shared.engine()?;
     let ready = client.ready_response();
-    let capacity = Capacity::of(state);
+    let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, _) = rank_entries(
-        client.get_loads().loads,
+    let (loads, _, dp_rank_count_verified) = rank_entries_verified(
+        client.get_loads(),
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
@@ -276,6 +276,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
             .unwrap_or_else(|| "1".to_string()),
         dp_rank_count,
         loads,
+        dp_rank_count_verified,
     })
 }
 
@@ -284,10 +285,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
 /// rank's estimate only, for the record the relay attaches to every batch
 /// and tick. `None` names the answer's first entry, rank 0 (a connected
 /// engine makes it a rank); a rank past the connected ones has no entry.
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<vllm::SchedulerLoad> {
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(vllm::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
-    let capacity = Capacity::of(state);
-    rank_entry(
+    let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
+    rank_entry_with_status(
         |index| client.rank_load(index),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),

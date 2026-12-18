@@ -7,7 +7,8 @@
 //! - CLIP normalization: mean [0.48145466, 0.4578275, 0.40821073], std [0.26862954, 0.26130258, 0.27577711]
 //! - Bicubic resampling for resize: the torchvision `uint8` antialiased kernel
 //!   the reference runs ([`resize_bicubic_torch_aa_rgb`])
-//! - Images resized to fit within longest_edge (default 1024)
+//! - Images resized to fit within the box `size` names: `longest_edge` for
+//!   both sides (default 1024), or its `height` and `width`
 //! - Output dimensions are multiples of patch_size (default 16)
 //! - No tiling - single image output per input
 //! - The output is the image's bytes with their normalization
@@ -23,13 +24,15 @@ use image::DynamicImage;
 use ndarray::Array4;
 
 use crate::{
+    buffer_pool,
     encoder_inputs::{EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
         processors::qwen_vl_base::pixel_norm,
+        rgb_runs::RgbSplitter,
         scratch,
-        transforms::{resize_bicubic_torch_aa_rgb, rgb_bytes, TransformError},
+        transforms::{plain_buffer, resize_bicubic_torch_aa_rgb, rgb_bytes, TransformError},
     },
 };
 
@@ -52,8 +55,8 @@ const DEFAULT_PATCH_SIZE: u32 = 16;
 /// natural resolution (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
-    /// Maximum dimension for the longest edge
-    longest_edge: u32,
+    /// The box an image is fit into: the bounds of its height and its width
+    max_size: (u32, u32),
     /// Patch size for calculating output dimensions
     patch_size: u32,
     /// Normalization mean values
@@ -80,11 +83,26 @@ impl PixtralProcessor {
 
     /// Creates a processor from a HuggingFace preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let longest_edge = config
-            .size
-            .as_ref()
-            .and_then(|s| s.get("longest_edge").copied())
-            .unwrap_or(DEFAULT_LONGEST_EDGE);
+        // The reference's reading of `size`: `longest_edge` bounds both sides,
+        // `height` and `width` each their own, and a bare number, which the
+        // config reader hands on as a lone `shortest_edge`, bounds both.
+        let side = |key: &str| config.size.as_ref().and_then(|s| s.get(key).copied());
+        let square = |edge: u32| (edge, edge);
+        // A zero side in `height`, `width` or `shortest_edge` names no box:
+        // the stock bound stands for it, as before these were read.
+        let stock = (DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE);
+        let or_stock = |(height, width): (u32, u32)| {
+            if height == 0 || width == 0 {
+                stock
+            } else {
+                (height, width)
+            }
+        };
+        let max_size = side("longest_edge")
+            .map(square)
+            .or_else(|| side("height").zip(side("width")).map(or_stock))
+            .or_else(|| side("shortest_edge").map(square).map(or_stock))
+            .unwrap_or(stock);
 
         // Patch size uses the new PatchSize type from config
         let patch_size = config.get_patch_size(DEFAULT_PATCH_SIZE as usize) as u32;
@@ -104,7 +122,7 @@ impl PixtralProcessor {
             .unwrap_or(DEFAULT_IMAGE_STD);
 
         Self {
-            longest_edge,
+            max_size,
             patch_size,
             image_mean,
             image_std,
@@ -112,18 +130,50 @@ impl PixtralProcessor {
         }
     }
 
+    /// The processor of a tower that merges `merge` x `merge` patches into
+    /// one token: the image is sized to whole merged patches and counted by
+    /// them, as the reference processor hands the merged patch to its image
+    /// processor. A merged patch larger than a side of the box is refused:
+    /// the image is fitted into the box and each side rounded up to whole
+    /// merged patches, so a resized side stays under its bound plus one
+    /// merged patch, less than twice the box.
+    pub(crate) fn with_patch_merge(mut self, merge: u32) -> Result<Self, TransformError> {
+        let (max_height, max_width) = self.max_size;
+        match self.patch_size.checked_mul(merge) {
+            Some(merged) if merged <= max_height.min(max_width) => {
+                self.patch_size = merged;
+                Ok(self)
+            }
+            _ => Err(TransformError::ShapeError(format!(
+                "Pixtral patch_size {} merged {merge} to a side does not fit the \
+                 {max_height}x{max_width} image box",
+                self.patch_size
+            ))),
+        }
+    }
+
+    /// Refuse a patch size of zero: the output size divides by it.
+    pub(crate) fn validate(&self) -> Result<(), TransformError> {
+        if self.patch_size == 0 {
+            return Err(TransformError::ShapeError(
+                "Pixtral patch_size must be positive".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Calculates the target output size for an image.
     ///
-    /// The image is resized to fit within `longest_edge` while preserving aspect ratio.
+    /// The image is resized to fit within the box of `max_size` while preserving aspect ratio.
     /// The output dimensions are then adjusted to be multiples of `patch_size`.
     fn get_resize_output_size(&self, height: u32, width: u32) -> (u32, u32) {
-        let max_size = self.longest_edge;
+        let (max_height, max_width) = self.max_size;
         let patch_size = self.patch_size;
 
-        // Calculate ratio for scaling down (only if larger than max_size)
+        // Calculate ratio for scaling down (only if a side is over its bound)
         let ratio = f64::max(
-            height as f64 / max_size as f64,
-            width as f64 / max_size as f64,
+            height as f64 / max_height as f64,
+            width as f64 / max_width as f64,
         );
 
         let (new_height, new_width) = if ratio > 1.0 {
@@ -147,39 +197,55 @@ impl PixtralProcessor {
         )
     }
 
+    /// The `(height, width)` an image has behind its resize.
+    fn resized_size(&self, image: &DynamicImage) -> (usize, usize) {
+        let (height, width) = self.get_resize_output_size(image.height(), image.width());
+        (height as usize, width as usize)
+    }
+
     /// One image resized to its target size, as its R, G and B planes back to
-    /// back (`3 * height * width` bytes), with that `(height, width)`.
+    /// back (`3 * height * width` bytes), with that `(height, width)`. The
+    /// planes are taken behind the resize, so the resize's own buffers are
+    /// gone by then.
     fn planes_of(&self, image: &DynamicImage) -> Result<(Vec<u8>, (usize, usize)), TransformError> {
+        let resized = self.resized(image)?;
+        let (height, width) = self.resized_size(image);
+        let mut planes = plain_buffer(3 * height * width);
+        split_planes(&resized, &mut planes);
+        Ok((planes, (height, width)))
+    }
+
+    /// The planes of [`Self::planes_of`] written into `planes`, the
+    /// `3 * height * width` bytes of the image's size behind its resize:
+    /// every one of them is written.
+    fn planes_into(&self, image: &DynamicImage, planes: &mut [u8]) -> Result<(), TransformError> {
+        let resized = self.resized(image)?;
+        debug_assert_eq!(planes.len(), resized.len());
+        split_planes(&resized, planes);
+        Ok(())
+    }
+
+    /// One image's RGB bytes at its size behind its resize. An image already
+    /// at its target size passes through, as the reference's resize does.
+    fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
         let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
-        // An image already at its target size passes through, as the
-        // reference's resize does.
-        let resized = if (width, height) == (target_w as usize, target_h as usize) {
-            rgb
-        } else {
-            Cow::Owned(
-                resize_bicubic_torch_aa_rgb(&rgb, width as u32, height as u32, target_w, target_h)?
-                    .into_raw(),
-            )
-        };
-        let pixels = target_h as usize * target_w as usize;
-        let mut planes = vec![0u8; 3 * pixels];
-        let (r_plane, rest) = planes.split_at_mut(pixels);
-        let (g_plane, b_plane) = rest.split_at_mut(pixels);
-        for (((rgb, r), g), b) in resized
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(r_plane.iter_mut())
-            .zip(g_plane.iter_mut())
-            .zip(b_plane.iter_mut())
-        {
-            *r = rgb[0];
-            *g = rgb[1];
-            *b = rgb[2];
+        if (width, height) == (target_w as usize, target_h as usize) {
+            return Ok(rgb);
         }
-        Ok((planes, (target_h as usize, target_w as usize)))
+        Ok(Cow::Owned(
+            resize_bicubic_torch_aa_rgb(&rgb, width as u32, height as u32, target_w, target_h)?
+                .into_raw(),
+        ))
     }
+}
+
+/// Interleaved RGB bytes as their R, G and B planes back to back in `planes`.
+fn split_planes(rgb: &[u8], planes: &mut [u8]) {
+    let pixels = planes.len() / 3;
+    let (r_plane, rest) = planes.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    RgbSplitter::detect().split(rgb, r_plane, g_plane, b_plane);
 }
 
 impl VisionPreProcessor for PixtralProcessor {
@@ -205,40 +271,48 @@ impl VisionPreProcessor for PixtralProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
 
-        let mut planes = Vec::with_capacity(images.len());
-        let mut original_sizes = Vec::with_capacity(images.len());
-        let mut feature_token_counts = Vec::with_capacity(images.len());
-        for image in images {
-            planes.push(self.planes_of(image)?);
-            original_sizes.push((image.height(), image.width()));
-            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
-        }
-
-        let max_height = planes.iter().map(|(_, (h, _))| *h).max().unwrap_or(0);
-        let max_width = planes.iter().map(|(_, (_, w))| *w).max().unwrap_or(0);
+        // Every image's size behind its resize, read ahead of the pixel work:
+        // a batch of one size is written once, into storage taken for all of
+        // it.
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|image| self.resized_size(image))
+            .collect();
+        let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
+        let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
         let plane = max_height * max_width;
-        let batch_size = planes.len();
+        let batch_size = images.len();
+        let original_sizes = images
+            .iter()
+            .map(|image| (image.height(), image.width()))
+            .collect();
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
         let shape = (batch_size, 3, max_height, max_width);
         let norm = PixelNorm {
             channel_block: plane,
             ..self.norm
         };
-        let encoder_input = if planes
-            .iter()
-            .all(|(_, size)| *size == (max_height, max_width))
-        {
-            // Every image at the batch's size: the bytes, a single image's
-            // moved rather than copied.
-            let batch = if let [(single, _)] = planes.as_mut_slice() {
-                std::mem::take(single)
+        let encoder_input = if sizes.iter().all(|size| *size == (max_height, max_width)) {
+            // Every image at the batch's size: the bytes. One image's planes
+            // are its tensor, taken behind its resize and holding exactly its
+            // length: a cache that charges an entry its length can keep it. A
+            // larger batch's storage comes from the pool a sent tensor's bytes
+            // go back to, each image's planes written into its part of it; one
+            // shorter than the pool's smallest class is served and kept by
+            // that class.
+            let batch = if let [image] = images {
+                let (planes, _) = self.planes_of(image)?;
+                feature_token_counts
+                    .push(self.calculate_num_tokens(image.width(), image.height())?);
+                planes
             } else {
-                let mut batch = Vec::with_capacity(batch_size * 3 * plane);
-                for (image_planes, _) in &planes {
-                    batch.extend_from_slice(image_planes);
+                let mut batch = buffer_pool::take_kept_plain(batch_size * 3 * plane);
+                for (image, image_planes) in images.iter().zip(batch.chunks_exact_mut(3 * plane)) {
+                    self.planes_into(image, image_planes)?;
+                    feature_token_counts
+                        .push(self.calculate_num_tokens(image.width(), image.height())?);
                 }
                 batch
             };
@@ -253,6 +327,12 @@ impl VisionPreProcessor for PixtralProcessor {
             // padding is 0.0, a value no byte maps to. The batch is the
             // floats: every byte through the table a float destination would
             // apply, 0.0 beyond each image's own grid.
+            let mut planes = Vec::with_capacity(batch_size);
+            for image in images {
+                planes.push(self.planes_of(image)?);
+                feature_token_counts
+                    .push(self.calculate_num_tokens(image.width(), image.height())?);
+            }
             let table = norm.table_f32();
             let mut batch = scratch::take_f32(batch_size * 3 * plane);
             for ((image_planes, (height, width)), image) in
@@ -278,9 +358,9 @@ impl VisionPreProcessor for PixtralProcessor {
             )
         };
 
-        let image_sizes = planes
+        let image_sizes = sizes
             .iter()
-            .flat_map(|(_, (h, w))| [*h as i64, *w as i64])
+            .flat_map(|(h, w)| [*h as i64, *w as i64])
             .collect();
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)
@@ -319,7 +399,11 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::{encoder_inputs::EncoderDtype, vision::preprocessor_config::PatchSize};
+    use crate::{
+        encoder_inputs::EncoderDtype,
+        test_support::{hex, lcg_rgb_image},
+        vision::preprocessor_config::PatchSize,
+    };
 
     fn create_test_image(width: u32, height: u32) -> DynamicImage {
         let mut img = RgbImage::new(width, height);
@@ -346,26 +430,6 @@ mod tests {
                 "do_normalize":true,"do_convert_rgb":true}"#,
         )
         .unwrap()
-    }
-
-    /// Interleaved RGB bytes from a linear congruential generator: the same
-    /// pixels the reference run that pinned the digests below was given.
-    fn lcg_image(width: u32, height: u32, seed: u32) -> DynamicImage {
-        let mut state = seed;
-        let bytes = (0..width * height * 3)
-            .map(|_| {
-                state = state.wrapping_mul(1_103_515_245).wrapping_add(12345) & 0x7fff_ffff;
-                ((state >> 16) & 0xff) as u8
-            })
-            .collect();
-        DynamicImage::ImageRgb8(RgbImage::from_raw(width, height, bytes).unwrap())
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
     }
 
     #[test]
@@ -488,7 +552,7 @@ mod tests {
     #[test]
     fn a_same_size_batch_stays_bytes() {
         let processor = PixtralProcessor::new();
-        let images = [create_test_image(200, 150), lcg_image(200, 150, 9)];
+        let images = [create_test_image(200, 150), lcg_rgb_image(200, 150, 9)];
 
         let result = processor
             .preprocess(&images.iter().collect::<Vec<_>>())
@@ -510,6 +574,39 @@ mod tests {
                 planes
             );
         }
+    }
+
+    /// A container may be longer than its image: `ImageBuffer::from_raw` takes
+    /// any that is long enough.
+    #[test]
+    fn a_longer_container_gives_the_planes_of_its_image() {
+        let processor = PixtralProcessor::new();
+        let exact = lcg_rgb_image(64, 48, 5);
+        let mut container = exact.to_rgb8().into_raw();
+        container.extend_from_slice(&[0xAB; 7]);
+        let longer = RgbImage::from_raw(64, 48, container).unwrap();
+        let longer = DynamicImage::ImageRgb8(longer);
+
+        assert_eq!(
+            processor.planes_of(&longer).unwrap(),
+            processor.planes_of(&exact).unwrap()
+        );
+    }
+
+    /// The same through the resize: 65x48 is not a target size.
+    #[test]
+    fn a_longer_container_resizes_as_its_image() {
+        let processor = PixtralProcessor::new();
+        let exact = lcg_rgb_image(65, 48, 5);
+        let mut container = exact.to_rgb8().into_raw();
+        container.extend_from_slice(&[0xAB; 7]);
+        let longer = RgbImage::from_raw(65, 48, container).unwrap();
+        let longer = DynamicImage::ImageRgb8(longer);
+
+        assert_eq!(
+            processor.planes_of(&longer).unwrap(),
+            processor.planes_of(&exact).unwrap()
+        );
     }
 
     /// The reference's rule on a mixed-size batch of solid images, written
@@ -590,7 +687,7 @@ mod tests {
 
         let processor = PixtralProcessor::from_preprocessor_config(&config);
 
-        assert_eq!(processor.longest_edge, 2048);
+        assert_eq!(processor.max_size, (2048, 2048));
         assert_eq!(processor.patch_size, 14);
         assert_eq!(processor.image_mean, [0.5, 0.5, 0.5]);
         assert_eq!(processor.image_std, [0.5, 0.5, 0.5]);
@@ -679,16 +776,20 @@ mod tests {
                 "fe2efb3ca17a4f269e87df85834b550e9bfc5f96968b24470617a1215c764c4c",
             ),
         ] {
-            let image = lcg_image(width, height, seed);
+            let image = lcg_rgb_image(width, height, seed);
             let result = processor.preprocess(&[&image]).unwrap();
             assert_eq!(result.encoder_input.shape(), &shape, "{width}x{height}");
             assert_eq!(
-                sha256_hex(&result.encoder_input.write_as(EncoderDtype::Float32)),
+                hex(&Sha256::digest(
+                    result.encoder_input.write_as(EncoderDtype::Float32)
+                )),
                 f32_digest,
                 "{width}x{height} f32"
             );
             assert_eq!(
-                sha256_hex(&result.encoder_input.write_as(EncoderDtype::BFloat16)),
+                hex(&Sha256::digest(
+                    result.encoder_input.write_as(EncoderDtype::BFloat16)
+                )),
                 bf16_digest,
                 "{width}x{height} bf16"
             );

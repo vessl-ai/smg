@@ -11,14 +11,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import gc
 import inspect
 import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -93,7 +96,9 @@ def _server_args(**overrides):
 
 
 def _model_config(**overrides):
+    """Resolved model configuration shared by both launcher fact producers."""
     config = dict(
+        dtype="torch.bfloat16",
         context_len=4096,
         vocab_size=1024,
         is_generation=True,
@@ -410,17 +415,16 @@ def test_epd_roles_this_process_cannot_serve_are_refused_up_front(monkeypatch):
     language-only launch on a backend the scheduler ranks receive on passes
     (the encode dispatch runs in this process), as do the prefill/decode
     roles with one scheduler rank (the wire carries the bootstrap fields)
-    and a plain worker; a prefill/decode leg with more than one rank passes
-    too (the servicer places a prefill leg's request on the rank of its room
-    and a decode leg's on its pin) but for the one shape the engine cannot
-    serve: a prefill leg of several plain data-parallel replicas, whose KV
-    sender fails every request of a non-zero room residue (every replica is
-    attention-DP rank 0). Attention DP passes (the newer releases'
+    and a plain worker; a prefill/decode side with more than one rank passes
+    too (the servicer places a prefill side's request on the rank of its room
+    and a decode side's on its pin): under attention DP (the newer releases'
     ``attn_dp_size`` beside ``dp_size=1``, the pinned release's ``dp_size``
-    under ``enable_dp_attention``); the plain shape is refused whatever its
-    load-balance method and whether the engine's force-query switch is set
-    (its sender registers rank 0 then and the decode side bootstraps against
-    replica 0)."""
+    under ``enable_dp_attention``), and as plain data-parallel replicas that
+    follow the room (each request names its replica to the engine's KV
+    sender, where every replica is attention-DP rank 0). Plain replicas under
+    any other load-balance method, or with the engine's force-query switch
+    on, are refused: the decode side would wait for a rank the sender never
+    registers for a named request."""
     rust.refuse_epd_disaggregation(_server_args())
     rust.refuse_epd_disaggregation(_server_args(disaggregation_mode="null"))
     rust.refuse_epd_disaggregation(_server_args(dp_size=2))
@@ -434,14 +438,25 @@ def test_epd_roles_this_process_cannot_serve_are_refused_up_front(monkeypatch):
         )
     rust.refuse_epd_disaggregation(_server_args(disaggregation_mode="decode", dp_size=2))
     monkeypatch.delenv("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK", raising=False)
-    for method in (None, "auto", "follow_bootstrap_room", "round_robin"):
+    following = _server_args(
+        disaggregation_mode="prefill", dp_size=2, load_balance_method="follow_bootstrap_room"
+    )
+    rust.refuse_epd_disaggregation(following)
+    rust.refuse_epd_disaggregation(
+        _server_args(disaggregation_mode="prefill", dp_size=2, load_balance_method="auto")
+    )
+    for method in (None, "round_robin"):
         with pytest.raises(rust_lifecycle.ServicerConfigError, match="2 plain data-parallel"):
             rust.refuse_epd_disaggregation(
                 _server_args(disaggregation_mode="prefill", dp_size=2, load_balance_method=method)
             )
-    monkeypatch.setenv("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK", "1")
-    with pytest.raises(rust_lifecycle.ServicerConfigError, match="2 plain data-parallel"):
-        rust.refuse_epd_disaggregation(_server_args(disaggregation_mode="prefill", dp_size=2))
+    for on in ("1", "true", "Yes"):
+        monkeypatch.setenv("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK", on)
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match="2 plain data-parallel"):
+            rust.refuse_epd_disaggregation(following)
+    for off in ("0", "false", ""):
+        monkeypatch.setenv("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK", off)
+        rust.refuse_epd_disaggregation(following)
     monkeypatch.delenv("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK")
     for backend in ("zmq_to_scheduler", "mooncake"):
         rust.refuse_epd_disaggregation(
@@ -685,6 +700,7 @@ def _stub_rank_launch(monkeypatch, *, ranks: int = 2) -> dict:
         monkeypatch,
         "sglang.srt.utils",
         configure_logger=lambda args: recorded["calls"].append("configure_logger"),
+        common=SimpleNamespace(),
     )
     recorded["target"] = run_scheduler_process
     recorded["port_args"] = port_args
@@ -776,6 +792,39 @@ def test_a_failing_rank_ends_the_group_through_its_signal_not_the_servicer(
     assert "SGLang scheduler: a scheduler process signalled a failure (signal 3)" in caplog.text
 
 
+def test_metrics_directory_survives_repeated_environment_setup(
+    monkeypatch, tmp_path, restore_fault_signals
+):
+    recorded = _stub_rank_launch(monkeypatch)
+    common = sys.modules["sglang.srt.utils"].common
+    common.prometheus_multiproc_dir = tempfile.TemporaryDirectory(dir=tmp_path)
+    directory = Path(common.prometheus_multiproc_dir.name)
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(directory))
+
+    def set_envs_and_config(_args):
+        # SGLang's gRPC entrypoint already set the directory. The engine's
+        # second setup replaces its owner with a nested TemporaryDirectory.
+        common.prometheus_multiproc_dir = tempfile.TemporaryDirectory(dir=directory)
+
+    monkeypatch.setattr(
+        sys.modules["sglang.srt.entrypoints.engine"], "_set_envs_and_config", set_envs_and_config
+    )
+    engine = rust.launch_scheduler_ranks(_preparable_args(recorded), handshake_port=24321)
+    engine._manager.ready_thread.join(5)
+    try:
+        gc.collect()
+        # The scheduler creates its mmap files after the launcher has returned.
+        with (directory / "counter_1000.db").open("a+b") as counter:
+            counter.write(b"scheduler metrics")
+        assert any(held.name == str(directory) for held in engine._manager.holding)
+    finally:
+        engine._manager.shutdown(timeout=0)
+        engine._manager.holding.clear()
+        common.prometheus_multiproc_dir.cleanup()
+    gc.collect()
+    assert not directory.exists()
+
+
 def test_launch_scheduler_ranks_off_the_main_thread_keeps_the_spawned_launcher(monkeypatch):
     """Where no signal handler can be installed, the spawned headless launcher
     (with a supervisor of its own) still serves."""
@@ -825,9 +874,14 @@ def test_serve_rust_starts_the_scheduler_ranks_from_this_process(
     monkeypatch.setattr(rust.multiprocessing, "get_context", lambda method: pytest.fail(method))
     monkeypatch.setenv(rust.HANDSHAKE_PORT_ENV, "24321")
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(rust, "model_facts", lambda args: {"model_path": args.model_path})
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"data_parallel_size": 1, "sglang_version": "x"}
+        rust.SglangLauncher,
+        "facts",
+        lambda self, args: {
+            "model_path": args.model_path,
+            "data_parallel_size": 1,
+            "sglang_version": "x",
+        },
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: "/tok")
     supervised: dict = {}
@@ -860,9 +914,14 @@ def test_serve_rust_wires_the_server_the_scheduler_and_the_supervisor(monkeypatc
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setenv(rust.HANDSHAKE_PORT_ENV, "24321")
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(rust, "model_facts", lambda args: {"model_path": args.model_path})
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"data_parallel_size": 1, "sglang_version": "x"}
+        rust.SglangLauncher,
+        "facts",
+        lambda self, args: {
+            "model_path": args.model_path,
+            "data_parallel_size": 1,
+            "sglang_version": "x",
+        },
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: "/tok")
     launched = {}
@@ -874,7 +933,7 @@ def test_serve_rust_wires_the_server_the_scheduler_and_the_supervisor(monkeypatc
 
     monkeypatch.setattr(rust, "launch_scheduler_ranks", fake_launch)
 
-    async def fake_supervise(server, engine, *, drain_secs):
+    async def fake_supervise(server, engine, *, drain_secs, **_kwargs):
         assert isinstance(server, FakeServer) and engine == "engine"
         return 7
 
@@ -927,9 +986,14 @@ def _run_serve_rust(monkeypatch, tmp_path, *, real_facts: bool = False, args=Non
     if real_facts:
         monkeypatch.setattr(rust, "_model_config", lambda args: _model_config())
     else:
-        monkeypatch.setattr(rust, "model_facts", lambda args: {"model_path": args.model_path})
         monkeypatch.setattr(
-            rust, "server_facts", lambda args: {"data_parallel_size": 1, "sglang_version": "x"}
+            rust.SglangLauncher,
+            "facts",
+            lambda self, args: {
+                "model_path": args.model_path,
+                "data_parallel_size": 1,
+                "sglang_version": "x",
+            },
         )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: "/tok")
     monkeypatch.setattr(
@@ -962,18 +1026,20 @@ def test_serve_rust_holds_readiness_for_the_planned_warm_up(monkeypatch, tmp_pat
     _run_serve_rust(monkeypatch, tmp_path, real_facts=True)
     recorded = _run_serve_rust.recorded
     assert recorded["server"].ready == [] and recorded["server"].serving == []
-    assert recorded["supervise_kwargs"] == {}
+    assert "warmup" not in recorded["supervise_kwargs"]
+    assert recorded["supervise_kwargs"]["linger_secs"] == rust_lifecycle.DRAIN_LINGER_SECS
 
 
 def test_a_disaggregation_role_plans_its_warm_up_without_a_peer(monkeypatch, tmp_path):
-    """A prefill or decode leg plans the warm-up as a single engine does and
+    """A prefill or decode side plans the warm-up as a single engine does and
     holds readiness for it; the plan's inputs carry the engine's stand-in
-    bootstrap host, so the requests are bound for nobody and the leg warms up
+    bootstrap host, so the requests are bound for nobody and the side warms up
     before its peer is there."""
-    monkeypatch.setitem(
-        sys.modules,
+    _install(
+        monkeypatch,
         "sglang.srt.disaggregation.utils",
-        SimpleNamespace(FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+        FAKE_BOOTSTRAP_HOST="2.2.2.2",
+        DisaggregationMode=object,
     )
     planned = {}
     plan_for = rust_lifecycle.plan_for
@@ -1230,7 +1296,7 @@ def test_a_language_only_launch_plans_the_warm_up_as_a_plain_worker(monkeypatch)
     the first forward of a fresh scheduler is paid before the health flips,
     not by the first request. The encoder-only role is the engine's own
     server and plans nothing."""
-    monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: None)  # no image leg here
+    monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: None)  # no image request here
     launcher = rust.SglangLauncher()
     facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 1024}
     language_side = launcher.warmup_inputs(
@@ -1253,7 +1319,7 @@ def test_a_language_only_launch_ends_its_warm_up_with_one_image_through_the_enco
     the text shapes of a single engine and ends them with one image through
     the encoders, built from the model's own template (the scheduler's media
     path has a first-use cost no text request reaches); the wire gets that
-    material. A template without an image placeholder leaves the leg out; a
+    material. A template without an image placeholder leaves the media request out; a
     plain worker and the encoder-only role never render the prompt."""
     facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 1024}
     language = _server_args(
@@ -1294,10 +1360,82 @@ def test_a_language_only_launch_ends_its_warm_up_with_one_image_through_the_enco
     wire.close()
     # A plain worker and the encoder-only role never render the prompt.
     monkeypatch.setattr(
-        rust, "media_warmup", lambda *args, **kwargs: pytest.fail("no image leg on this worker")
+        rust, "media_warmup", lambda *args, **kwargs: pytest.fail("no image request on this worker")
     )
     assert rust.SglangLauncher().warmup_inputs(_server_args(), facts).media_leg is False
     assert rust.SglangLauncher().warmup_inputs(_server_args(encoder_only=True), facts) is None
+
+
+def test_the_sglang_launcher_reads_and_validates_the_prefill_step_warmup_knob(monkeypatch):
+    """SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP is validated in prepare before
+    any engine work and flows into WarmupInputs.prefill_only_step on a prefill
+    side (probe the sender by default, with on/off overrides)."""
+    from smg_grpc_servicer.sglang import compat
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
+
+    monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
+    monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+    prefill_args = _server_args(disaggregation_mode="prefill", chunked_prefill_size=4096)
+
+    # Unset (auto) stays minimal when standin_kv_freed is False, and enables the
+    # prefill ladder when standin_kv_freed is True.
+    monkeypatch.delenv(rust.PREFILL_STEP_ENV, raising=False)
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: False)
+    default_launcher = rust.SglangLauncher()
+    default_launcher.prepare(prefill_args)
+    assert default_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is False
+
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: True)
+    auto_launcher = rust.SglangLauncher()
+    auto_launcher.prepare(prefill_args)
+    assert auto_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is True
+
+    monkeypatch.setenv(rust.PREFILL_STEP_ENV, "off")
+    off_launcher = rust.SglangLauncher()
+    off_launcher.prepare(prefill_args)
+    assert off_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is False
+
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: False)
+    monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
+    opted_launcher = rust.SglangLauncher()
+    opted_launcher.prepare(prefill_args)
+    assert opted_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is True
+
+    monkeypatch.setenv(rust.PREFILL_STEP_ENV, "bogus")
+    with pytest.raises(rust.ServicerConfigError, match=rust.PREFILL_STEP_ENV):
+        rust.SglangLauncher().prepare(prefill_args)
+
+
+def test_the_sglang_launcher_resolves_server_args_before_reading_warmup_step(monkeypatch):
+    """SglangLauncher.warmup_inputs triggers resolve_once() when unresolved so
+    resolved chunked_prefill_size reaches the warm-up planner, and skips re-running
+    once _resolution_finished is set."""
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
+
+    monkeypatch.setattr(
+        sglang_warmup, "resolved_server_args", lambda args: getattr(args, "resolved", args)
+    )
+    calls = []
+    args = _server_args(chunked_prefill_size=None, max_prefill_tokens=None)
+
+    def resolve_once():
+        calls.append("resolve_once")
+        args.resolved = _server_args(chunked_prefill_size=8192)
+        args._resolution_finished = True
+
+    args.resolve_once = resolve_once
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+
+    launcher = rust.SglangLauncher()
+    inputs = launcher.warmup_inputs(args, facts)
+    assert inputs is not None and inputs.max_num_batched_tokens == 8192
+    assert calls == ["resolve_once"]
+
+    # Second call is a no-op once _resolution_finished is set.
+    inputs_again = launcher.warmup_inputs(args, facts)
+    assert inputs_again is not None and inputs_again.max_num_batched_tokens == 8192
+    assert calls == ["resolve_once"]
 
 
 def test_serve_rust_serves_a_prefill_decode_launch(monkeypatch, tmp_path):
@@ -1313,9 +1451,14 @@ def test_serve_rust_serves_a_prefill_decode_launch(monkeypatch, tmp_path):
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setenv(rust.HANDSHAKE_PORT_ENV, "24321")
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(rust, "model_facts", lambda args: {"model_path": args.model_path})
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"data_parallel_size": 1, "sglang_version": "x"}
+        rust.SglangLauncher,
+        "facts",
+        lambda self, args: {
+            "model_path": args.model_path,
+            "data_parallel_size": 1,
+            "sglang_version": "x",
+        },
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: "/tok")
     launched = {}
@@ -1325,16 +1468,17 @@ def test_serve_rust_serves_a_prefill_decode_launch(monkeypatch, tmp_path):
         lambda server_args, *, handshake_port: launched.setdefault("args", server_args),
     )
 
-    async def fake_supervise(server, engine, *, drain_secs):
+    async def fake_supervise(server, engine, *, drain_secs, **_kwargs):
         return 0
 
     monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
     # The warm-up planner reads the engine's stand-in bootstrap host on a
     # disaggregation role (the facts here carry no vocabulary: nothing planned).
-    monkeypatch.setitem(
-        sys.modules,
+    _install(
+        monkeypatch,
         "sglang.srt.disaggregation.utils",
-        SimpleNamespace(FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+        FAKE_BOOTSTRAP_HOST="2.2.2.2",
+        DisaggregationMode=object,
     )
     for mode in ("prefill", "decode"):
         args = _server_args(disaggregation_mode=mode)
@@ -1362,9 +1506,14 @@ def test_a_launch_that_fails_stops_the_already_bound_server(monkeypatch, tmp_pat
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setenv(rust.HANDSHAKE_PORT_ENV, "24321")
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(rust, "model_facts", lambda args: {"model_path": args.model_path})
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"data_parallel_size": 1, "sglang_version": "x"}
+        rust.SglangLauncher,
+        "facts",
+        lambda self, args: {
+            "model_path": args.model_path,
+            "data_parallel_size": 1,
+            "sglang_version": "x",
+        },
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: "/tok")
 
@@ -1405,6 +1554,12 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
 
 def test_native_media_processor_launch_options(monkeypatch):
     """Forward native processor settings and enforce positive admission limits."""
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+    from smg_grpc_servicer.sglang import mm_defaults
+
+    fetch_env_vars = tuple(env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3])
+    for name in fetch_env_vars:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SMG_SGLANG_MM_PROCESSOR", "smg")
     monkeypatch.setenv("SMG_SGLANG_MM_MAX_INFLIGHT", "8")
     monkeypatch.setattr(rust, "_model_config", lambda _: SimpleNamespace(dtype="bfloat16"))
@@ -1415,7 +1570,52 @@ def test_native_media_processor_launch_options(monkeypatch):
     assert options["smg_media_processor"]["model_dir"] == str(_server_args().model_path)
     assert options["smg_media_processor"]["max_inflight"] == 8
     assert options["smg_media_processor"]["engine_item_limits"] == {"image": 2, "video": 1}
+    assert options["smg_media_processor"]["fetch_timeout_ms"] == 10_000
+    assert options["smg_media_processor"]["video_fetch_timeout_ms"] == 30_000
+    assert options["smg_media_processor"]["fetch_max_retries"] == 0
+    assert options["smg_media_processor"]["fetch_initial_backoff_ms"] == 50
+    assert options["smg_media_processor"]["fetch_max_backoff_ms"] == 5_000
     assert "encode_dispatcher" not in options
+
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "20000")
+    monkeypatch.setenv("SMG_MM_VIDEO_FETCH_TIMEOUT_MS", "60000")
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_MAX_RETRIES", "2")
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS", "100")
+    monkeypatch.setenv("SMG_MM_FETCH_MAX_BACKOFF_MS", "1500")
+    custom = rust.SglangLauncher().server_extras(
+        _server_args(limit_mm_data_per_request={"image": 2, "video": 1}), "/tok"
+    )
+    assert custom["smg_media_processor"]["fetch_timeout_ms"] == 20_000
+    assert custom["smg_media_processor"]["video_fetch_timeout_ms"] == 60_000
+    assert custom["smg_media_processor"]["fetch_max_retries"] == 2
+    assert custom["smg_media_processor"]["fetch_initial_backoff_ms"] == 100
+    assert custom["smg_media_processor"]["fetch_max_backoff_ms"] == 1_500
+
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS", "50")
+    monkeypatch.delenv("SMG_SGLANG_MM_DTYPE", raising=False)
+    model_config_called = False
+    threads_called = False
+
+    def fail_model_config(_):
+        nonlocal model_config_called
+        model_config_called = True
+        raise AssertionError("_model_config must not run on invalid fetch env")
+
+    def fail_threads():
+        nonlocal threads_called
+        threads_called = True
+        raise AssertionError("configure_threads must not run on invalid fetch env")
+
+    monkeypatch.setattr(rust, "_model_config", fail_model_config)
+    monkeypatch.setattr("smg_grpc_servicer.sglang.mm_defaults.configure_threads", fail_threads)
+    with pytest.raises(ServicerConfigError, match="SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS"):
+        rust.SglangLauncher().server_extras(_server_args(), "/tok")
+    assert not model_config_called
+    assert not threads_called
+    monkeypatch.setattr(rust, "_model_config", lambda _: SimpleNamespace(dtype="bfloat16"))
+    monkeypatch.setattr("smg_grpc_servicer.sglang.mm_defaults.configure_threads", lambda: None)
+    for env_name in fetch_env_vars:
+        monkeypatch.delenv(env_name, raising=False)
     with pytest.raises(ValueError, match="encode disaggregation"):
         rust.SglangLauncher().server_extras(
             _server_args(language_only=True, encoder_transfer_backend="zmq_to_scheduler"),
@@ -1435,6 +1635,10 @@ def test_native_media_processor_launch_options(monkeypatch):
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
 def test_native_media_dtype(monkeypatch, dtype):
     """Pass each supported vision dtype to the native worker."""
+    from smg_grpc_servicer.sglang import mm_defaults
+
+    for name in (env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3]):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SMG_SGLANG_MM_PROCESSOR", "smg")
     monkeypatch.setenv("SMG_SGLANG_MM_DTYPE", dtype)
     options = rust.SglangLauncher().server_extras(_server_args(), "/tok")
@@ -1447,3 +1651,736 @@ def test_native_media_dtype_rejects_unknown(monkeypatch):
     monkeypatch.setenv("SMG_SGLANG_MM_DTYPE", "fp8")
     with pytest.raises(ValueError, match="SMG_SGLANG_MM_DTYPE"):
         rust.SglangLauncher().server_extras(_server_args(), "/tok")
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_launcher_facts_share_resolved_dtype(monkeypatch, dtype):
+    """Read ModelConfig once and publish its effective dtype in server facts."""
+    calls = []
+
+    def config(args):
+        calls.append(args)
+        return _model_config(dtype="torch." + dtype)
+
+    monkeypatch.setattr(rust, "_model_config", config)
+    args = _server_args()
+    facts = rust.SglangLauncher().facts(args)
+    assert calls == [args]
+    assert json.loads(facts["server_args_json"])["multimodal_encoder_dtype"] == dtype
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the metrics port among
+    them, which ``target.port`` does not cover): the launcher passes them on
+    to the publishers' draw."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    args = _server_args(kv_events_config=None)
+    assert rust.SglangLauncher().kv_events_default(args, exclude=(29100,)) is not None
+    assert {30011, 29100} <= asked[-1]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "ports"),
+    [
+        ({"enable_metrics": True}, (30012,)),
+        ({"enable_metrics": True, "smg_http_sidecar_port": 29300}, (29300,)),
+        ({"enable_metrics": False}, ()),
+        ({}, ()),
+        (
+            {"disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 20000},
+            (20000,),
+        ),
+        ({"disaggregation_mode": "decode", "disaggregation_bootstrap_port": 20000}, ()),
+        ({"language_only": True, "encoder_bootstrap_port": 20001}, (20001,)),
+        ({"language_only": True}, (8997,)),
+        (
+            {
+                "enable_metrics": True,
+                "disaggregation_mode": "prefill",
+                "disaggregation_bootstrap_port": 20000,
+            },
+            (20000, 30012),
+        ),
+    ],
+    ids=[
+        "default-port",
+        "named-port",
+        "metrics-off",
+        "no-flag",
+        "prefill-bootstrap",
+        "decode-no-bootstrap",
+        "encoder-bootstrap",
+        "encoder-bootstrap-default",
+        "bootstrap-and-metrics",
+    ],
+)
+def test_the_launcher_names_the_scheduler_metrics_port_it_binds_beside_the_engine(overrides, ports):
+    """The launcher binds these beside the engine after the port draws: a
+    prefill side's bootstrap server, a language-side worker's encoder
+    bootstrap server, and under --enable-metrics the scheduler's metrics at
+    the sidecar's port once the ranks started (``launch``). ``serve`` keeps
+    the draws clear of them."""
+    assert rust.SglangLauncher().listener_ports(_server_args(**overrides)) == ports
+
+
+# ---------------------------------------------------------------------------
+# Multi-node DP / EP and TP/PP support
+# ---------------------------------------------------------------------------
+
+
+def _multinode_args(**overrides):
+    base = {
+        "nnodes": 2,
+        "node_rank": 0,
+        "dist_init_addr": "10.0.0.1:20000",
+        "tp_size": 16,
+        "dp_size": 16,
+        "enable_dp_attention": True,
+    }
+    base.update(overrides)
+    return _server_args(**base)
+
+
+class _FakeFollowerEngine:
+    def __init__(self, *, exit_on_poll: int | None = None, exit_code: int = 0):
+        self.terminated = False
+        self.polls = 0
+        self._exit_on_poll = exit_on_poll
+        self._exit_code = exit_code
+
+    def poll(self):
+        self.polls += 1
+        if self._exit_on_poll is not None and self.polls >= self._exit_on_poll:
+            return self._exit_code
+        return None
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill_descendants(self):
+        return 0
+
+
+def test_resolve_multinode_plan_returns_none_for_single_node():
+    assert rust.resolve_multinode_plan(_server_args(nnodes=1, node_rank=0)) is None
+    assert rust.resolve_multinode_plan(_server_args()) is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_port", "expected_addr"),
+    [
+        ({}, 20029, "tcp://10.0.0.1:20029"),
+        (
+            {"node_rank": 1, "dp_size": 1, "attn_dp_size": 16, "enable_dp_attention": False},
+            20029,
+            "tcp://10.0.0.1:20029",
+        ),
+        (
+            {"dist_init_addr": "[fd00::1]:65520"},
+            65520 - rust.MULTINODE_HANDSHAKE_PORT_DELTA,
+            f"tcp://[fd00::1]:{65520 - rust.MULTINODE_HANDSHAKE_PORT_DELTA}",
+        ),
+        ({"dist_init_addr": "192.0.2.1:020000"}, 20029, "tcp://192.0.2.1:20029"),
+    ],
+    ids=["v0.5.21-dp-attention", "v0.5.23-attn-dp", "ipv6-wraparound", "zero-padded-port"],
+)
+def test_resolve_multinode_plan_accepts_multinode_dp_attention(
+    overrides, expected_port, expected_addr
+):
+    plan = rust.resolve_multinode_plan(_multinode_args(**overrides))
+    assert plan is not None
+    assert plan.uses_tcp_transport is True
+    assert plan.handshake_port == expected_port
+    assert plan.handshake_address == expected_addr
+
+
+def test_resolve_multinode_plan_pure_tp_keeps_same_host_ipc_on_leader():
+    plan = rust.resolve_multinode_plan(_multinode_args(dp_size=1, enable_dp_attention=False))
+    assert plan is not None
+    assert plan.uses_tcp_transport is False
+    assert plan.handshake_address is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "handshake_port", "excluded_ports", "match"),
+    [
+        ({"nnodes": 0}, None, (), "--nnodes"),
+        ({"nnodes": True}, None, (), "--nnodes"),
+        ({"node_rank": -1}, None, (), "--node-rank"),
+        ({"node_rank": 2}, None, (), "--node-rank"),
+        ({"node_rank": True}, None, (), "--node-rank"),
+        ({"use_ray": True}, None, (), "--use-ray"),
+        ({"ep_join_mode": "scale"}, None, (), "elastic EP"),
+        ({"elastic_ep_backend": "mooncake"}, None, (), "elastic EP"),
+        ({"dwdp_size": 16}, None, (), "DWDP"),
+        (
+            {"tp_size": 8, "dp_size": 2, "enable_dp_attention": False},
+            None,
+            (),
+            "plain data-parallel",
+        ),
+        ({"nnodes": 3, "tp_size": 8, "dp_size": 8}, None, (), "divisible by --nnodes"),
+        ({"dist_init_addr": None}, None, (), "--dist-init-addr"),
+        ({"dist_init_addr": "tcp://10.0.0.1:20000"}, None, (), "without scheme"),
+        ({"dist_init_addr": "127.0.0.1:20000"}, None, (), "non-loopback"),
+        ({"dist_init_addr": "0.0.0.0:20000"}, None, (), "non-loopback"),
+        ({"dist_init_addr": "leader..cluster:20000"}, None, (), "invalid hostname"),
+        ({"dist_init_addr": "10.0.0.1:²"}, None, (), "port 1..65535"),
+        ({"dist_init_addr": f"10.0.0.1:{'0' * 4301}1"}, None, (), "port 1..65535"),
+        ({"dist_init_addr": "10.0.0.1:65523"}, None, (), "overflows"),
+        ({}, 20013, (), "conflicts with distributed"),
+        ({}, 30011, (30011,), "conflicts with distributed or leader"),
+        ({}, None, (20000,), "conflict with SGLang's distributed ports"),
+        ({"dp_size": 1, "enable_dp_attention": False}, None, (20000,), "distributed ports"),
+    ],
+)
+def test_resolve_multinode_plan_rejects_invalid_configurations(
+    overrides, handshake_port, excluded_ports, match
+):
+    with pytest.raises(rust.ServicerConfigError, match=match):
+        rust.resolve_multinode_plan(
+            _multinode_args(**overrides),
+            handshake_port=handshake_port,
+            excluded_ports=excluded_ports,
+        )
+
+
+def test_resolve_multinode_plan_redacts_credentials_and_rejects_loopback_dns(monkeypatch):
+    with pytest.raises(rust.ServicerConfigError, match="without scheme, credentials") as exc_info:
+        rust.resolve_multinode_plan(
+            _multinode_args(dist_init_addr="alice:supersecret@10.0.0.1:20000")
+        )
+    assert "supersecret" not in str(exc_info.value)
+    assert "alice" not in str(exc_info.value)
+
+    monkeypatch.setattr(rust, "hostname_resolves_only_loopback", lambda host: host == "h200-1")
+    for rank in (0, 1):
+        with pytest.raises(rust.ServicerConfigError, match="routable non-loopback"):
+            rust.resolve_multinode_plan(
+                _multinode_args(node_rank=rank, dist_init_addr="h200-1:20000")
+            )
+
+
+@pytest.mark.parametrize(
+    ("kv_config", "excluded_ports", "match"),
+    [
+        ({"publisher": "zmq", "endpoint": "tcp://*:0"}, (), "ephemeral port 0"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:²"}, (), "port 1..65535"),
+        ({"publisher": "zmq", "endpoint": "ipc:///tmp/kv.sock"}, (), "requires a tcp://"),
+        ({"publisher": "zmq", "endpoint": "tcp://127.0.0.1:5557"}, (), "loopback"),
+        (
+            {"publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://127.1:5657"},
+            (),
+            "loopback",
+        ),
+        ({"publisher": "zmq", "endpoint": "tcp://[::]:5557"}, (), "IPv6"),
+        ({"publisher": "zmq", "endpoint": "tcp://10.0.0.1:5557"}, (), "connects instead"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:5557", "bind": False}, (), "bind=false"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:5557", "bind": "false"}, (), "bind=false"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:5557", "bind": 0}, (), "bind=false"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:5557", "bind": "f"}, (), "bind=false"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:65530"}, (), "exceeding 65535"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:20025"}, (), "leader handshake"),
+        ({"publisher": "zmq", "endpoint": "tcp://*:30005"}, (30011,), "local listener"),
+        (
+            {"publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5564"},
+            (),
+            "overlap on node 0",
+        ),
+        ({"publisher": "zmq", "endpoint": " tcp://*:5557"}, (), "whitespace"),
+    ],
+)
+def test_resolve_multinode_plan_rejects_invalid_kv_events(
+    monkeypatch, kv_config, excluded_ports, match
+):
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: True)
+    args = _multinode_args(kv_events_config=json.dumps(kv_config))
+    with pytest.raises(rust.ServicerConfigError, match=match):
+        rust.resolve_multinode_plan(args, excluded_ports=excluded_ports)
+
+
+def test_resolve_multinode_plan_validates_kv_bind_and_cross_host_port_reuse(monkeypatch):
+    # Concrete bind=true requires v0.5.23+ KVEventsConfig.bind support.
+    concrete_args = _multinode_args(
+        tp_size=4,
+        dp_size=4,
+        kv_events_config=json.dumps(
+            {"publisher": "zmq", "endpoint": "tcp://10.0.0.1:5557", "bind": True}
+        ),
+    )
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: False)
+    with pytest.raises(rust.ServicerConfigError, match="connects instead"):
+        rust.resolve_multinode_plan(concrete_args)
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: True)
+    assert rust.resolve_multinode_plan(concrete_args) is not None
+
+    # 2 nodes x 1 rank/node: node 0 binds 5557/5558, node 1 binds 5558/5559 (disjoint per host).
+    follower_args = _multinode_args(
+        node_rank=1,
+        tp_size=2,
+        dp_size=2,
+        kv_events_config=json.dumps(
+            {"publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5558"}
+        ),
+    )
+    assert rust.resolve_multinode_plan(follower_args, excluded_ports=(30012,)) is not None
+    with pytest.raises(rust.ServicerConfigError, match="local listener"):
+        rust.resolve_multinode_plan(follower_args, excluded_ports=(5558,))
+
+    # v0.5.21 ignores `bind`, so wildcard PUB with bind=False still binds and is accepted;
+    # whitespace-padded " true " fails Pydantic bool coercion and is rejected for concrete PUBs.
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: False)
+    assert (
+        rust.resolve_multinode_plan(
+            _multinode_args(
+                tp_size=4,
+                dp_size=4,
+                kv_events_config=json.dumps(
+                    {"publisher": "zmq", "endpoint": "tcp://*:5557", "bind": False}
+                ),
+            )
+        )
+        is not None
+    )
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: True)
+    with pytest.raises(rust.ServicerConfigError, match="connects instead"):
+        rust.resolve_multinode_plan(
+            _multinode_args(
+                tp_size=4,
+                dp_size=4,
+                kv_events_config=json.dumps(
+                    {"publisher": "zmq", "endpoint": "tcp://10.0.0.1:5557", "bind": " true "}
+                ),
+            )
+        )
+
+    # Leader-only handshake (20029) and broadcast (20013) reservations collide only with node 0's
+    # KV ranks, so base 20028 and base 20012 succeed on both nodes while 20013 is rejected on 0.
+    for rank in (0, 1):
+        for base in (20028, 20012):
+            cross_hs = _multinode_args(
+                node_rank=rank,
+                tp_size=2,
+                dp_size=2,
+                kv_events_config=json.dumps({"publisher": "zmq", "endpoint": f"tcp://*:{base}"}),
+            )
+            assert rust.resolve_multinode_plan(cross_hs) is not None
+    with pytest.raises(rust.ServicerConfigError, match="leader handshake"):
+        rust.resolve_multinode_plan(
+            _multinode_args(
+                node_rank=0,
+                tp_size=2,
+                dp_size=2,
+                kv_events_config=json.dumps({"publisher": "zmq", "endpoint": "tcp://*:20013"}),
+            )
+        )
+
+    # KV endpoint credential redaction: never log userinfo in validation errors.
+    cred_args = _multinode_args(
+        kv_events_config=json.dumps(
+            {"publisher": "zmq", "endpoint": "tcp://bob:topsecret@10.0.0.1:5557"}
+        )
+    )
+    with pytest.raises(rust.ServicerConfigError, match="userinfo") as exc_info:
+        rust.resolve_multinode_plan(cred_args)
+    assert "topsecret" not in str(exc_info.value)
+
+    # Pure TP/PP leader validates explicit handshake and local KV bind collisions,
+    # while allowing non-overlapping concrete bind hosts and outbound connect PUBs.
+    pure_tp_kw = {"dp_size": 1, "enable_dp_attention": False, "tp_size": 2}
+    with pytest.raises(rust.ServicerConfigError, match="leader handshake port"):
+        rust.resolve_multinode_plan(
+            _multinode_args(**pure_tp_kw), handshake_port=30011, excluded_ports=(30011,)
+        )
+    with pytest.raises(rust.ServicerConfigError, match="distributed or handshake port"):
+        rust.resolve_multinode_plan(
+            _multinode_args(
+                **pure_tp_kw,
+                kv_events_config=json.dumps({"publisher": "zmq", "endpoint": "tcp://*:20000"}),
+            )
+        )
+    # v0.5.21 drops `bind`, so wildcard + bind=False still binds locally and collides.
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: False)
+    with pytest.raises(rust.ServicerConfigError, match="distributed or handshake port"):
+        rust.resolve_multinode_plan(
+            _multinode_args(
+                **pure_tp_kw,
+                kv_events_config=json.dumps(
+                    {"publisher": "zmq", "endpoint": "tcp://*:31001", "bind": False}
+                ),
+            ),
+            handshake_port=31001,
+        )
+    # v0.5.23 honors `bind`: non-127.0.0.1 concrete binds and bind=False don't hit 127.0.0.1
+    # handshake, while 127.0.0.1 binds still collide with both handshake and wildcard dist_init.
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: True)
+    for ok_cfg in (
+        {"publisher": "zmq", "endpoint": "tcp://192.0.2.1:31001", "bind": True},
+        {"publisher": "zmq", "endpoint": "tcp://127.0.0.2:31001", "bind": True},
+        {"publisher": "zmq", "endpoint": "tcp://[::1]:31001", "bind": True},
+        {"publisher": "zmq", "endpoint": "tcp://*:31001", "bind": False},
+        {"publisher": "zmq", "endpoint": "tcp://192.0.2.1:20000"},
+    ):
+        assert (
+            rust.resolve_multinode_plan(
+                _multinode_args(**pure_tp_kw, kv_events_config=json.dumps(ok_cfg)),
+                handshake_port=31001,
+            )
+            is not None
+        )
+    for bad_cfg in (
+        {"publisher": "zmq", "endpoint": "tcp://127.0.0.1:20000", "bind": True},
+        {"publisher": "zmq", "endpoint": "tcp://127.0.0.1:31001", "bind": True},
+    ):
+        with pytest.raises(rust.ServicerConfigError, match="distributed or handshake port"):
+            rust.resolve_multinode_plan(
+                _multinode_args(**pure_tp_kw, kv_events_config=json.dumps(bad_cfg)),
+                handshake_port=31001,
+            )
+
+
+def test_default_kv_events_config_skips_multinode_dp_when_requested(monkeypatch):
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    args = _multinode_args(kv_events_config=None)
+    assert rust.default_kv_events_config(args, skip_multinode=True) is None
+    assert args.kv_events_config is None
+
+
+def test_launcher_uses_tcp_endpoints_on_multinode_dp_leader(monkeypatch):
+    args = _multinode_args()
+    knobs = rust_lifecycle.LauncherKnobs(
+        handshake_port=None,
+        drain_secs=30.0,
+        startup_timeout_secs=60.0,
+        startup_ceiling_secs=3600.0,
+        silence_timeout_secs=300.0,
+        prefill_tokens_per_sec=2000,
+        socket_dir="/tmp/smg-test",
+    )
+    launcher = rust.SglangLauncher()
+    ipc_base, handshake_addr, handshake_port = launcher.engine_endpoints(
+        args, knobs, {"data_parallel_size": 16}, listener_ports=(30011,)
+    )
+    assert (ipc_base, handshake_addr, handshake_port) == (
+        "tcp://10.0.0.1:20029",
+        "tcp://10.0.0.1:20029",
+        20029,
+    )
+    launched: list[dict] = []
+    monkeypatch.setattr(
+        rust, "launch_scheduler_ranks", lambda _args, **kw: launched.append(kw) or "engine"
+    )
+    monkeypatch.setattr(rust, "serve_scheduler_metrics", lambda _args: None)
+    assert launcher.launch(args, handshake_port, {"data_parallel_size": 16}) == "engine"
+    assert launched == [{"handshake_port": 20029, "handshake_address": "tcp://10.0.0.1:20029"}]
+
+    # Pure multi-node TP/PP excludes SGLang distributed ports from automatic handshake allocation.
+    seen_exclude: list[tuple[int | None, ...]] = []
+
+    def _fake_free_port(*, exclude=()):
+        seen_exclude.append(tuple(exclude))
+        return 41234
+
+    monkeypatch.setattr(rust_lifecycle, "free_port", _fake_free_port)
+    pure_tp_args = _multinode_args(
+        dp_size=1,
+        enable_dp_attention=False,
+        tp_size=2,
+        dist_init_addr="192.0.2.1:39999",
+        nccl_port=40123,
+    )
+    _, tp_handshake_addr, tp_handshake_port = launcher.engine_endpoints(
+        pure_tp_args, knobs, {"data_parallel_size": 1}, listener_ports=(30011,)
+    )
+    assert tp_handshake_addr == "tcp://127.0.0.1:41234"
+    assert tp_handshake_port == 41234
+    assert len(seen_exclude) == 1
+    assert {30011, 39999, 40123}.issubset(set(seen_exclude[0]))
+
+
+def test_serve_rust_dispatches_follower_and_supervises_drain(monkeypatch):
+    args = _multinode_args(node_rank=1)
+    plan = rust.resolve_multinode_plan(args)
+    assert plan is not None
+    monkeypatch.setattr(rust, "serve_scheduler_metrics", lambda _args: None)
+    monkeypatch.setattr(rust, "_FOLLOWER_POLL_SECS", 0.01)
+
+    # Unsolicited rank exit (even with exit code 0) fails with 1 and skips gRPC server.
+    seen: list[str | None] = []
+    unsolicited = _FakeFollowerEngine(exit_on_poll=2, exit_code=0)
+    monkeypatch.setattr(
+        rust,
+        "launch_scheduler_ranks",
+        lambda _args, *, handshake_address=None, **_kw: (
+            seen.append(handshake_address) or unsolicited
+        ),
+    )
+    assert asyncio.run(rust.serve_rust(args)) == 1
+    assert seen == ["tcp://10.0.0.1:20029"]
+
+    # First SIGTERM keeps follower alive until ranks exit during leader drain.
+    draining = _FakeFollowerEngine(exit_on_poll=3, exit_code=1)
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", lambda *_a, **_kw: draining)
+
+    async def run_drain(*, cut_now: bool = False, drain_secs: float | None = 5.0) -> int:
+        stop = asyncio.Event()
+        cut = asyncio.Event()
+        stop.set()
+        if cut_now:
+            cut.set()
+        return await rust.serve_follower(
+            args, plan, stop_event=stop, drain_cut=cut, drain_secs=drain_secs, poll_secs=0.01
+        )
+
+    assert asyncio.run(run_drain()) == 0
+    assert draining.polls >= 3
+
+    # Second signal cuts drain immediately.
+    cut_engine = _FakeFollowerEngine(exit_on_poll=None)
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", lambda *_a, **_kw: cut_engine)
+    assert asyncio.run(run_drain(cut_now=True, drain_secs=60.0)) == 0
+    assert cut_engine.polls <= 1
+    assert cut_engine.terminated is True
+
+    # DRAIN_SECS=0 bounds follower drain even when DRAIN_LINGER_SECS is large.
+    monkeypatch.setenv(rust.DRAIN_SECS_ENV, "0")
+    monkeypatch.setenv(rust.DRAIN_LINGER_SECS_ENV, "60")
+    zero_engine = _FakeFollowerEngine(exit_on_poll=None)
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", lambda *_a, **_kw: zero_engine)
+    assert asyncio.run(run_drain(drain_secs=None)) == 0
+    assert zero_engine.polls <= 1
+    assert zero_engine.terminated is True
+
+    # Off-main-thread serve_follower skips process signal handler installation.
+    off_thread_rc: list[int] = []
+    off_engine = _FakeFollowerEngine(exit_on_poll=2, exit_code=0)
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", lambda *_a, **_kw: off_engine)
+
+    def _run_off_thread():
+        off_thread_rc.append(asyncio.run(rust.serve_follower(args, plan, poll_secs=0.01)))
+
+    worker = threading.Thread(target=_run_off_thread)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert off_thread_rc == [1]
+
+
+def test_serve_follower_off_main_thread_serves_scheduler_metrics(monkeypatch):
+    prometheus_client = pytest.importorskip("prometheus_client")
+    import subprocess
+    import urllib.request
+
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    metrics_args = _multinode_args(
+        node_rank=1,
+        host="127.0.0.1",
+        port=30010,
+        smg_http_sidecar_port=30011,
+        enable_metrics=True,
+    )
+    plan = rust.resolve_multinode_plan(metrics_args)
+    assert plan is not None
+
+    ready = threading.Event()
+    bound_ports: list[int] = []
+    real_start_http_server = prometheus_client.start_http_server
+
+    def _start_on_ephemeral(_port, *, addr="", registry=None):
+        server, thread = real_start_http_server(0, addr=addr, registry=registry)
+        bound_ports.append(server.server_port)
+        ready.set()
+        return server, thread
+
+    monkeypatch.setattr(prometheus_client, "start_http_server", _start_on_ephemeral)
+
+    engine = _FakeFollowerEngine(exit_on_poll=None)
+    recorded_dirs: list[str | None] = []
+
+    def _fake_launch(*_a, **_kw):
+        prom_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        recorded_dirs.append(prom_dir)
+        assert prom_dir
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from prometheus_client import Counter; "
+                'Counter("sglang:follower_test_tokens", "Follower tokens").inc(7)',
+            ],
+            env={**os.environ, "PROMETHEUS_MULTIPROC_DIR": prom_dir},
+            check=True,
+            timeout=30,
+        )
+        return engine
+
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", _fake_launch)
+
+    holder = {}
+    rc: list[int] = []
+
+    def _run_off_thread():
+        async def _entry() -> int:
+            stop = asyncio.Event()
+            cut = asyncio.Event()
+            cut.set()
+            holder["loop"] = asyncio.get_running_loop()
+            holder["stop"] = stop
+            return await rust.serve_follower(
+                metrics_args,
+                plan,
+                stop_event=stop,
+                drain_cut=cut,
+                drain_secs=0.0,
+                poll_secs=0.01,
+            )
+
+        rc.append(asyncio.run(_entry()))
+
+    worker = threading.Thread(target=_run_off_thread)
+    worker.start()
+    try:
+        assert ready.wait(timeout=35.0)
+        assert len(bound_ports) == 1
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{bound_ports[0]}/metrics", timeout=5
+        ) as resp:
+            scraped = resp.read().decode()
+        assert "sglang:follower_test_tokens_total 7.0" in scraped
+    finally:
+        if "loop" in holder:
+            holder["loop"].call_soon_threadsafe(holder["stop"].set)
+        worker.join(timeout=10.0)
+
+    assert rc == [0]
+    assert len(recorded_dirs) == 1 and recorded_dirs[0] is not None
+    assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+
+
+def test_start_bootstrap_server_skips_follower_nodes():
+    follower_prefill = _multinode_args(node_rank=1, disaggregation_mode="prefill")
+    assert rust.start_bootstrap_server(follower_prefill) is None
+
+
+def test_resolved_topology_controls_follower_dispatch_and_leader_rank_count(monkeypatch):
+    override_mod = types.ModuleType("sglang.srt.arg_groups.model_override_base")
+    override_mod.resolved_view = lambda args: getattr(args, "resolved", args)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.arg_groups", types.ModuleType("sglang.srt.arg_groups")
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.arg_groups.model_override_base", override_mod)
+
+    # Raw (nnodes=1, node_rank=0) resolving to follower (2, 1) dispatches to serve_follower
+    # instead of starting a second gRPC servicer.
+    follower_raw = _server_args(nnodes=1, node_rank=0, dp_size=1, attn_dp_size=2)
+    follower_raw.resolved = _multinode_args(
+        node_rank=1, tp_size=4, dp_size=1, attn_dp_size=4, enable_dp_attention=False
+    )
+    dispatched: list[int] = []
+
+    async def fake_serve_follower(_args, plan):
+        dispatched.append(plan.node_rank)
+        return 0
+
+    monkeypatch.setattr(rust, "serve_follower", fake_serve_follower)
+    assert asyncio.run(rust.SglangLauncher().serve(follower_raw)) == 0
+    assert dispatched == [1]
+
+    # Leader server_facts reports resolved data_parallel_size (4, not raw 2),
+    # publishes resolved (dp_size, attn_dp_size, enable_dp_attention) in
+    # server_args_json for gateway discovery, keeps max_running_requests on raw
+    # args, and warms all 4 resolved ranks.
+    leader_raw = _server_args(
+        nnodes=2,
+        node_rank=0,
+        dp_size=1,
+        attn_dp_size=2,
+        max_running_requests=None,
+    )
+    leader_raw.resolved = _multinode_args(
+        node_rank=0,
+        tp_size=4,
+        dp_size=1,
+        attn_dp_size=4,
+        enable_dp_attention=False,
+        max_running_requests=256,
+    )
+    facts = rust.server_facts(leader_raw)
+    assert facts["data_parallel_size"] == 4
+    assert facts["max_running_requests"] == 0
+    advertised = json.loads(facts["server_args_json"])
+    assert (advertised["dp_size"], advertised["attn_dp_size"]) == (1, 4)
+    warmup = rust.SglangLauncher().warmup_inputs(
+        leader_raw, {**facts, "is_generation": True, "max_context_length": 4096, "vocab_size": 1000}
+    )
+    assert warmup is not None and warmup.data_parallel_size == 4
+    assert warmup.max_num_seqs == 0
+
+    # Pinned decode warmup divides max_running_requests by the *resolved*
+    # attention-DP width for both SglangLauncher and ManagedLauncher.
+    from smg_grpc_servicer.sglang import epd_launcher
+
+    warmup_facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 1000}
+    shrunk_raw = _server_args(dp_size=1, attn_dp_size=4, max_running_requests=128)
+    shrunk_raw.resolved = _server_args(dp_size=1, attn_dp_size=1, max_running_requests=128)
+    shrunk_warmup = rust.SglangLauncher().warmup_inputs(shrunk_raw, warmup_facts)
+    assert shrunk_warmup is not None
+    assert (shrunk_warmup.data_parallel_size, shrunk_warmup.max_num_seqs) == (1, 128)
+
+    dwdp_raw = _server_args(dp_size=1, attn_dp_size=1, max_running_requests=128)
+    dwdp_raw.resolved = _server_args(dp_size=1, attn_dp_size=16, max_running_requests=128)
+    dwdp_warmup = rust.SglangLauncher().warmup_inputs(dwdp_raw, warmup_facts)
+    assert dwdp_warmup is not None
+    assert (dwdp_warmup.data_parallel_size, dwdp_warmup.max_num_seqs) == (16, 8)
+
+    managed_raw = _server_args(
+        dp_size=1, attn_dp_size=4, max_running_requests=128, language_only=True
+    )
+    managed_raw.resolved = _server_args(
+        dp_size=1, attn_dp_size=2, max_running_requests=128, language_only=True
+    )
+    managed_warmup = epd_launcher.launcher({"role": "decode"}).warmup_inputs(
+        managed_raw, warmup_facts
+    )
+    assert managed_warmup is not None
+    assert (managed_warmup.data_parallel_size, managed_warmup.max_num_seqs) == (2, 64)
+
+    # Legacy transition (dp_size=4, attn_dp_size=1, enable_dp_attention=True) ->
+    # (1, 4, False) updates all three serialized discovery fields.
+    legacy_raw = _server_args(
+        nnodes=2, node_rank=0, dp_size=4, attn_dp_size=1, enable_dp_attention=True
+    )
+    legacy_raw.resolved = _multinode_args(
+        node_rank=0, tp_size=4, dp_size=1, attn_dp_size=4, enable_dp_attention=False
+    )
+    legacy_advertised = json.loads(rust.server_facts(legacy_raw)["server_args_json"])
+    assert (
+        legacy_advertised["dp_size"],
+        legacy_advertised["attn_dp_size"],
+        legacy_advertised["enable_dp_attention"],
+    ) == (1, 4, False)
+
+    # Prefill guard validates resolved plain-DP replica topology.
+    prefill_raw = _server_args(
+        disaggregation_mode="prefill",
+        dp_size=1,
+        enable_dp_attention=False,
+        load_balance_method="round_robin",
+    )
+    prefill_raw.resolved = _server_args(
+        disaggregation_mode="prefill",
+        dp_size=2,
+        enable_dp_attention=False,
+        load_balance_method="round_robin",
+    )
+    with pytest.raises(rust.ServicerConfigError, match="plain data-parallel replicas"):
+        rust.refuse_epd_disaggregation(prefill_raw)

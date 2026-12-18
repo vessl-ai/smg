@@ -3,7 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde_json::Value;
 
@@ -11,7 +11,7 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateState, ThinkingKeyName, ThinkingToggle,
     },
-    traits::{MediaHandling, RendererCapabilities},
+    traits::{MediaHandling, RendererCapabilities, ToolTurn},
 };
 
 mod deepseek_common;
@@ -19,6 +19,7 @@ pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
 pub mod glm53;
+pub mod inkling2;
 pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
@@ -94,8 +95,9 @@ pub(crate) struct RendererProfile {
     /// The thinking switch and its default. The Jinja processor knows
     /// nothing of a native renderer, so the renderer states it.
     pub(crate) thinking_toggle: ThinkingToggle,
-    /// The kwarg the switch reads.
-    pub(crate) thinking_key_name: ThinkingKeyName,
+    /// The kwarg the switch reads; `None` for a renderer without a thinking
+    /// switch.
+    pub(crate) thinking_key_name: Option<ThinkingKeyName>,
     /// `chat_template_kwargs.reasoning_effort` values that switch thinking
     /// on, so the gateway's parser is armed from the kwarg as the prompt is;
     /// empty when the renderer takes only the protocol's own words.
@@ -121,9 +123,12 @@ impl RendererProfile {
     pub(crate) const NO_CAPABILITIES: RendererCapabilities = RendererCapabilities {
         media_handling: MediaHandling::Preprocess,
         enable_thinking_alias: false,
+        thinking_mode_words: false,
         native_assistant_continuation: false,
         raw_tool_call_arguments: false,
         leading_system_only: false,
+        json_requires_separate_reasoning: false,
+        json_requires_empty_assistant_prefix: false,
     };
 
     /// The behaviours of a renderer without a profile: the Jinja template,
@@ -167,9 +172,12 @@ impl TemplateAnswers<'_> {
     }
 
     pub(crate) fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
+        if let Some(renderer) = self.template.python_chat_renderer() {
+            return renderer.thinking_key();
+        }
         self.profile.map_or_else(
             || self.template.thinking_key_name(),
-            |profile| Some(profile.thinking_key_name),
+            |profile| profile.thinking_key_name,
         )
     }
 
@@ -206,17 +214,28 @@ impl TemplateAnswers<'_> {
     /// The profile's capabilities, or the Jinja template's: it continues a
     /// trailing assistant message the way the reference's
     /// `continue_final_message` does, takes a history call's arguments as the
-    /// text the request sent when it writes them that way, and handles media
-    /// as `media_handling` says (resolved by the tokenizer that owns the
-    /// template).
+    /// text the request sent when it writes them that way, reads
+    /// `enable_thinking` as the alias of its `thinking` switch and a
+    /// `thinking_mode` of `"thinking"` or `"chat"` ahead of it where its
+    /// renders do, and handles media as `media_handling` says (resolved by
+    /// the tokenizer that owns the template).
     pub(crate) fn renderer_capabilities(
         &self,
         media_handling: MediaHandling,
     ) -> RendererCapabilities {
+        if let Some(renderer) = self.template.python_chat_renderer() {
+            return RendererCapabilities {
+                media_handling: MediaHandling::TextOnly,
+                native_assistant_continuation: renderer.declares("continue_final_message"),
+                ..RendererCapabilities::default()
+            };
+        }
         self.profile.map_or_else(
             || RendererCapabilities {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
+                enable_thinking_alias: self.template.takes_enable_thinking_alias(),
+                thinking_mode_words: self.template.takes_thinking_mode_words(),
                 ..RendererProfile::TEMPLATE_CAPABILITIES
             },
             |profile| profile.capabilities,
@@ -233,6 +252,17 @@ impl TemplateAnswers<'_> {
         self.profile
             .and_then(|profile| profile.thinking_mode)
             .map(|resolve| resolve(template_kwargs, thinking))
+    }
+
+    /// Whether the renderer reads the kwarg `name`: a profile's encoder reads
+    /// the kwargs itself (its tool choice, response format and effort come
+    /// from them), so every name is read under a profile; the Jinja template
+    /// answers for itself otherwise.
+    pub(crate) fn template_reads(&self, name: &str) -> bool {
+        if let Some(renderer) = self.template.python_chat_renderer() {
+            return renderer.declares(name);
+        }
+        self.profile.is_some() || self.template.reads(name)
     }
 }
 
@@ -251,4 +281,45 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
             .is_some_and(|rest| rest.ends_with(deepseek_common::ASSISTANT))
     };
     header(deepseek_common::THINKING_START) || header(deepseek_common::THINKING_END)
+}
+
+/// Where the DeepSeek V4 and V4.1 renderers write the tool results of a
+/// request: [`crate::traits::Tokenizer::rendered_tool_result_order`] for
+/// both. The runs are those of `deepseek_common::merge_tool_messages` and the
+/// ranks those of `deepseek_common::sort_tool_results_by_call_order`, ids
+/// compared without marks as the renderers read them: a change to either
+/// changes this.
+pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..turns.len()).collect();
+    let mut calls: HashMap<Cow<'_, str>, usize> = HashMap::new();
+    let mut run: Vec<(usize, usize)> = Vec::new();
+    let mut moved = false;
+    for (place, turn) in turns.iter().chain([&ToolTurn::Other]).enumerate() {
+        match turn {
+            ToolTurn::User => continue,
+            ToolTurn::Result(id) => {
+                run.push((calls.get(&*marks::strip(id)).copied().unwrap_or(0), place));
+                continue;
+            }
+            ToolTurn::Calls(_) | ToolTurn::Other => {}
+        }
+        if run.len() > 1 && !calls.is_empty() {
+            let slots: Vec<usize> = run.iter().map(|&(_, place)| place).collect();
+            run.sort_by_key(|&(rank, _)| rank);
+            for (slot, &(_, place)) in slots.into_iter().zip(&run) {
+                moved |= slot != place;
+                order[slot] = place;
+            }
+        }
+        run.clear();
+        if let ToolTurn::Calls(ids) = turn {
+            calls.clear();
+            calls.extend(
+                ids.iter()
+                    .enumerate()
+                    .map(|(rank, &id)| (marks::strip(id), rank)),
+            );
+        }
+    }
+    moved.then_some(order)
 }

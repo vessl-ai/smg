@@ -58,10 +58,19 @@ on:
         required: false
         type: string
 
+# One live dry run per pull request: a newer push cancels the superseded head's run, whose
+# four image builds would otherwise stay queued on the image runner ahead of every later
+# job. A dispatch gets a group of its own, keyed on the run id rather than the ref: a release
+# dispatches one run per engine and release base against one tag, and a group keeps at most
+# one run pending. Keep the pull request form in sync with cancel-pr-workflows.yml.
+concurrency:
+  group: release-engine-docker-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # The SMG release the images are built from on a dispatch that names no commit.
   # scripts/check_release_versions.py reads and bumps this line.
-  SMG_RELEASE_TAG: v1.15.0
+  SMG_RELEASE_TAG: v1.17.0
 
 permissions:
   contents: read
@@ -90,8 +99,8 @@ jobs:
           # source build's row carries the repository and the ref, so the table and this plan are
           # the only places that decide which engine is built from source.
           engines='{
-            "vllm": {"release_bases": ["vllm/vllm-openai:v0.31.0", "vllm/vllm-openai:v0.27.1", "vllm/vllm-openai:v0.26.0"]},
-            "sglang": {"release_bases": ["lmsysorg/sglang:v0.5.21"]},
+            "vllm": {"release_bases": ["vllm/vllm-openai:v0.35.0", "vllm/vllm-openai:v0.31.0", "vllm/vllm-openai:v0.27.1", "vllm/vllm-openai:v0.26.0"]},
+            "sglang": {"release_bases": ["lmsysorg/sglang:v0.5.23", "lmsysorg/sglang:v0.5.21"]},
             "trtllm": {"release_bases": ["nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc24", "nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc23", "nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc22"], "source_build": true},
             "tokenspeed": {"release_bases": [""]}
           }'

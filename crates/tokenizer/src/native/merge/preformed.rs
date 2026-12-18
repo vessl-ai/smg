@@ -23,7 +23,7 @@
 //! The reference encoders of the engines this crate is measured against
 //! pre-form characters under the same three conditions.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Merge, MergeTable};
 
@@ -79,6 +79,62 @@ pub(super) struct Preformed {
     some: [u64; 16],
 }
 
+/// A vocabulary's tokens as the raw bytes they stand for, with their ids:
+/// one buffer for all of them, where a block per token was a few hundred
+/// thousand blocks alive at the peak of a load.
+pub(super) struct Raws {
+    bytes: Vec<u8>,
+    /// Per token: its id, where its bytes start and how many they are.
+    spans: Vec<(u32, u32, u32)>,
+    /// False once a token's place did not fit the spans' 32 bits.
+    whole: bool,
+}
+
+impl Raws {
+    /// For about `tokens` tokens of at most `bytes` bytes together: their
+    /// spans in one allocation, their bytes in one where `bytes` is known.
+    pub(super) fn for_tokens(tokens: usize, bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            spans: Vec::with_capacity(tokens),
+            whole: true,
+        }
+    }
+
+    /// Adds the token `id` with the bytes `raw` yields: nothing for a token
+    /// without bytes, with a byte missing, or whose bytes `keep` refuses.
+    pub(super) fn push(
+        &mut self,
+        id: u32,
+        raw: impl IntoIterator<Item = Option<u8>>,
+        keep: impl FnOnce(&[u8]) -> bool,
+    ) {
+        let start = self.bytes.len();
+        for byte in raw {
+            let Some(byte) = byte else {
+                self.bytes.truncate(start);
+                return;
+            };
+            self.bytes.push(byte);
+        }
+        let len = self.bytes.len() - start;
+        if len > 0 && keep(&self.bytes[start..]) {
+            match (u32::try_from(start), u32::try_from(len)) {
+                (Ok(start), Ok(len)) => self.spans.push((id, start, len)),
+                _ => self.whole = false,
+            }
+        } else {
+            self.bytes.truncate(start);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &[u8])> {
+        self.spans
+            .iter()
+            .map(|(id, start, len)| (id, &self.bytes[*start as usize..][..*len as usize]))
+    }
+}
+
 impl Preformed {
     /// No pre-formable character.
     pub(super) fn empty() -> Self {
@@ -125,18 +181,18 @@ impl Preformed {
     /// model's alphabet spellings mapped back, a rank file's bytes as they
     /// are); `min_operand` holds, per id, the least rank of a merge that
     /// takes the id as an operand (`u32::MAX` for none).
-    pub(super) fn analyse(
-        table: &MergeTable,
-        mut raws: Vec<(u32, Vec<u8>)>,
-        min_operand: &[u32],
-    ) -> Self {
-        raws.retain(|(_, raw)| !raw.is_empty());
-        raws.sort_unstable_by_key(|(id, _)| *id);
+    pub(super) fn analyse(table: &MergeTable, mut raws: Raws, min_operand: &[u32]) -> Self {
+        // A token the spans could not place is a fragment the analysis would
+        // miss, and a character could pre-form where it must not: none does.
+        if !raws.whole {
+            return Self::empty();
+        }
+        raws.spans.sort_unstable_by_key(|&(id, ..)| id);
         // The fragment tokens: leading continuation bytes -> the rest;
         // a trailing incomplete character -> the bytes before it.
         let mut heads: FxHashMap<&[u8], Vec<Box<[u8]>>> = FxHashMap::default();
         let mut tails: FxHashMap<&[u8], Vec<Box<[u8]>>> = FxHashMap::default();
-        for (_, raw) in &raws {
+        for (_, raw) in raws.iter() {
             let lead = raw
                 .iter()
                 .take_while(|&&b| is_continuation(b))
@@ -158,7 +214,7 @@ impl Preformed {
         let mut rules = vec![Rule::default()];
         let mut rule_index: FxHashMap<Rule, u32> = FxHashMap::default();
         let mut any = false;
-        for (id, raw) in &raws {
+        for (id, raw) in raws.iter() {
             if !(2..=4).contains(&raw.len()) || *id > ID_MASK {
                 continue;
             }
@@ -261,9 +317,12 @@ impl Preformed {
             }
         }
         // Adjacent whole characters inside any token (a fragment token's
-        // whole characters count too).
-        let mut pairs: Vec<u64> = Vec::new();
-        for (_, raw) in &raws {
+        // whole characters count too), each pair once: their count sizes the
+        // filter. A pair stands in many tokens: one found again in the slot
+        // its last occurrence went through is not looked up in the set.
+        let mut pairs: FxHashSet<u64> = FxHashSet::default();
+        let mut last = [u64::MAX; 1 << 12];
+        for (_, raw) in raws.iter() {
             let mut prev: Option<(u32, usize)> = None;
             let mut i = 0;
             while i < raw.len() {
@@ -271,7 +330,11 @@ impl Preformed {
                     Some((c, len)) => {
                         if let Some((p, end)) = prev {
                             if end == i {
-                                pairs.push(u64::from(p) << 21 | u64::from(c));
+                                let pair = u64::from(p) << 21 | u64::from(c);
+                                let slot = &mut last[bigram_bit(pair, last.len())];
+                                if std::mem::replace(slot, pair) != pair {
+                                    pairs.insert(pair);
+                                }
                             }
                         }
                         prev = Some((c, i + len));
@@ -284,8 +347,6 @@ impl Preformed {
                 }
             }
         }
-        pairs.sort_unstable();
-        pairs.dedup();
         let bits = (pairs.len() * BIGRAM_BITS_PER_PAIR)
             .next_power_of_two()
             .max(64);
@@ -348,27 +409,47 @@ impl Preformed {
         if rule != 0 {
             let rule = &self.rules[rule as usize];
             let j = i + len;
-            if i > 0
-                && bit(&rule.before, bytes[i - 1])
-                && rule
-                    .heads
-                    .iter()
-                    .any(|head| head.len() <= i && bytes[i - head.len()..i] == **head)
-            {
-                return None;
+            if i > 0 && bit(&rule.before, bytes[i - 1]) {
+                for head in &rule.heads {
+                    if head.len() <= i && fragment_eq(&bytes[i - head.len()..i], head) {
+                        return None;
+                    }
+                }
             }
-            if j < bytes.len()
-                && bit(&rule.after, bytes[j])
-                && rule
-                    .tails
-                    .iter()
-                    .any(|tail| j + tail.len() <= bytes.len() && bytes[j..j + tail.len()] == **tail)
-            {
-                return None;
+            if j < bytes.len() && bit(&rule.after, bytes[j]) {
+                for tail in &rule.tails {
+                    if j + tail.len() <= bytes.len() && fragment_eq(&bytes[j..j + tail.len()], tail)
+                    {
+                        return None;
+                    }
+                }
             }
         }
         Some(id)
     }
+}
+
+/// Whether `a` and `b` hold the same bytes, compared byte by byte from the
+/// end.
+///
+/// Not slice `==`: that is a `bcmp` call, and a call makes
+/// `merge_preformed_in` save and reload its live registers (7 to 9 of them)
+/// around every fragment it tests. On a short word that tests many fragments
+/// (one accented letter repeated nine times) the first encode takes about
+/// 40 % more instructions with the call, at identical work.
+#[inline(always)]
+fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = a.len();
+    while k > 0 {
+        k -= 1;
+        if a[k] != b[k] {
+            return false;
+        }
+    }
+    true
 }
 
 /// Bit of the pair `key` in a filter of `bits` (a power of two) bits.
@@ -405,26 +486,39 @@ pub(super) fn char_len(lead: u8) -> usize {
 
 /// The character `bytes` spells, when it spells exactly one.
 fn one_char(bytes: &[u8]) -> Option<char> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut chars = text.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => Some(c),
+    match whole_char(bytes)? {
+        (cp, len) if len == bytes.len() => char::from_u32(cp),
         _ => None,
     }
 }
 
 /// The whole character at the start of `bytes` and its length, if one is
-/// there.
+/// there: the bytes its lead byte names, each after the first a
+/// continuation byte, spelling a code point in the range of that length
+/// (not an overlong form), not a surrogate and not past U+10FFFF. These
+/// are the sequences `str::from_utf8` takes as one character.
+#[inline(always)]
 fn whole_char(bytes: &[u8]) -> Option<(u32, usize)> {
-    let len = char_len(bytes[0]);
-    if bytes[0] >= 0x80 && len == 1 || len > bytes.len() {
+    let lead = *bytes.first()?;
+    if lead < 0x80 {
+        return Some((u32::from(lead), 1));
+    }
+    let len = char_len(lead);
+    if len == 1 || len > bytes.len() || !bytes[1..len].iter().all(|&b| is_continuation(b)) {
         return None;
     }
-    let c = one_char(&bytes[..len])?;
-    Some((u32::from(c), len))
+    let cp = code_point(bytes, len);
+    let least = match len {
+        2 => 0x80,
+        3 => 0x800,
+        _ => 0x1_0000,
+    };
+    (cp >= least && !(0xD800..0xE000).contains(&cp) && cp <= 0x10_FFFF).then_some((cp, len))
 }
 
-/// The code point of the character of `len` bytes at `bytes` (valid UTF-8).
+/// The code point the `len` bytes at `bytes` spell: a lead byte of that
+/// length and its continuation bytes, its range unchecked ([`whole_char`]
+/// refuses an overlong form, a surrogate or a value past U+10FFFF after).
 #[inline(always)]
 pub(super) fn code_point(bytes: &[u8], len: usize) -> u32 {
     let b0 = u32::from(bytes[0]);
@@ -435,3 +529,6 @@ pub(super) fn code_point(bytes: &[u8], len: usize) -> u32 {
         _ => (b0 & 0x07) << 18 | at(1) << 12 | at(2) << 6 | at(3),
     }
 }
+
+#[cfg(test)]
+mod tests;

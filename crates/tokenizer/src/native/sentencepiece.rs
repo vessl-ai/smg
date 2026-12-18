@@ -1,11 +1,13 @@
 //! A sentencepiece-style vocabulary with byte fallback on the native encode
 //! path (Gemma, Llama 2 and their kin). Such a vocabulary has no `ByteLevel`
 //! stage: the spaces of the text become the word marker U+2581 (a `Replace`
-//! normalizer, or the `Metaspace` pre-tokenizer of the Llama class, which
-//! also prepends the marker by its scheme), the text between two added
-//! tokens is one word of the model, and the model's `merge_word` makes a
-//! symbol of each character the vocabulary has and of each byte (`<0xHH>`)
-//! of one it has not, then merges. This module gives that word pieces: a cut
+//! normalizer, alone or after a `Prepend` normalizer that puts the marker
+//! before every text between added tokens, or the `Metaspace`
+//! pre-tokenizer of the Llama class, which also prepends the marker by its
+//! scheme), the text between two added tokens is one word of the model,
+//! and the model's `merge_word` makes a symbol of each character the
+//! vocabulary has and of each byte (`<0xHH>`) of one it has not, then
+//! merges. This module gives that word pieces: a cut
 //! between two adjacent bytes that no vocabulary token holds adjacent can
 //! never be crossed by a merge (a merge's product is a vocabulary token, and
 //! it would hold the pair), so the pieces merge on their own to the ids of
@@ -16,16 +18,19 @@
 //! the raw text, a space standing for the marker (the bridge table is built
 //! in that form), and a piece is keyed in the caches by its raw bytes, so a
 //! hit reads the text once and copies nothing; a piece met for the first
-//! time is written in the vocabulary's form for the merge alone.
+//! time is merged from its raw text too, a space read as the marker.
 
 use rustc_hash::FxHashMap;
-use tokenizers::models::ModelWrapper;
+use tokenizers::{models::ModelWrapper, Model};
 
 use super::{
     merge::{ByteTokens, MergeTable},
     short_pieces::ShortPieceKey,
 };
-use crate::encode_path::Declined;
+use crate::{
+    encode_path::Declined,
+    word_cache::{entries_of, ModelView, ReadBpe},
+};
 
 /// The word marker of a sentencepiece vocabulary.
 pub(super) const WORD_MARKER: char = '\u{2581}';
@@ -33,8 +38,11 @@ pub(super) const WORD_MARKER: char = '\u{2581}';
 const MARKER_BYTES: [u8; 3] = [0xE2, 0x96, 0x81];
 /// No token for the character.
 const NO_ID: u32 = u32::MAX;
-/// Words of the bridge table: one bit per pair of bytes.
-const BRIDGE_WORDS: usize = 256 * 256 / 64;
+/// Entries of the bridge table: one byte per pair of bytes, 64 KiB. From a
+/// bit per pair (8 KiB) the gather of [`CharSymbols::pieces`] ran as many
+/// instructions a token as the test it replaced; from a byte, 15 to 21 %
+/// fewer (counted).
+const BRIDGE_PAIRS: usize = 256 * 256;
 /// Symbols the thread's scratch list keeps between merges, 16 KiB: a piece
 /// longer than this (a space-free text no vocabulary token cuts can be the
 /// whole unit) hands its list back after the merge, so a thread holds this
@@ -42,7 +50,8 @@ const BRIDGE_WORDS: usize = 256 * 256 / 64;
 pub(super) const MERGE_SCRATCH_SYMBOLS: usize = 4_096;
 
 /// Where the word marker is prepended: the `Metaspace` prepend scheme
-/// (`Never` for a `Replace` normalizer too, which prepends nothing).
+/// (`Never` for a `Replace` normalizer too, which prepends nothing), or
+/// the `Prepend` normalizer (`Every`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Marker {
     Never,
@@ -51,6 +60,11 @@ pub(super) enum Marker {
     First,
     /// Before every text between added tokens.
     Always,
+    /// Before every text between added tokens, one that starts with a space
+    /// or the marker too: the `Prepend` normalizer, which prepends to the
+    /// whole normalized text where `Metaspace` prepends only to one that
+    /// does not start with the marker.
+    Every,
 }
 
 /// The symbols a piece of a byte-fallback vocabulary starts from, where its
@@ -60,13 +74,13 @@ pub(super) struct CharSymbols {
     ascii: [u32; 128],
     /// The token of each other character the vocabulary has, by scalar value.
     beyond: FxHashMap<u32, u32>,
-    /// Bit `prev << 8 | cur`: no piece cut goes between the raw bytes
-    /// `prev` and `cur`: some vocabulary token holds them adjacent (a space
-    /// read as the marker, its last byte before the cut and its first byte
-    /// after it), or `cur` continues a UTF-8 character. Read from the
-    /// tokens' text, then rewritten for the raw text by
+    /// `true` at [`pair_entry`] of `prev` and `cur`: no piece cut goes between
+    /// the raw bytes `prev` and `cur`: some vocabulary token holds them
+    /// adjacent (a space read as the marker, its last byte before the cut and
+    /// its first byte after it), or `cur` continues a UTF-8 character. Read
+    /// from the tokens' text, then rewritten for the raw text by
     /// [`Self::bridge_raw_text`].
-    bridge: Box<[u64; BRIDGE_WORDS]>,
+    bridge: Box<[bool; BRIDGE_PAIRS]>,
     marker: Marker,
     /// The model's merges over its own ids.
     merges: MergeTable,
@@ -75,12 +89,25 @@ pub(super) struct CharSymbols {
 impl CharSymbols {
     /// The tables of `model`'s vocabulary (a BPE with byte fallback), or why
     /// the vocabulary declines: `ignore_merges` (it looks the whole text up,
-    /// which pieces cannot), a byte token missing or merges the table cannot
-    /// stand in for (the table's own declines, with the `<0xHH>` spelling of
-    /// the byte tokens), a token that spells a byte token inside it (a merge
-    /// could then cross a cut).
-    pub(super) fn from_model(model: &ModelWrapper, marker: Marker) -> Result<Self, Declined> {
-        let ModelWrapper::BPE(bpe) = model else {
+    /// which pieces cannot), merges the table cannot stand in for (the
+    /// table's own declines, with the `<0xHH>` spelling of the byte tokens),
+    /// a byte token missing for a byte the fallback could reach (one beyond
+    /// ASCII, which may lie inside any character that is no token, or an
+    /// ASCII one whose character is no token; an ASCII character that is a
+    /// token never falls back, so its byte's token is not needed), a token
+    /// that spells a byte token inside it (a merge could then cross a cut).
+    ///
+    /// `read` is what the file's one-pass read saw of the model: the merge
+    /// table takes the merges from it, and the entries are read by id when
+    /// it says the ids are the range of the vocabulary (else through the
+    /// vocabulary map, as without a read); `None` for a model built in
+    /// memory.
+    pub(super) fn from_model<M: Model + ModelView>(
+        model: &M,
+        marker: Marker,
+        read: Option<&ReadBpe>,
+    ) -> Result<Self, Declined> {
+        let ModelWrapper::BPE(bpe) = model.wrapper() else {
             return Err(Declined::from("the model is not BPE"));
         };
         if bpe.ignore_merges {
@@ -88,16 +115,27 @@ impl CharSymbols {
                 "a byte-fallback vocabulary with ignore_merges (the whole text is looked up)",
             ));
         }
-        let merges = MergeTable::from_model(model, ByteTokens::Hex)?;
+        let merges = MergeTable::from_model(model, ByteTokens::Hex, read)?;
         let mut symbols = Self {
             ascii: [NO_ID; 128],
             beyond: FxHashMap::default(),
-            bridge: Box::new([0; BRIDGE_WORDS]),
+            bridge: Box::new([false; BRIDGE_PAIRS]),
             marker,
             merges,
         };
-        for (token, id) in bpe.get_vocab() {
-            symbols.read_token(&token, id)?;
+        for (id, token) in entries_of(bpe, read) {
+            symbols.read_token(token.as_ref(), id)?;
+        }
+        // A byte without a token: the fallback spells the bytes of a
+        // character that is no token, so an ASCII byte whose character is
+        // one is never reached (a character beyond ASCII holds no ASCII
+        // byte); any other missing byte could be, and declines.
+        for byte in 0..=255u8 {
+            if symbols.merges.lacks_a_token_for_byte(byte)
+                && !(byte.is_ascii() && symbols.ascii[usize::from(byte)] != NO_ID)
+            {
+                return Err(Declined::from(format!("byte {byte:#04x} has no token")));
+            }
         }
         symbols.bridge_raw_text();
         Ok(symbols)
@@ -106,14 +144,17 @@ impl CharSymbols {
     /// Reads one vocabulary token: the pairs of bytes it holds adjacent, and
     /// the character it stands for when it is one.
     fn read_token(&mut self, token: &str, id: u32) -> Result<(), Declined> {
-        if token.contains("<0x") && !is_byte_token(token) {
+        // A token that holds `<0x` holds the pair `<0`: only such a token is
+        // searched for a byte token's spelling.
+        let mut spells = false;
+        for pair in token.as_bytes().array_windows() {
+            self.bridge[pair_entry(*pair)] = true;
+            spells |= *pair == *b"<0";
+        }
+        if spells && token.contains("<0x") && !is_byte_token(token) {
             return Err(Declined::from(format!(
                 "the token {token:?} spells a byte token inside it"
             )));
-        }
-        for pair in token.as_bytes().windows(2) {
-            let bit = usize::from(pair[0]) << 8 | usize::from(pair[1]);
-            self.bridge[bit >> 6] |= 1 << (bit & 63);
         }
         let mut chars = token.chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {
@@ -133,14 +174,13 @@ impl CharSymbols {
     /// one is its first byte), and no cut goes before a byte that continues
     /// a character.
     fn bridge_raw_text(&mut self) {
-        let mut raw = Box::new([0u64; BRIDGE_WORDS]);
+        let mut raw = Box::new([false; BRIDGE_PAIRS]);
         for prev in 0..=255u8 {
             for cur in 0..=255u8 {
                 let before = if prev == b' ' { MARKER_BYTES[2] } else { prev };
                 let after = if cur == b' ' { MARKER_BYTES[0] } else { cur };
                 if is_continuation(cur) || self.bridged(before, after) {
-                    let bit = usize::from(prev) << 8 | usize::from(cur);
-                    raw[bit >> 6] |= 1 << (bit & 63);
+                    raw[pair_entry([prev, cur])] = true;
                 }
             }
         }
@@ -162,6 +202,19 @@ impl CharSymbols {
         }
     }
 
+    /// The merge table over the model's ids.
+    pub(super) fn table(&self) -> &MergeTable {
+        &self.merges
+    }
+
+    /// The tokens of the vocabulary's characters, the symbols a piece starts
+    /// from where it has them: the leaves of the walk that proves entries
+    /// whole (`MergeTable::tokens_merged_whole`).
+    pub(super) fn char_tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        let ascii = self.ascii.iter().copied().filter(|&id| id != NO_ID);
+        ascii.chain(self.beyond.values().copied())
+    }
+
     /// Bytes the tables hold, for the load log.
     pub(super) fn bytes(&self) -> usize {
         size_of::<Self>()
@@ -175,23 +228,41 @@ impl CharSymbols {
         self.merges.merges()
     }
 
+    /// The merges' operands in rank order ([`MergeTable::pairs_by_rank`]).
+    pub(super) fn pairs_by_rank(&self) -> Vec<[u32; 2]> {
+        self.merges.pairs_by_rank()
+    }
+
+    /// Bytes the vocabulary has no token for (none the fallback reaches,
+    /// see [`Self::from_model`]), for the load log.
+    pub(super) fn bytes_without_a_token(&self) -> usize {
+        self.merges.missing_bytes()
+    }
+
     /// Whether the word marker goes before a text: one that starts a text
-    /// between added tokens (`starts_text`), under the `Always` scheme; the
-    /// one at the start of the input (`at_input_start`), under `First`.
+    /// between added tokens (`starts_text`), under the `Always` scheme and
+    /// the `Prepend` normalizer (`Every`); the one at the start of the
+    /// input (`at_input_start`), under `First`.
     pub(super) fn prepends(&self, starts_text: bool, at_input_start: bool) -> bool {
         match self.marker {
             Marker::Never => false,
-            Marker::Always => starts_text,
+            Marker::Always | Marker::Every => starts_text,
             Marker::First => at_input_start,
         }
+    }
+
+    /// Whether the marker goes before a text that already starts with a
+    /// space or the marker (the `Prepend` normalizer puts it there;
+    /// `Metaspace` does not).
+    pub(super) fn prepends_to_a_marked_text(&self) -> bool {
+        self.marker == Marker::Every
     }
 
     /// Whether no cut goes between the raw bytes `prev` and `cur` (see the
     /// field).
     #[inline(always)]
     fn bridged(&self, prev: u8, cur: u8) -> bool {
-        let bit = usize::from(prev) << 8 | usize::from(cur);
-        (self.bridge[bit >> 6] >> (bit & 63)) & 1 != 0
+        self.bridge[pair_entry([prev, cur])]
     }
 
     /// The token of `c`, or [`NO_ID`].
@@ -205,19 +276,6 @@ impl CharSymbols {
         }
     }
 
-    /// `piece` (raw text) in the vocabulary's form, written into `out`: its
-    /// spaces as the word marker.
-    pub(super) fn normalized<'o>(piece: &str, out: &'o mut String) -> &'o str {
-        out.clear();
-        let mut parts = piece.split(' ');
-        out.push_str(parts.next().unwrap_or_default());
-        for part in parts {
-            out.push(WORD_MARKER);
-            out.push_str(part);
-        }
-        out
-    }
-
     /// Calls `f` with the start and end of each piece of the raw `text`:
     /// the text cut between two bytes it does not bridge (see the module
     /// documentation; a space reads as the marker). `f` is taken by value so
@@ -225,15 +283,41 @@ impl CharSymbols {
     #[inline(always)]
     pub(super) fn pieces<F: FnMut(usize, usize)>(&self, text: &[u8], mut f: F) {
         let mut start = 0;
-        for (i, pair) in text.windows(2).enumerate() {
-            if !self.bridged(pair[0], pair[1]) {
-                f(start, i + 1);
-                start = i + 1;
+        // The answers of 64 pairs gathered as the bits of one word by a loop
+        // with no branch, then one step per cut: a test and a branch per
+        // pair follows the text, and took more than half of a token's missed
+        // branches on text read a second time (counted).
+        let mut tested = 0;
+        while tested + 1 < text.len() {
+            let rest = &text[tested..];
+            let bridged = match rest.first_chunk::<{ u64::BITS as usize + 1 }>() {
+                Some(block) => self.bridged_bits(block.array_windows()),
+                // The bits past the last pair are no cuts.
+                None => self.bridged_bits(rest.array_windows()) | (u64::MAX << (rest.len() - 1)),
+            };
+            let mut cuts = !bridged;
+            while cuts != 0 {
+                let at = tested + 1 + cuts.trailing_zeros() as usize;
+                f(start, at);
+                start = at;
+                cuts &= cuts - 1;
             }
+            tested += u64::BITS as usize;
         }
         if start < text.len() {
             f(start, text.len());
         }
+    }
+
+    /// The table's answers for up to 64 adjacent pairs as the bits of a
+    /// word, the first pair's lowest.
+    #[inline(always)]
+    fn bridged_bits<'t>(&self, pairs: impl Iterator<Item = &'t [u8; 2]>) -> u64 {
+        let mut bits = 0;
+        for (bit, pair) in pairs.enumerate() {
+            bits |= u64::from(self.bridge[pair_entry(*pair)]) << bit;
+        }
+        bits
     }
 
     /// Whether the raw text is cut at `p` (past its first byte, before its
@@ -245,10 +329,41 @@ impl CharSymbols {
     /// Appends the ids `piece` (normalized text) merges to: its initial
     /// symbols as the model's `merge_word` makes them, a character's token,
     /// else its bytes' tokens, written into `symbols` (a scratch list of the
-    /// thread), then merged over the table.
+    /// thread), then merged over the table. Out of line: the load's seed
+    /// calls it from a closure that every family's load runs, and the body
+    /// is not compiled into that closure.
+    #[inline(never)]
     pub(super) fn merge(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        self.merge_chars(piece.chars(), symbols, ids);
+    }
+
+    /// [`Self::merge`] of a raw piece. A space is mapped to the word marker
+    /// here, as the merge reads each character, so the merge sees the piece
+    /// in the vocabulary's form and no copy of it is written. A space is the
+    /// only character mapped, as [`Self::bridge_raw_text`] maps only a space
+    /// for the cut, so the cut and the merge read one text: a marker already
+    /// in the text is read as itself by both; a token that holds a literal
+    /// space is never reached, since no space reaches the merge; and where
+    /// the vocabulary has no token for the bare marker, the marker falls
+    /// back to its bytes' tokens, as it does in the vocabulary's form.
+    pub(super) fn merge_raw(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        let chars = piece
+            .chars()
+            .map(|c| if c == ' ' { WORD_MARKER } else { c });
+        self.merge_chars(chars, symbols, ids);
+    }
+
+    /// The body of [`Self::merge`] and [`Self::merge_raw`], over the
+    /// characters of a piece in the vocabulary's form.
+    #[inline(always)]
+    fn merge_chars(
+        &self,
+        chars: impl Iterator<Item = char>,
+        symbols: &mut Vec<u32>,
+        ids: &mut Vec<u32>,
+    ) {
         symbols.clear();
-        for c in piece.chars() {
+        for c in chars {
             let id = self.char_id(c);
             if id != NO_ID {
                 symbols.push(id);
@@ -256,6 +371,13 @@ impl CharSymbols {
             }
             let mut utf8 = [0u8; 4];
             for &byte in c.encode_utf8(&mut utf8).as_bytes() {
+                // The construction declines a missing byte the fallback
+                // could reach (see `from_model`): one spelled here has a
+                // token.
+                debug_assert!(
+                    !self.merges.lacks_a_token_for_byte(byte),
+                    "a byte without a token reached the fallback: {byte:#04x} in {c:?}"
+                );
                 symbols.push(self.merges.byte_id(byte));
             }
         }
@@ -283,6 +405,14 @@ fn is_continuation(byte: u8) -> bool {
     (0x80..0xC0).contains(&byte)
 }
 
+/// The entry of a pair of adjacent bytes in a bridge table: the pair as the
+/// text holds it, read as one little-endian number, so the walk over a text
+/// tests each pair with one load.
+#[inline(always)]
+fn pair_entry(pair: [u8; 2]) -> usize {
+    usize::from(u16::from_le_bytes(pair))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,19 +433,98 @@ mod tests {
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
     }
 
+    /// `char_tokens` yields the exact ids of the vocabulary's single-character
+    /// tokens (ASCII and beyond, no byte tokens, no multi-character tokens, no
+    /// shifted ids), and the walk with those leaves proves whole multi-character
+    /// entries over both ASCII and non-ASCII characters without proving a
+    /// non-whole entry whose id sits right after a leaf's id.
     #[test]
-    fn a_raw_piece_is_written_in_the_vocabularys_form() {
-        let mut out = String::new();
-        assert_eq!(
-            CharSymbols::normalized(" the cat", &mut out),
-            "\u{2581}the\u{2581}cat"
+    fn char_tokens_are_the_exact_character_ids_and_shifted_ids_are_not_proven() {
+        use tokenizers::models::bpe::{Merges, Vocab, BPE};
+
+        let mut vocab = Vocab::default();
+        let mut add = |token: String| -> u32 {
+            let id = vocab.len() as u32;
+            vocab.entry(token).or_insert(id);
+            id
+        };
+        add("<unk>".to_owned());
+        for byte in 0..=255u8 {
+            add(format!("<0x{byte:02X}>"));
+        }
+        // Single-character tokens interleaved with non-whole multi-character
+        // entries placed at `leaf_id + 1` so shifting leaf ids by one would
+        // mark a non-whole entry as a leaf.
+        let a = add("a".to_owned());
+        let b = add("b".to_owned());
+        let c = add("c".to_owned());
+        let d = add("d".to_owned());
+        let abcd = add("abcd".to_owned());
+        assert_eq!(abcd, d + 1);
+        let e_acute = add("é".to_owned());
+        let bad_after_non_ascii = add("bad1".to_owned());
+        assert_eq!(bad_after_non_ascii, e_acute + 1);
+        let han = add("漢".to_owned());
+        let marker = add(WORD_MARKER.to_string());
+        let bc = add("bc".to_owned());
+        let _ab = add("ab".to_owned());
+        let _cd = add("cd".to_owned());
+        let a_e = add("aé".to_owned());
+        let e_han = add("é漢".to_owned());
+        let m_a = add(format!("{WORD_MARKER}a"));
+
+        // `(b, c)` ranks before `(a, b)` and `(c, d)`, so `"abcd"` merges to
+        // `a bc d` rather than whole; `"aé"`, `"é漢"` and `"\u{2581}a"` merge whole.
+        let merge_list = [
+            ("b", "c"),
+            ("a", "b"),
+            ("c", "d"),
+            ("ab", "cd"),
+            ("a", "é"),
+            ("é", "漢"),
+            ("\u{2581}", "a"),
+        ];
+        let pairs: Vec<[u32; 3]> = merge_list
+            .iter()
+            .map(|&(l, r)| [vocab[l], vocab[r], vocab[&format!("{l}{r}")]])
+            .collect();
+        let merges: Merges = merge_list
+            .iter()
+            .map(|&(l, r)| (l.to_owned(), r.to_owned()))
+            .collect();
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .byte_fallback(true)
+            .unk_token("<unk>".to_owned())
+            .build()
+            .expect("a byte-fallback BPE");
+        let size = bpe.get_vocab_size();
+        let model = ModelWrapper::BPE(bpe);
+        let chars =
+            CharSymbols::from_model(&model, Marker::Never, None).expect("the sentencepiece path");
+
+        let mut got: Vec<u32> = chars.char_tokens().collect();
+        got.sort_unstable();
+        let mut expected = vec![a, b, c, d, e_acute, han, marker];
+        expected.sort_unstable();
+        assert_eq!(got, expected, "exact set of single-character leaf ids");
+
+        let proven = chars
+            .table()
+            .tokens_merged_whole(&pairs, size, chars.char_tokens());
+        for (name, id) in [("bc", bc), ("aé", a_e), ("é漢", e_han), ("\u{2581}a", m_a)] {
+            assert!(proven.holds(id), "{name} should be proven whole");
+        }
+        assert!(
+            !proven.holds(abcd),
+            "non-whole entry at leaf_id + 1 must not be proven"
         );
-        assert_eq!(CharSymbols::normalized("x", &mut out), "x");
-        assert_eq!(CharSymbols::normalized("", &mut out), "");
-        assert_eq!(CharSymbols::normalized("  ", &mut out), "\u{2581}\u{2581}");
-        assert_eq!(
-            CharSymbols::normalized("\u{2581}y z", &mut out),
-            "\u{2581}y\u{2581}z"
+        assert!(
+            !proven.holds(bad_after_non_ascii),
+            "unmerged entry after non-ASCII leaf must not be proven"
         );
+        let (mut symbols, mut ids) = (Vec::new(), Vec::new());
+        chars.merge("abcd", &mut symbols, &mut ids);
+        assert_eq!(ids, [a, bc, d]);
     }
 }

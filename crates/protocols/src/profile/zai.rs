@@ -6,20 +6,29 @@
 //! max, as z.ai does. It refuses `none`. Other GLM generations keep their
 //! thinking switch and the documented wider set (GLM-5-Next is not pinned: its contract is not
 //! recorded, and the registry's media grouping says nothing about it). The
-//! sampling defaults go to the models docs.z.ai lists them for. Everything
+//! sampling defaults go to the models docs.z.ai lists them for. GLM-5.3-Flash
+//! also applies its sampling switch and accepts zero top-p as top-1. Everything
 //! else is z.ai-wide: `thinking.clear_thinking` reaches the chat template,
 //! `tool_stream` is consumed, unknown tool types and `file_url` blocks are
 //! 400s. `file_url` is refused at ingress on every backend, deliberately:
 //! the vendor fetches the file itself and no self-hosted engine does, and
 //! validation runs before the backend is known; a pass-through for an
 //! upstream z.ai proxy would need the backend at validation time.
-//! `max_tokens` beyond the window is the gateway's (`context_length_exceeded`).
+//! The output budget is the backend's to bound. z.ai's hosted API takes at
+//! most 131,072 output tokens a call (docs.z.ai, `max_tokens`), the same for
+//! every GLM model it lists: a limit of that service, not of the model.
+//! GLM-5.3-Flash's window is 1,048,576 tokens and its model card reports HLE at
+//! a 163,840-token generation length. Validation runs before the backend is
+//! known, so the profile does not claim the hosted limit: a self-hosted worker
+//! bounds a budget by its window (the gateway's window check, else the
+//! engine), and the hosted API refuses a larger one by itself. An omitted
+//! budget stays unset so the backend can fit it to the remaining window.
 
 use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
-    common::{invalid, ContentPart},
+    common::{invalid, invalid_at, ContentPart},
 };
 
 /// The vendor's sampling defaults, applied when the client omits the field so
@@ -33,6 +42,18 @@ const DEFAULTS_MARKERS: [&str; 5] = ["glm-5", "glm5", "glm_5", "glm-4.6", "glm-4
 /// The GLM-5.3 series, the one that cannot switch thinking off, in the
 /// spellings the multimodal registry matches too (`registry/glm53_flash.rs`).
 const GLM53_MARKERS: [&str; 5] = ["glm-5.3", "glm5.3", "glm_5.3", "glm-5-3", "glm5-3"];
+
+/// Spellings that select the Flash Chat contract.
+const GLM53_FLASH_MARKERS: [&str; 5] = [
+    "glm-5.3-flash",
+    "glm5.3-flash",
+    "glm_5.3-flash",
+    "glm-5-3-flash",
+    "glm5-3-flash",
+];
+
+/// The vendor switch that selects greedy decoding when explicitly false.
+const DO_SAMPLE: &str = "do_sample";
 
 /// The effort levels docs.z.ai documents for the other GLM generations.
 const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -51,12 +72,15 @@ const FILE_URL: &str = "file_url";
 
 /// Whether any `/`-separated segment of a model id starts with one of the
 /// markers, the marker's last digit not continued by another (`glm-5.3`
-/// names the 5.3 series, not a `glm-5.30`).
+/// names the 5.3 series, not a `glm-5.30`). Flash markers also reject
+/// alphabetic continuations such as `flashlight`.
 fn model_matches(model: &str, markers: &[&str]) -> bool {
     model.split('/').any(|segment| {
         markers.iter().any(|marker| {
             super::starts_with_ignore_ascii_case(segment, marker)
-                && !segment[marker.len()..].starts_with(|c: char| c.is_ascii_digit())
+                && !segment[marker.len()..].starts_with(|c: char| {
+                    c.is_ascii_digit() || (marker.ends_with("flash") && c.is_ascii_alphabetic())
+                })
         })
     })
 }
@@ -74,6 +98,12 @@ fn is_glm53(model: &str) -> bool {
     is_series(model, &GLM53_MARKERS)
 }
 
+/// Match a Flash model name or registered alias, allowing deployment suffixes
+/// after a separator and excluding names like `glm-5.3-flashlight`.
+pub(super) fn is_glm53_flash(model: &str) -> bool {
+    is_series(model, &GLM53_FLASH_MARKERS)
+}
+
 /// The GLM-5.3 level for an effort name. A level is its own name. z.ai
 /// reads minimal as low, medium as high and xhigh as max. All other names
 /// give `None`. `none` is one of them, because the series cannot switch
@@ -87,10 +117,24 @@ fn glm53_level(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// Apply GLM request defaults and normalize Flash sampling before validation.
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
-    if is_series(&req.model, &DEFAULTS_MARKERS) {
+    let flash = is_glm53_flash(&req.model);
+    if flash || is_series(&req.model, &DEFAULTS_MARKERS) {
         req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
         req.top_p.get_or_insert(DEFAULT_TOP_P);
+    }
+    if flash {
+        if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
+            req.temperature = Some(0.0);
+            req.top_p = Some(1.0);
+            req.top_k = Some(1);
+        } else if req.top_p == Some(0.0) {
+            // Encode the compatibility extension as top-1 because the gRPC
+            // backends interpret a zero top_p as unset.
+            req.top_p = Some(1.0);
+            req.top_k = Some(1);
+        }
     }
     if is_glm53(&req.model) {
         // Write the level into each effort field. The engine and an
@@ -110,7 +154,11 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.other.remove(TOOL_STREAM);
 }
 
+/// Validate the GLM contract, including Flash's effective sampling.
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    if is_glm53_flash(&req.model) {
+        validate_flash_sampling(req)?;
+    }
     let glm53 = is_glm53(&req.model);
     validate_thinking_type(req, glm53)?;
     if glm53 {
@@ -129,6 +177,32 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     }
     validate_tools(req)?;
     validate_content_parts(req)
+}
+
+/// Check Flash's vendor switch and its narrower temperature range.
+fn validate_flash_sampling(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    if req
+        .other
+        .get(DO_SAMPLE)
+        .is_some_and(|value| !value.is_null() && !value.is_boolean())
+    {
+        return Err(invalid_at(
+            DO_SAMPLE,
+            "invalid_flash_boolean",
+            "do_sample must be a boolean or null for this model",
+        ));
+    }
+    if req
+        .temperature
+        .is_some_and(|value| !(0.0..=1.0).contains(&value))
+    {
+        return Err(invalid_at(
+            "temperature",
+            "temperature_out_of_range",
+            "temperature must be between 0 and 1 for this model",
+        ));
+    }
+    Ok(())
 }
 
 /// `thinking.type` is `enabled` or `disabled` at z.ai, whatever the model;
@@ -418,6 +492,20 @@ mod tests {
             validate(&request(tool("retrieval"))),
             Err("tool_type_not_supported".into())
         );
+    }
+
+    /// A Flash budget past z.ai's hosted maximum (131,072) passes the
+    /// profile in either wire field: the backend bounds it by its window.
+    #[test]
+    fn a_flash_budget_past_the_hosted_maximum_is_left_to_the_backend() {
+        for fields in [
+            json!({"max_tokens": 131_073}),
+            json!({"max_tokens": 262_144}),
+            json!({"max_completion_tokens": 262_144}),
+            json!({"max_tokens": 1, "max_completion_tokens": 1_048_576}),
+        ] {
+            assert_eq!(validate(&request(fields.clone())), Ok(()), "{fields}");
+        }
     }
 
     #[test]

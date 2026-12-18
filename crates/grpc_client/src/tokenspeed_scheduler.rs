@@ -9,21 +9,25 @@
 
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
-use tonic::{transport::Channel, Request};
+use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
+    channel::Channel,
+    framed::{call_with_frames, tokenspeed_frames},
     request_fields::{
-        body_format, completion_constraint, logit_bias_by_token_text, plain_constraint,
+        body_format, completion_constraint, logit_bias_by_token_text, plain_constraint, seed_bits,
         stop_strings, ConstraintKind, OutputConstraint, PlainSampling,
     },
     BoxedTraceInjector,
 };
 
-#[expect(clippy::allow_attributes)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "the generator decides which lints fire, so these allows cannot be expects"
+)]
 pub mod tokenspeed_proto {
     #![allow(
         clippy::all,
@@ -37,13 +41,14 @@ pub mod tokenspeed_proto {
 /// Streaming `generate()` response that auto-aborts on drop. Concrete
 /// alias for the generic `crate::AbortOnDropStream`.
 pub type AbortOnDropStream =
-    crate::AbortOnDropStream<tokenspeed_proto::GenerateResponse, TokenSpeedSchedulerClient>;
+    crate::AbortOnDropStream<Box<tokenspeed_proto::GenerateResponse>, TokenSpeedSchedulerClient>;
 
 /// gRPC client for the TokenSpeed scheduler.
 #[derive(Clone)]
 pub struct TokenSpeedSchedulerClient {
     client: tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>,
     trace_injector: BoxedTraceInjector,
+    channel: Channel,
 }
 
 crate::impl_abort_for_drop_with_reason!(TokenSpeedSchedulerClient);
@@ -52,7 +57,9 @@ impl TokenSpeedSchedulerClient {
     crate::impl_engine_client_basics!(
         tokenspeed_proto,
         tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>,
-        "TokenSpeed"
+        "TokenSpeed",
+        "tokenspeed.grpc.scheduler.TokenSpeedScheduler",
+        tokenspeed_proto::token_speed_scheduler_server::SERVICE_NAME
     );
 
     pub async fn abort_request(
@@ -155,26 +162,6 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    pub fn build_generate_request_from_responses(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<tokenspeed_proto::GenerateRequest, String> {
-        let sampling_params = Self::build_sampling_params_from_responses(body, constraint)?;
-        Ok(tokenspeed_proto::GenerateRequest {
-            request_id,
-            tokenized: Some(tokenspeed_proto::TokenizedInput {
-                original_text: processed_text,
-                input_ids: token_ids,
-            }),
-            sampling_params: Some(sampling_params),
-            stream: body.stream.unwrap_or(false),
-            ..Default::default()
-        })
-    }
-
     pub fn build_generate_request_from_messages(
         request_id: String,
         body: &CreateMessageRequest,
@@ -242,44 +229,17 @@ impl TokenSpeedSchedulerClient {
             presence_penalty: Some(request.presence_penalty.unwrap_or(0.0)),
             repetition_penalty: Some(request.repetition_penalty.unwrap_or(1.0)),
             max_new_tokens: request.output_token_cap(),
+            min_new_tokens: request.min_tokens.unwrap_or(0),
             stop: stop_sequences,
             stop_token_ids: request.stop_token_ids.clone().unwrap_or_default(),
             skip_special_tokens: true,
             spaces_between_special_tokens: true,
             ignore_eos: request.ignore_eos,
             no_stop_trim: request.no_stop_trim,
-            sampling_seed: Self::chat_sampling_seed(request)?,
+            sampling_seed: Self::chat_sampling_seed(request),
             n: request.n.unwrap_or(1),
             logit_bias: logit_bias_by_token_text(request.logit_bias.as_ref()),
             constraint: Self::build_constraint_for_chat(request, constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Used by Harmony models only. Regular models use the Chat API path.
-    /// Constraints come from the Harmony preparation stage (`structural_tag`)
-    /// or tool handling.
-    fn build_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<tokenspeed_proto::SamplingParams, String> {
-        Ok(tokenspeed_proto::SamplingParams {
-            temperature: Some(request.temperature.unwrap_or(1.0)),
-            top_p: Some(request.top_p.unwrap_or(1.0)),
-            top_k: Some(request.top_k),
-            min_p: Some(request.min_p),
-            frequency_penalty: Some(request.frequency_penalty.unwrap_or(0.0)),
-            presence_penalty: Some(request.presence_penalty.unwrap_or(0.0)),
-            repetition_penalty: Some(request.repetition_penalty),
-            max_new_tokens: request.max_output_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            no_stop_trim: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_from_pair(constraint)?,
             ..Default::default()
         })
     }
@@ -332,7 +292,7 @@ impl TokenSpeedSchedulerClient {
             spaces_between_special_tokens: true,
             ignore_eos: request.ignore_eos,
             no_stop_trim: request.no_stop_trim,
-            sampling_seed: Self::completion_sampling_seed(request)?,
+            sampling_seed: Self::completion_sampling_seed(request),
             n: request.n.unwrap_or(1),
             logit_bias: logit_bias_by_token_text(request.logit_bias.as_ref()),
             constraint: Self::constraint_of(completion_constraint(request)?),
@@ -379,10 +339,8 @@ impl TokenSpeedSchedulerClient {
         let mut constraints = Vec::new();
 
         let format = body_format(request, set_aside)?;
-        if let Some(schema) = format.schema {
-            constraints.push(tokenspeed_proto::sampling_params::Constraint::JsonSchema(
-                schema,
-            ));
+        if let Some(constraint) = Self::constraint_of(format.format) {
+            constraints.push(constraint);
         }
 
         if let Some(ebnf) = format.ebnf {
@@ -462,37 +420,32 @@ impl TokenSpeedSchedulerClient {
             ConstraintKind::Ebnf => {
                 tokenspeed_proto::sampling_params::Constraint::EbnfGrammar(value)
             }
+            ConstraintKind::StructuralTag => {
+                tokenspeed_proto::sampling_params::Constraint::StructuralTag(value)
+            }
         })
     }
 
-    fn unsigned_sampling_seed(seed: Option<i64>) -> Result<Option<u64>, String> {
-        seed.map(|seed| {
-            u64::try_from(seed).map_err(|_| "sampling seed must be an unsigned integer".to_owned())
-        })
-        .transpose()
+    /// The OpenAI-compatible `seed` on this wire's unsigned word: its bits ([`seed_bits`]).
+    fn unsigned_sampling_seed(seed: Option<i64>) -> Option<u64> {
+        seed.map(seed_bits)
     }
 
     /// Resolve the TokenSpeed sampling seed: the native `sampling_seed` field
     /// wins when set; the OpenAI-compatible `seed` is only the fallback.
-    fn resolve_sampling_seed(
-        sampling_seed: Option<u64>,
-        legacy_seed: Option<i64>,
-    ) -> Result<Option<u64>, String> {
-        match sampling_seed {
-            Some(seed) => Ok(Some(seed)),
-            None => Self::unsigned_sampling_seed(legacy_seed),
-        }
+    fn resolve_sampling_seed(sampling_seed: Option<u64>, legacy_seed: Option<i64>) -> Option<u64> {
+        sampling_seed.or_else(|| Self::unsigned_sampling_seed(legacy_seed))
     }
 
     #[expect(
         deprecated,
         reason = "TokenSpeed preserves the OpenAI-compatible chat seed on its sampling wire"
     )]
-    fn chat_sampling_seed(request: &ChatCompletionRequest) -> Result<Option<u64>, String> {
+    fn chat_sampling_seed(request: &ChatCompletionRequest) -> Option<u64> {
         Self::resolve_sampling_seed(request.sampling_seed, request.seed)
     }
 
-    fn completion_sampling_seed(request: &CompletionRequest) -> Result<Option<u64>, String> {
+    fn completion_sampling_seed(request: &CompletionRequest) -> Option<u64> {
         Self::resolve_sampling_seed(request.sampling_seed, request.seed)
     }
 }
@@ -522,6 +475,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
                 },
             );
         Self {
+            is_placeholder: load.is_placeholder,
             dp_rank: load.dp_rank,
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
@@ -539,6 +493,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             max_running_requests: load.max_running_requests,
             memory,
             queues,
+            values: crate::stated_values(&load.values),
             // TokenSpeed has no disagg section; canonical PD fields stay None.
             ..Default::default()
         }
@@ -557,13 +512,73 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
                 avg_utilization: aggregate.avg_utilization,
             }
         });
+        // Before is_placeholder, Rust TokenSpeed reported active usage
+        // even at zero. Its cold rows alone omitted that field. Older
+        // Python replies can omit it on every row, including idle ranks.
+        let legacy_mixed = !resp.dp_rank_count_verified
+            && !resp.loads.iter().any(|row| row.is_placeholder)
+            && resp
+                .loads
+                .iter()
+                .any(|row| row.active_token_usage.is_some());
         Self {
             timestamp: resp.timestamp,
             version: resp.version,
             dp_rank_count: resp.dp_rank_count,
-            loads: resp.loads.into_iter().map(Into::into).collect(),
+            loads: resp
+                .loads
+                .into_iter()
+                .map(|mut row| {
+                    if legacy_mixed
+                        && row.active_token_usage.is_none()
+                        && row.num_resident_tokens.is_none()
+                        && row.num_running_reqs == 0
+                        && row.num_waiting_reqs == 0
+                        && row.num_used_tokens == 0
+                        && row.token_usage == 0.0
+                    {
+                        row.is_placeholder = true;
+                    }
+                    row.into()
+                })
+                .collect(),
             aggregate,
             sampled_at: None,
+            dp_rank_count_unverified: !resp.dp_rank_count_verified,
+        }
+    }
+}
+
+impl TokenSpeedSchedulerClient {
+    /// `generate` with the request's large inline tensors as body frames of
+    /// their own (the crate's private `framed` module): no encode buffer of
+    /// the message's size, the same message on the wire. A plain fn like
+    /// `generate`, for the same reason: the request becomes its frames before
+    /// the future exists, so the boxed future holds the frame list and the
+    /// request id, not the request; the trace context is injected at the
+    /// first poll, as there.
+    pub fn generate_framed(
+        &self,
+        req: tokenspeed_proto::GenerateRequest,
+    ) -> impl std::future::Future<Output = Result<AbortOnDropStream, tonic::Status>> + '_ {
+        let request_id = req.request_id.clone();
+        let frames = tokenspeed_frames(req);
+        async move {
+            let frames = frames?;
+            let mut carrier = Request::new(());
+            if let Err(e) = self.trace_injector.inject(carrier.metadata_mut()) {
+                tracing::warn!("Failed to inject trace context: {}", e);
+            }
+            let (metadata, _extensions, ()) = carrier.into_parts();
+            let stream = call_with_frames::<Box<tokenspeed_proto::GenerateResponse>>(
+                self.channel(),
+                "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+                metadata.into_headers(),
+                frames,
+                None,
+            )
+            .await?;
+            Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
         }
     }
 }
@@ -583,28 +598,6 @@ mod connect_tests {
         let refused = refused_endpoint();
         let result = TokenSpeedSchedulerClient::connect(&refused.url).await;
         assert!(result.is_err(), "a refused dial fails the connect");
-    }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        // The list form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::Array(vec![
-                "STOP".to_string(),
-                "\n\n".to_string(),
-            ])),
-            ..Default::default()
-        };
-        let params =
-            TokenSpeedSchedulerClient::build_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP", "\n\n"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = TokenSpeedSchedulerClient::build_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
     }
 }
 
@@ -648,6 +641,47 @@ mod logit_bias_tests {
 }
 
 #[cfg(test)]
+mod min_tokens_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A chat request's `min_tokens` reaches the proto as `min_new_tokens`, as
+    /// a completion request's does; a request without one sends the proto's
+    /// zero, which the engine reads as no minimum.
+    #[test]
+    fn chat_and_completion_sampling_params_carry_min_tokens() {
+        let chat: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "min_tokens": 30
+        }))
+        .expect("a chat request");
+        let params = TokenSpeedSchedulerClient::build_sampling_params_from_chat(
+            &chat,
+            OutputConstraint::default(),
+        )
+        .expect("build sampling params");
+        assert_eq!(params.min_new_tokens, 30);
+        let completion: CompletionRequest = serde_json::from_value(json!({
+            "model": "m", "prompt": "hi", "min_tokens": 30
+        }))
+        .expect("a completion request");
+        let params = TokenSpeedSchedulerClient::build_sampling_params_from_completion(&completion)
+            .expect("build sampling params");
+        assert_eq!(params.min_new_tokens, 30);
+        let unset: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("a chat request");
+        let params = TokenSpeedSchedulerClient::build_sampling_params_from_chat(
+            &unset,
+            OutputConstraint::default(),
+        )
+        .expect("build sampling params");
+        assert_eq!(params.min_new_tokens, 0);
+    }
+}
+
+#[cfg(test)]
 mod load_conversion_tests {
     use super::*;
 
@@ -658,6 +692,7 @@ mod load_conversion_tests {
             version: "dsv4-engine/0.1.0".to_owned(),
             dp_rank_count: 1,
             loads: vec![tokenspeed_proto::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank: 0,
                 num_running_reqs: 3,
                 num_waiting_reqs: 2,
@@ -685,6 +720,7 @@ mod load_conversion_tests {
                     retracted: 0,
                 }),
                 num_resident_tokens: None,
+                values: Vec::new(),
             }],
             aggregate: Some(tokenspeed_proto::AggregateMetrics {
                 total_running_reqs: 3,
@@ -694,9 +730,11 @@ mod load_conversion_tests {
                 avg_throughput: 105.25,
                 avg_utilization: 0.5,
             }),
+            dp_rank_count_verified: true,
         };
 
         let converted = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!converted.dp_rank_count_unverified);
         assert_eq!(converted.timestamp, "2026-08-09T12:34:56Z");
         assert_eq!(converted.version, "dsv4-engine/0.1.0");
         let load = &converted.loads[0];
@@ -749,29 +787,31 @@ mod seed_resolution_tests {
 
     #[test]
     fn native_sampling_seed_wins_over_legacy_seed() {
-        let resolved = TokenSpeedSchedulerClient::resolve_sampling_seed(Some(7), Some(42))
-            .expect("native seed should resolve");
+        let resolved = TokenSpeedSchedulerClient::resolve_sampling_seed(Some(7), Some(42));
         assert_eq!(resolved, Some(7));
     }
 
     #[test]
     fn legacy_seed_is_the_fallback() {
-        let resolved = TokenSpeedSchedulerClient::resolve_sampling_seed(None, Some(42))
-            .expect("legacy seed should resolve");
+        let resolved = TokenSpeedSchedulerClient::resolve_sampling_seed(None, Some(42));
         assert_eq!(resolved, Some(42));
     }
 
     #[test]
-    fn negative_legacy_seed_is_rejected() {
-        let err = TokenSpeedSchedulerClient::resolve_sampling_seed(None, Some(-1))
-            .expect_err("negative legacy seed must be rejected");
-        assert!(err.contains("unsigned integer"), "{err}");
+    fn a_negative_legacy_seed_is_its_bits() {
+        assert_eq!(
+            TokenSpeedSchedulerClient::resolve_sampling_seed(None, Some(-1)),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            TokenSpeedSchedulerClient::resolve_sampling_seed(None, Some(i64::MIN)),
+            Some(1 << 63)
+        );
     }
 
     #[test]
     fn no_seed_stays_none() {
-        let resolved = TokenSpeedSchedulerClient::resolve_sampling_seed(None, None)
-            .expect("absent seeds should resolve");
+        let resolved = TokenSpeedSchedulerClient::resolve_sampling_seed(None, None);
         assert_eq!(resolved, None);
     }
 }
@@ -844,6 +884,10 @@ mod constraint_mapping_tests {
             (
                 ConstraintKind::Ebnf,
                 tokenspeed_proto::sampling_params::Constraint::EbnfGrammar("v".to_string()),
+            ),
+            (
+                ConstraintKind::StructuralTag,
+                tokenspeed_proto::sampling_params::Constraint::StructuralTag("v".to_string()),
             ),
         ] {
             assert_eq!(

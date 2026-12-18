@@ -70,7 +70,9 @@ pub struct JwtConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
 
-    /// Claim name containing the role (default: "role" or "roles")
+    /// Claim name containing the role (default: "roles"). Where the token
+    /// leaves it out, the "role", "roles", "groups" and "group" claims are
+    /// read only behind a role mapping, and only the names it holds count.
     #[serde(default = "default_role_claim")]
     pub role_claim: String,
 
@@ -231,17 +233,17 @@ impl ControlPlaneAuthConfig {
     /// Find an API key by its value and return the entry if found.
     /// Uses constant-time hash comparison to prevent timing attacks.
     pub fn find_api_key(&self, key: &str) -> Option<&ApiKeyEntry> {
-        find_entry(&self.api_keys, key)
+        matching_index(&self.api_keys, key).and_then(|index| self.api_keys.get(index))
     }
 }
 
-/// The entry `key` matches: every entry is checked and none is skipped,
-/// so the scan's duration tells nothing of which key matched.
-fn find_entry<'a>(entries: &'a [ApiKeyEntry], key: &str) -> Option<&'a ApiKeyEntry> {
+/// The position of the entry `key` matches: every entry is checked and none
+/// is skipped, so the scan's duration tells nothing of which key matched.
+fn matching_index(entries: &[ApiKeyEntry], key: &str) -> Option<usize> {
     let mut found = None;
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         if entry.verify(key) {
-            found = Some(entry);
+            found = Some(index);
         }
     }
     found
@@ -277,9 +279,13 @@ impl ApiKeySet {
         self.entries.load().is_empty()
     }
 
-    /// The entry `key` matches in the set in force, if any.
-    pub fn find(&self, key: &str) -> Option<ApiKeyEntry> {
-        find_entry(&self.entries.load(), key).cloned()
+    /// The entry `key` matches in the set in force, if any, read through
+    /// the snapshot the lookup took: nothing of the entry is copied, and a
+    /// reload during the request leaves the match readable.
+    pub fn find(&self, key: &str) -> Option<ApiKeyMatch> {
+        let entries = self.entries.load_full();
+        let index = matching_index(&entries, key)?;
+        Some(ApiKeyMatch { entries, index })
     }
 
     /// Put `entries` in force and return the set they replace; a request
@@ -295,109 +301,28 @@ impl std::fmt::Debug for ApiKeySet {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The entry a lookup matched, held through the set snapshot the lookup
+/// took: it reads as the entry, and the set may be replaced while a request
+/// holds it.
+pub struct ApiKeyMatch {
+    entries: Arc<Vec<ApiKeyEntry>>,
+    index: usize,
+}
 
-    #[test]
-    fn test_role_parsing() {
-        assert_eq!("admin".parse::<Role>().unwrap(), Role::Admin);
-        assert_eq!("ADMIN".parse::<Role>().unwrap(), Role::Admin);
-        assert_eq!("user".parse::<Role>().unwrap(), Role::User);
-        assert_eq!("USER".parse::<Role>().unwrap(), Role::User);
-        assert!("invalid".parse::<Role>().is_err());
-    }
+impl std::ops::Deref for ApiKeyMatch {
+    type Target = ApiKeyEntry;
 
-    #[test]
-    fn test_role_display() {
-        assert_eq!(Role::Admin.to_string(), "admin");
-        assert_eq!(Role::User.to_string(), "user");
-    }
-
-    #[test]
-    fn test_role_is_admin() {
-        assert!(Role::Admin.is_admin());
-        assert!(!Role::User.is_admin());
-    }
-
-    #[test]
-    fn test_jwt_config_builder() {
-        let config = JwtConfig::new("https://issuer.example.com", "api://my-app")
-            .with_jwks_uri("https://issuer.example.com/.well-known/jwks.json")
-            .with_role_mapping("Gateway.Admin", Role::Admin)
-            .with_role_mapping("Gateway.User", Role::User);
-
-        assert_eq!(config.issuer, "https://issuer.example.com");
-        assert_eq!(config.audience, "api://my-app");
-        assert!(config.jwks_uri.is_some());
-        assert_eq!(config.role_mapping.len(), 2);
-    }
-
-    #[test]
-    fn test_control_plane_auth_config() {
-        let mut config = ControlPlaneAuthConfig::default();
-        assert!(!config.is_enabled());
-        assert!(!config.has_jwt());
-        assert!(!config.has_api_keys());
-
-        config.jwt = Some(JwtConfig::new("https://issuer.example.com", "api://test"));
-        assert!(config.is_enabled());
-        assert!(config.has_jwt());
-
-        config.api_keys.push(ApiKeyEntry::new(
-            "test-key",
-            "Test Key",
-            "secret123",
-            Role::Admin,
-        ));
-        assert!(config.has_api_keys());
-    }
-
-    #[test]
-    fn test_find_api_key() {
-        let config = ControlPlaneAuthConfig {
-            jwt: None,
-            api_keys: vec![
-                ApiKeyEntry::new("key1", "Key 1", "secret1", Role::Admin),
-                ApiKeyEntry::new("key2", "Key 2", "secret2", Role::User),
-            ],
-            audit_enabled: true,
-        };
-
-        let found = config.find_api_key("secret1");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().id, "key1");
-        assert_eq!(found.unwrap().role, Role::Admin);
-
-        let found = config.find_api_key("secret2");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().role, Role::User);
-
-        assert!(config.find_api_key("invalid").is_none());
-    }
-
-    #[test]
-    fn test_api_key_hashing() {
-        let entry = ApiKeyEntry::new("test", "Test Key", "my-secret-key", Role::Admin);
-
-        // Verify the correct key works
-        assert!(entry.verify("my-secret-key"));
-
-        // Verify wrong keys don't work
-        assert!(!entry.verify("wrong-key"));
-        assert!(!entry.verify("my-secret-ke")); // prefix
-        assert!(!entry.verify("my-secret-keyy")); // suffix
-        assert!(!entry.verify("")); // empty
-    }
-
-    #[test]
-    fn test_api_key_debug_redacts_hash() {
-        let entry = ApiKeyEntry::new("test", "Test Key", "secret", Role::Admin);
-        let debug_str = format!("{entry:?}");
-
-        // Should contain REDACTED, not the actual hash
-        assert!(debug_str.contains("[REDACTED]"));
-        // Should not contain the key or hash bytes
-        assert!(!debug_str.contains("secret"));
+    fn deref(&self) -> &ApiKeyEntry {
+        &self.entries[self.index]
     }
 }
+
+impl std::fmt::Debug for ApiKeyMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/config/tests.rs"]
+mod tests;

@@ -259,15 +259,21 @@ pub fn message<'a, 'd: 'a>(
     }
 }
 
-/// The `finish_reason` string for the engine's reason: `stop` after a tool call is `tool_calls`.
+/// The `finish_reason` string for the engine's reason: `stop` after a tool call is `tool_calls`,
+/// the model's stop and another finish spelled `stop` alike (a stop sequence of the request's,
+/// which a driver hands over as `EngineFinish::Other` so that it closes no call).
 fn finish_reason(reason: &FinishReason, tool_calls: u32) -> String {
-    match reason {
-        FinishReason::Stop if tool_calls > 0 => "tool_calls",
+    let reason = match reason {
         FinishReason::Stop => "stop",
         FinishReason::Length => "length",
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Abort => "abort",
-        FinishReason::Other(other) => return other.clone(),
+        FinishReason::Other(other) => other,
+    };
+    if reason == "stop" && tool_calls > 0 {
+        "tool_calls"
+    } else {
+        reason
     }
     .to_string()
 }
@@ -300,9 +306,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{DropReason, MalformedReason, Text},
+        event::{CallEnd, DropReason, MalformedReason, Text},
         formats::qwen3,
         ids::is_minted,
+        testing::events::{arguments, call, end, finish},
         CallSyntax, Declared, Engine, EngineFinish, Events, Input, Parser,
     };
 
@@ -337,6 +344,7 @@ mod tests {
             Event::ToolCallEnd {
                 index: 1,
                 source: Text::uncounted("</tool_call>"),
+                ended: CallEnd::Closed,
             },
             Event::Dropped {
                 text: Text::uncounted("\n"),
@@ -486,16 +494,9 @@ mod tests {
     #[test]
     fn stop_after_a_tool_call_is_reported_as_tool_calls() {
         let reason = |reason: FinishReason, tool_calls: u32| {
-            delta(
-                0,
-                &Event::Finish {
-                    reason,
-                    tool_calls,
-                    reasoning_tokens: 0,
-                },
-            )
-            .expect("a choice")
-            .finish_reason
+            delta(0, &finish(reason, tool_calls))
+                .expect("a choice")
+                .finish_reason
         };
         assert_eq!(reason(FinishReason::Stop, 0).as_deref(), Some("stop"));
         assert_eq!(reason(FinishReason::Stop, 2).as_deref(), Some("tool_calls"));
@@ -527,49 +528,17 @@ mod tests {
         let silent = [
             Event::ReasoningStart,
             Event::ReasoningEnd,
-            Event::ToolCallEnd {
-                index: 0,
-                source: Text::default(),
-            },
+            end(0),
             Event::Dropped {
                 text: Text::uncounted("<think>"),
                 why: DropReason::Wrapper,
             },
             Event::Content(Text::uncounted("")),
             Event::Reasoning(Text::uncounted("")),
-            Event::ToolCallArguments {
-                index: 0,
-                json: "".into(),
-                source: Text::default(),
-            },
+            arguments(0, ""),
         ];
         for event in &silent {
             assert!(delta(0, event).is_none(), "{event:?}");
-        }
-    }
-
-    fn call(index: u32, name: &str) -> Event<'static> {
-        Event::ToolCallStart {
-            index,
-            id: format!("call_{index}"),
-            name: name.into(),
-            source: Text::default(),
-        }
-    }
-
-    fn arguments(index: u32, json: &str) -> Event<'static> {
-        Event::ToolCallArguments {
-            index,
-            json: json.to_owned().into(),
-            source: Text::default(),
-        }
-    }
-
-    fn finish(reason: FinishReason, tool_calls: u32) -> Event<'static> {
-        Event::Finish {
-            reason,
-            tool_calls,
-            reasoning_tokens: 0,
         }
     }
 
@@ -594,6 +563,7 @@ mod tests {
                 Event::ToolCallEnd {
                     index: 0,
                     source: Text::uncounted(""),
+                    ended: CallEnd::Closed,
                 },
                 finish(FinishReason::Stop, 1),
             ]
@@ -632,10 +602,7 @@ mod tests {
             call(0, "get_weather"),
             arguments(0, r#"{"city":"#),
             arguments(0, r#""Paris"}"#),
-            Event::ToolCallEnd {
-                index: 0,
-                source: Text::default(),
-            },
+            end(0),
             finish(FinishReason::Stop, 1),
         ];
         assert_eq!(
@@ -726,6 +693,15 @@ mod tests {
             message(0, &[call(0, "f"), finish(reason, tool_calls)]).finish_reason
         };
         assert_eq!(reason(FinishReason::Stop, 1).as_deref(), Some("tool_calls"));
+        // A stop sequence, handed over as another finish spelled `stop`, reads as the stop does.
+        assert_eq!(
+            reason(FinishReason::Other("stop".into()), 1).as_deref(),
+            Some("tool_calls")
+        );
+        assert_eq!(
+            reason(FinishReason::Other("stop".into()), 0).as_deref(),
+            Some("stop")
+        );
         assert_eq!(reason(FinishReason::Length, 1).as_deref(), Some("length"));
         assert_eq!(reason(FinishReason::Abort, 1).as_deref(), Some("abort"));
         assert_eq!(
@@ -754,21 +730,9 @@ mod tests {
             Event::ReasoningStart,
             Event::Reasoning(Text::uncounted("plan")),
             Event::ReasoningEnd,
-            Event::ToolCallStart {
-                index: 0,
-                id: "call_0".into(),
-                name: "get_weather".into(),
-                source: Text::default(),
-            },
-            Event::ToolCallArguments {
-                index: 0,
-                json: r#"{"city":"Paris"}"#.into(),
-                source: Text::default(),
-            },
-            Event::ToolCallEnd {
-                index: 0,
-                source: Text::default(),
-            },
+            call(0, "get_weather"),
+            arguments(0, r#"{"city":"Paris"}"#),
+            end(0),
             Event::Finish {
                 reason: FinishReason::Stop,
                 tool_calls: 1,

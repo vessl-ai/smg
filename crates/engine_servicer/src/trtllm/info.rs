@@ -8,7 +8,7 @@ use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries, rank_entry, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
     load_tracker::LoadEstimate,
 };
 
@@ -63,8 +63,9 @@ pub(super) fn model_info(state: &State) -> trt::GetModelInfoResponse {
 
 /// `GetServerInfo`: the engine's version and backend as the launcher reports
 /// them (the handshake's version is the fallback), the parallel sizes, the
-/// handshake's figures filling what the launcher left at 0, and the
-/// vocabulary of structural-tag nodes the launcher read off its xgrammar.
+/// handshake's figures filling what the launcher left at 0, the vocabulary of
+/// structural-tag nodes the launcher read off its xgrammar, and where the
+/// engine starts a grammar.
 pub(super) fn server_info(state: &State) -> trt::GetServerInfoResponse {
     let model = &state.model;
     let ready = state.shared.ready();
@@ -118,6 +119,7 @@ pub(super) fn server_info(state: &State) -> trt::GetServerInfoResponse {
             )
         },
         structural_tag_vocabulary: model.structural_tag_vocabulary.clone(),
+        constrained_decoding_start: super::constrained_decoding_start(model).to_string(),
     }
 }
 
@@ -134,10 +136,10 @@ fn world_of(tensor: i32, pipeline: i32, context: i32) -> i32 {
 /// rank the request names alone when it names one.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoadsResponse, Status> {
     let client = state.shared.engine()?;
-    let capacity = Capacity::of(state);
+    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, _) = rank_entries(
-        client.get_loads().loads,
+    let (loads, _, dp_rank_count_verified) = rank_entries_verified(
+        client.get_loads(),
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
@@ -151,6 +153,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
             .engine_version(&state.model.trtllm_version, "trtllm-"),
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         loads,
+        dp_rank_count_verified,
     })
 }
 
@@ -159,10 +162,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
 /// rank's estimate only, for the record the relay attaches to every batch
 /// and tick. `None` names the answer's first entry, rank 0 (a connected
 /// shim makes it a rank); a rank past the connected ones has no entry.
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<trt::SchedulerLoad> {
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(trt::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
-    let capacity = Capacity::of(state);
-    rank_entry(
+    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+    rank_entry_with_status(
         |index| client.rank_load(index),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),
@@ -172,28 +178,16 @@ pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<trt::Sche
     )
 }
 
-/// The capacity figures every rank's entry carries: the running window and
-/// the KV capacity the servicer knows.
-struct Capacity {
-    max_running_requests: i32,
-    max_total_num_tokens: i32,
-}
-
-impl Capacity {
-    fn of(state: &State) -> Self {
-        Self {
-            max_running_requests: state
-                .shared
-                .running_window(state.model.max_running_requests),
-            max_total_num_tokens: state.shared.kv_capacity_tokens(),
-        }
-    }
-}
-
 /// One rank's entry from its figures and the servicer's own estimate for it.
-fn entry(figures: &RankFigures, capacity: &Capacity, estimate: LoadEstimate) -> trt::SchedulerLoad {
+fn entry(
+    figures: &RankFigures,
+    capacity: &Capacity,
+    estimate: LoadEstimate,
+    is_placeholder: bool,
+) -> trt::SchedulerLoad {
     trt::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -226,6 +220,7 @@ fn reported_entry(
             .shared
             .loads
             .estimate(load.dp_rank, load.num_waiting_reqs),
+        false,
     )
 }
 
@@ -244,5 +239,6 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> trt::Sc
         &zero,
         capacity,
         state.shared.loads.estimate(dp_rank, i32::MAX),
+        true,
     )
 }

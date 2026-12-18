@@ -7,6 +7,7 @@ use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
     media::FrameSampling,
     registry::{
+        layouts::grid_patch_layouts_for,
         qwen_vl::{loader_frame_sampling, IMAGE_PAD_TOKEN},
         ModelMetadata, ModelProcessorSpec, ModelRegistryError, RegistryResult,
     },
@@ -24,7 +25,7 @@ pub(super) const AUDIO_PAD_TOKEN: &str = "<|audio_pad|>";
 pub(super) struct Qwen3OmniSpec;
 
 impl Qwen3OmniSpec {
-    fn token_id(metadata: &ModelMetadata, field: &str) -> RegistryResult<TokenId> {
+    pub(super) fn token_id(metadata: &ModelMetadata, field: &str) -> RegistryResult<TokenId> {
         metadata
             .config_u32(&["thinker_config", field])
             .or_else(|| metadata.config_u32(&[field]))
@@ -34,7 +35,11 @@ impl Qwen3OmniSpec {
             })
     }
 
-    fn token(metadata: &ModelMetadata, field: &str, fallback: &str) -> RegistryResult<String> {
+    pub(super) fn token(
+        metadata: &ModelMetadata,
+        field: &str,
+        fallback: &str,
+    ) -> RegistryResult<String> {
         let token_id = Self::token_id(metadata, field)?;
         if let Some(token) = metadata.tokenizer.id_to_token(token_id as u32) {
             return Ok(token);
@@ -43,7 +48,7 @@ impl Qwen3OmniSpec {
         Ok(fallback.to_string())
     }
 
-    fn replacements(
+    pub(super) fn replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
         modality: Modality,
@@ -102,10 +107,7 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
             Modality::Image => Self::token(metadata, "image_token_id", IMAGE_PAD_TOKEN),
             Modality::Video => Self::token(metadata, "video_token_id", VIDEO_PAD_TOKEN),
             Modality::Audio => Self::token(metadata, "audio_token_id", AUDIO_PAD_TOKEN),
-            Modality::ImageEmbeds => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::ImageEmbeds => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -118,10 +120,7 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
             Modality::Image => Self::token_id(metadata, "image_token_id"),
             Modality::Video => Self::token_id(metadata, "video_token_id"),
             Modality::Audio => Self::token_id(metadata, "audio_token_id"),
-            Modality::ImageEmbeds => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::ImageEmbeds => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -165,25 +164,34 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image | Modality::Video => Ok(Box::new(
-                Qwen3OmniVisionProcessor::from_config_for(preprocessor_config, modality),
-            )),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::Image | Modality::Video => {
+                let processor =
+                    Qwen3OmniVisionProcessor::from_config_for(preprocessor_config, modality);
+                processor.validate().map_err(|error| {
+                    ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason: error.to_string(),
+                    }
+                })?;
+                Ok(Box::new(processor))
+            }
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
+    /// The family's processor pads every clip with zeros to a whole hop ahead
+    /// of its one feature call and holds the prompt to the frames of the
+    /// padded clip: 16001 samples read 101 frames and 14 tokens.
     fn audio_processor(
         &self,
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
     ) -> RegistryResult<Option<Box<dyn AudioPreProcessor>>> {
-        Ok(Some(Box::new(Qwen3AudioProcessor::from_configs(
-            model_config,
-            preprocessor_config,
-        ))))
+        Ok(Some(Box::new(
+            Qwen3AudioProcessor::from_configs(model_config, preprocessor_config)
+                .with_whole_hop_pad(),
+        )))
     }
 
     /// The family's video loader is the Qwen2-VL line's: a clip is sampled
@@ -231,30 +239,13 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
                 "audio_token_id",
                 AUDIO_PAD_TOKEN,
             ),
-            Modality::ImageEmbeds => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::ImageEmbeds => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         match modality {
-            Modality::Image => EncoderFieldLayouts::new(
-                FieldLayout::flat("patches_per_image"),
-                HashMap::from([
-                    ("image_grid_thw".to_string(), FieldLayout::Batched),
-                    ("patches_per_image".to_string(), FieldLayout::Batched),
-                ]),
-            ),
-            Modality::Video => EncoderFieldLayouts::new(
-                FieldLayout::flat("patches_per_video"),
-                HashMap::from([
-                    ("video_grid_thw".to_string(), FieldLayout::Batched),
-                    ("patches_per_video".to_string(), FieldLayout::Batched),
-                    ("video_second_per_grid".to_string(), FieldLayout::Batched),
-                ]),
-            ),
+            Modality::Image | Modality::Video => grid_patch_layouts_for(modality),
             Modality::Audio => EncoderFieldLayouts::new(
                 FieldLayout::Batched,
                 HashMap::from([
@@ -533,5 +524,64 @@ mod tests {
         ));
         let result = processor.preprocess(&[clip]).unwrap();
         assert_eq!(result.encoder_input.shape(), &[1, 16, 5]);
+    }
+
+    /// The family's processor pads each clip with zeros to a whole hop ahead
+    /// of its feature call: a clip whose length is no whole number of hops
+    /// reads one frame more than the feature extractor alone gives it, and
+    /// for some lengths one token more.
+    #[test]
+    fn omni_audio_pads_each_clip_to_a_whole_hop() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use crate::{
+            audio::DecodedAudio,
+            types::{AudioClip, AudioSource},
+        };
+
+        let tokenizer = omni_tokenizer();
+        let config = json!({"model_type": "qwen3_omni_moe"});
+        let metadata = ModelMetadata {
+            model_id: "Qwen/Qwen3-Omni-30B-A3B-Thinking",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let preprocessor_config = PreProcessorConfig::from_json(
+            r#"{"feature_size": 16, "sampling_rate": 16000, "n_fft": 400, "hop_length": 160}"#,
+        )
+        .unwrap();
+        let processor = registry
+            .lookup(&metadata)
+            .unwrap()
+            .audio_processor(&config, &preprocessor_config)
+            .unwrap()
+            .expect("qwen3_omni spec must provide an audio processor");
+
+        for (samples, frames, tokens) in [
+            (16_001, 101, 14),
+            (9_000, 57, 8),
+            (1_360, 9, 2),
+            (16_000, 100, 13),
+        ] {
+            let clip = Arc::new(AudioClip::new(
+                Bytes::from_static(b"audio"),
+                DecodedAudio {
+                    samples: vec![0.25; samples],
+                    sample_rate: 16_000,
+                },
+                AudioSource::InlineBytes,
+                format!("audio-{samples}"),
+            ));
+            let result = processor.preprocess(&[clip]).unwrap();
+            assert_eq!(
+                result.encoder_input.shape(),
+                &[1, 16, frames],
+                "{samples} samples"
+            );
+            assert_eq!(result.feature_token_counts, [tokens], "{samples} samples");
+        }
     }
 }

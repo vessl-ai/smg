@@ -46,16 +46,11 @@ impl AnthropicRouter {
         let router_ctx = RouterContext {
             mcp_orchestrator: ctx.mcp_orchestrator("Anthropic")?,
             mcp_format_registry: ctx.mcp_formats.clone(),
-            http_client: ctx.client.clone(),
             workers: ctx.workers.clone(),
             request_timeout: ctx.request_timeout,
         };
 
         Ok(Self { router_ctx })
-    }
-
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.router_ctx.http_client
     }
 }
 
@@ -93,29 +88,25 @@ impl ExternalRouter for AnthropicRouter {
                 })
                 .collect();
 
-            match mcp_utils::ensure_mcp_servers(
+            let Some(servers) = mcp_utils::ensure_mcp_servers(
                 &self.router_ctx.mcp_orchestrator,
                 &self.router_ctx.mcp_format_registry,
                 &inputs,
                 &[],
             )
             .await
-            {
-                Some(servers) => {
-                    info!(
-                        server_count = servers.len(),
-                        "MCP: connected to MCP servers"
-                    );
-                    Some(servers)
-                }
-                None => {
-                    error!("Failed to connect to any MCP servers");
-                    return bad_gateway(
-                        "mcp_connection_failed",
-                        "Failed to connect to MCP servers. Check server URLs and authorization.",
-                    );
-                }
-            }
+            else {
+                error!("Failed to connect to any MCP servers");
+                return bad_gateway(
+                    "mcp_connection_failed",
+                    "Failed to connect to MCP servers. Check server URLs and authorization.",
+                );
+            };
+            info!(
+                server_count = servers.len(),
+                "MCP: connected to MCP servers"
+            );
+            Some(servers)
         } else {
             None
         };

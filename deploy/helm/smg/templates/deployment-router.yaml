@@ -45,7 +45,7 @@ spec:
         {{- if and .Values.auth.apiKey (not .Values.auth.existingSecret) }}
         checksum/auth: {{ .Values.auth.apiKey | sha256sum }}
         {{- end }}
-        {{- if and .Values.auth.controlPlane.apiKeys (not .Values.auth.controlPlane.existingSecret) }}
+        {{- if and (.Values.auth.controlPlane).apiKeys (not .Values.auth.controlPlane.existingSecret) }}
         checksum/control-plane: {{ .Values.auth.controlPlane.apiKeys | sha256sum }}
         {{- end }}
         {{- if include "smg.historySecretManaged" . }}
@@ -189,12 +189,12 @@ spec:
               mountPath: /etc/smg/discovery
               readOnly: true
             {{- end }}
-            {{- if .Values.router.tenantRateLimit.configMap.name }}
+            {{- if ((.Values.router.tenantRateLimit).configMap).name }}
             - name: rate-limit
               mountPath: /etc/smg/rate-limit
               readOnly: true
             {{- end }}
-            {{- if .Values.router.priorityScheduler.configMap.name }}
+            {{- if ((.Values.router.priorityScheduler).configMap).name }}
             - name: scheduler
               mountPath: /etc/smg/scheduler
               readOnly: true
@@ -202,6 +202,11 @@ spec:
             {{- if include "smg.consulTlsFiles" . | fromJsonArray }}
             - name: consul-tls
               mountPath: /etc/smg/consul-tls
+              readOnly: true
+            {{- end }}
+            {{- if include "smg.grandCentralCaSecret" . }}
+            - name: grand-central-ca
+              mountPath: /etc/smg/grand-central-ca
               readOnly: true
             {{- end }}
       volumes:
@@ -233,16 +238,18 @@ spec:
             name: {{ .Values.router.discovery.file.configMap.name }}
             optional: true
         {{- end }}
-        {{- /* Whole ConfigMaps, as the discovery manifest: an edit reaches the
-             file by the kubelet's symlink swap. Not optional: the gateway
-             reads the file at start, so a pod waits for a ConfigMap not there
-             yet instead of starting without it. */}}
-        {{- if .Values.router.tenantRateLimit.configMap.name }}
+        {{- /* Whole ConfigMaps, as the discovery manifest, kept so for a later
+             file watch: the kubelet's symlink swap brings an edit to the file,
+             but the gateway reads both files once at start, so an edit takes
+             effect on the next rollout restart of the router. Not optional: a
+             pod waits for a ConfigMap not there yet instead of starting
+             without it. */}}
+        {{- if ((.Values.router.tenantRateLimit).configMap).name }}
         - name: rate-limit
           configMap:
             name: {{ .Values.router.tenantRateLimit.configMap.name }}
         {{- end }}
-        {{- if .Values.router.priorityScheduler.configMap.name }}
+        {{- if ((.Values.router.priorityScheduler).configMap).name }}
         - name: scheduler
           configMap:
             name: {{ .Values.router.priorityScheduler.configMap.name }}
@@ -256,6 +263,18 @@ spec:
               - key: {{ .key }}
                 path: {{ .path }}
               {{- end }}
+        {{- end }}
+        {{- /* The one key of the Secret that holds the root of the
+             controller's certificate, under the file name the router's
+             argument states. Both names are quoted: one that reads as a
+             number is a string still. */}}
+        {{- with include "smg.grandCentralCaSecret" . }}
+        - name: grand-central-ca
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: {{ include "smg.grandCentralCaKey" $ | quote }}
+                path: ca.crt
         {{- end }}
       {{- with .Values.router.nodeSelector }}
       nodeSelector:

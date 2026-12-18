@@ -110,10 +110,11 @@
 //! past it is handled as a new conversation.
 //!
 //! A turn ends when its response body ends or is dropped. A WASM `OnResponse`
-//! hook that rebuilds the response drops the original body at the response
-//! head, so behind such a hook the turn ends there (as the request-level
-//! admission permit does). A turn whose response is not a success (a refusal
-//! by the request-level admission, a handler error), or that ends before its
+//! hook reads the whole response and rebuilds it with the original parts,
+//! so behind such a hook the turn rides on the rebuilt body and ends with it
+//! (as the request-level admission permit does). A turn whose response is
+//! not a success (a refusal by the request-level admission, a handler
+//! error), or that ends before its
 //! response head (the client went away while the request waited in the
 //! request-level admission's queue or before the engine answered), does not
 //! count as serving its group: a group that never served a turn leaves at
@@ -687,9 +688,10 @@ impl Permit for Turn {
     }
 
     /// The request-level permit refused the first frame (the priority
-    /// scheduler preempted the request), or the body failed or was dropped
-    /// by the client before it: the client got a head and no answer, so the
-    /// turn did not serve its group.
+    /// scheduler preempted the request), the placed request was put out
+    /// ahead of it, or the body failed or was dropped by the client before
+    /// it: the client got a head and no answer, so the turn did not serve
+    /// its group.
     fn ended_before_first_byte(&mut self) {
         self.failed = true;
     }
@@ -895,7 +897,7 @@ impl Buffered {
     /// would cross the budget.
     fn add(&mut self, len: usize) -> bool {
         let budget = self.admission.max_buffered_body_bytes;
-        let counted = self.admission.buffered_body_bytes.fetch_update(
+        let counted = self.admission.buffered_body_bytes.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |held| held.checked_add(len).filter(|total| *total <= budget),

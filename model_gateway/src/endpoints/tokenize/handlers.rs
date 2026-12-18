@@ -1,9 +1,6 @@
-//! Tokenize and detokenize handlers
-//!
-//! Provides tokenization, detokenization, and tokenizer management operations.
-//! These handlers use the TokenizerRegistry for tokenizer storage and retrieval.
-//! The management routes refuse in the control plane's envelope
-//! (`{"error", "code"}`), the shape the worker routes use.
+//! Tokenize and detokenize share the model routes' public error envelope. A failed tokenizer
+//! lookup returns `404 model_not_found`. Management routes use the same control plane envelope
+//! as worker routes (`{"error", "code"}`).
 
 use std::sync::Arc;
 
@@ -13,46 +10,51 @@ use axum::{
     Json,
 };
 use llm_tokenizer::{registry::TokenizerEntry, traits::Tokenizer, TokenizerRegistry};
-use openai_protocol::tokenize::{
-    AddTokenizerRequest, AddTokenizerResponse, CountResult, DetokenizeRequest, DetokenizeResponse,
-    ListTokenizersResponse, RemoveTokenizerResponse, TextResult, TokenizeRequest, TokenizeResponse,
-    TokenizerInfo, TokensResult,
+use openai_protocol::{
+    tokenize::{
+        AddTokenizerRequest, AddTokenizerResponse, CountResult, DetokenizeRequest,
+        DetokenizeResponse, ListTokenizersResponse, RemoveTokenizerResponse, TextResult,
+        TokenizeRequest, TokenizeResponse, TokenizerInfo, TokensInput, TokensResult,
+    },
+    UNKNOWN_MODEL_ID,
 };
 use smg_auth::AuditResource;
 use tracing::{debug, error, warn};
 
 use crate::{
+    admin::json::refusal,
     app_context::AppContext,
-    routers::grpc::utils::{encode_blocking_in_batch, InPlaceBudget},
-    worker::{admin_json::refusal, UNKNOWN_MODEL_ID},
+    routers::{
+        common::snapshot::WorkerRegistry,
+        error,
+        grpc::utils::{decode_blocking_in_batch, encode_blocking_in_batch, InPlaceBudget},
+    },
     workflow::{note_tokenizer_removed, Job, TokenizerConfigRequest},
 };
 
-/// Helper to create error responses
-fn error_response(status: StatusCode, message: &str, error_type: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({
-            "error": {
-                "message": message,
-                "type": error_type
-            }
-        })),
-    )
-        .into_response()
-}
-
-/// Get a tokenizer by model name, with fallback strategies
-fn get_tokenizer(registry: &TokenizerRegistry, model: &str) -> Result<Arc<dyn Tokenizer>, String> {
-    // First, try exact match (by name or ID)
+/// Try the supplied name or ID before resolving aliases as serving routes do. Only an empty
+/// model or `UNKNOWN_MODEL_ID` can fall back to the first available tokenizer.
+fn get_tokenizer(
+    workers: &WorkerRegistry,
+    registry: &TokenizerRegistry,
+    model: &str,
+) -> Result<Arc<dyn Tokenizer>, String> {
     if let Some(tokenizer) = registry.get(model) {
         debug!("Found tokenizer for model: {}", model);
         return Ok(tokenizer);
     }
 
-    // Try UNKNOWN_MODEL_ID if model is "unknown" or empty
+    if let Some(canonical) = workers.resolve_model_alias(model) {
+        if let Some(tokenizer) = registry.get(&canonical) {
+            debug!(
+                "Found tokenizer for model: {} (alias of {})",
+                model, canonical
+            );
+            return Ok(tokenizer);
+        }
+    }
+
     if model == UNKNOWN_MODEL_ID || model.is_empty() {
-        // Try to find any tokenizer as fallback
         let entries = registry.list();
         if let Some(first) = entries.first() {
             debug!(
@@ -63,7 +65,6 @@ fn get_tokenizer(registry: &TokenizerRegistry, model: &str) -> Result<Arc<dyn To
         }
     }
 
-    // List available tokenizers for error message
     let entries = registry.list();
     if entries.is_empty() {
         Err("No tokenizers available. Use POST /v1/tokenizers to add one.".to_string())
@@ -77,25 +78,26 @@ fn get_tokenizer(registry: &TokenizerRegistry, model: &str) -> Result<Arc<dyn To
     }
 }
 
-// ============================================================================
-// Tokenize / Detokenize Handlers
-// ============================================================================
+// Tokenize and detokenize share the same placement rule. Apply one `InPlaceBudget` per batch.
 
 /// Handle POST /v1/tokenize
-pub async fn tokenize(registry: &Arc<TokenizerRegistry>, request: TokenizeRequest) -> Response {
+pub async fn tokenize(context: &Arc<AppContext>, request: TokenizeRequest) -> Response {
     debug!("Tokenize request for model: {}", request.model);
 
-    let tokenizer = match get_tokenizer(registry, &request.model) {
+    let tokenizer = match get_tokenizer(
+        &context.worker_registry,
+        &context.tokenizer_registry,
+        &request.model,
+    ) {
         Ok(t) => t,
         Err(e) => {
-            return error_response(StatusCode::BAD_REQUEST, &e, "tokenizer_not_found");
+            return error::not_found("model_not_found", e);
         }
     };
 
     let texts = request.prompt.as_strings();
     let is_batch = request.prompt.is_batch();
 
-    // Tokenize each text
     let mut all_tokens: Vec<Vec<u32>> = Vec::with_capacity(texts.len());
     let mut all_counts: Vec<i32> = Vec::with_capacity(texts.len());
     let mut all_char_counts: Vec<i32> = Vec::with_capacity(texts.len());
@@ -108,10 +110,9 @@ pub async fn tokenize(registry: &Arc<TokenizerRegistry>, request: TokenizeReques
                 Ok(enc) => enc,
                 Err(e) => {
                     error!("Tokenization failed: {}", e);
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("Tokenization failed: {e}"),
+                    return error::internal_error(
                         "tokenization_error",
+                        format!("Tokenization failed: {e}"),
                     );
                 }
             };
@@ -124,7 +125,6 @@ pub async fn tokenize(registry: &Arc<TokenizerRegistry>, request: TokenizeReques
         all_char_counts.push(text.chars().count() as i32);
     }
 
-    // Format response based on single vs batch
     let (tokens, count, char_count) = if is_batch {
         (
             TokensResult::Batch(all_tokens),
@@ -148,38 +148,49 @@ pub async fn tokenize(registry: &Arc<TokenizerRegistry>, request: TokenizeReques
 }
 
 /// Handle POST /v1/detokenize
-pub async fn detokenize(registry: &Arc<TokenizerRegistry>, request: DetokenizeRequest) -> Response {
+pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -> Response {
     debug!("Detokenize request for model: {}", request.model);
 
-    let tokenizer = match get_tokenizer(registry, &request.model) {
+    let tokenizer = match get_tokenizer(
+        &context.worker_registry,
+        &context.tokenizer_registry,
+        &request.model,
+    ) {
         Ok(t) => t,
         Err(e) => {
-            return error_response(StatusCode::BAD_REQUEST, &e, "tokenizer_not_found");
+            return error::not_found("model_not_found", e);
         }
     };
 
-    let sequences = request.tokens.sequences();
     let is_batch = request.tokens.is_batch();
+    let sequences = match request.tokens {
+        TokensInput::Single(ids) => vec![ids],
+        TokensInput::Batch(lists) => lists,
+    };
 
-    // Detokenize each sequence
     let mut all_texts: Vec<String> = Vec::with_capacity(sequences.len());
-
-    for seq in sequences {
-        let text = match tokenizer.decode(seq, request.skip_special_tokens) {
+    let mut budget = InPlaceBudget::default();
+    for ids in sequences {
+        let decoded = decode_blocking_in_batch(
+            tokenizer.clone(),
+            ids,
+            request.skip_special_tokens,
+            &mut budget,
+        )
+        .await;
+        let text = match decoded {
             Ok(t) => t,
             Err(e) => {
                 error!("Detokenization failed: {}", e);
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Detokenization failed: {e}"),
+                return error::internal_error(
                     "detokenization_error",
+                    format!("Detokenization failed: {e}"),
                 );
             }
         };
         all_texts.push(text);
     }
 
-    // Format response based on single vs batch
     let text = if is_batch {
         TextResult::Batch(all_texts)
     } else {
@@ -189,13 +200,29 @@ pub async fn detokenize(registry: &Arc<TokenizerRegistry>, request: DetokenizeRe
     Json(DetokenizeResponse { text }).into_response()
 }
 
-// ============================================================================
-// Tokenizer Management Handlers
-// ============================================================================
+// Info, status and removal try loaded tokenizers by ID, then by name for compatibility.
 
 /// Handle POST /v1/tokenizers - async version using job queue
 pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerRequest) -> Response {
-    // A name in use is refused; the error names the tokenizer that holds it.
+    // Reject blank names and sources before queuing. The load job rejects empty strings after
+    // a 202, but accepts whitespace-only names. A whitespace-only source fails local loading
+    // and falls back to fetching from a worker under the requested name.
+    if request.name.trim().is_empty() {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "A tokenizer name must not be empty".to_string(),
+        );
+    }
+
+    if request.source.trim().is_empty() {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "A tokenizer source must not be empty".to_string(),
+        );
+    }
+
     if let Some(entry) = context.tokenizer_registry.get_by_name(&request.name) {
         return refusal(
             StatusCode::CONFLICT,
@@ -216,12 +243,9 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         );
     };
 
-    // Generate UUID for this tokenizer
     let tokenizer_id = TokenizerRegistry::generate_id();
 
-    // Create the job with the pre-generated ID
-    // Note: API-initiated tokenizer loads don't use caching by default
-    // Caching is applied for startup and worker-initiated loads based on router config
+    // API loads default to no caching. Startup and worker loads follow the router config.
     let config = TokenizerConfigRequest {
         id: tokenizer_id.clone(),
         name: request.name.clone(),
@@ -229,13 +253,13 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         chat_template_path: request.chat_template_path.clone(),
         cache_config: None,
         fail_on_duplicate: true,
+        for_worker: false,
     };
 
     let job = Job::AddTokenizer {
         config: Box::new(config),
     };
 
-    // Submit the job
     match job_queue.submit(job).await {
         Ok(()) => AuditResource::name(
             (
@@ -280,7 +304,6 @@ pub async fn list_tokenizers(registry: &Arc<TokenizerRegistry>) -> Response {
 
 /// Handle DELETE /v1/tokenizers/{tokenizer_id}
 pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
-    // Try to remove by ID first, then by name for backward compatibility
     let removed = context
         .tokenizer_registry
         .remove_by_id(tokenizer_id)
@@ -288,6 +311,7 @@ pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> 
 
     if let Some(entry) = removed {
         context.multimodal_config_registry.remove(&entry.id);
+        context.worker_loaded_tokenizers.remove(&entry.id);
         note_tokenizer_removed(
             &context.tokenizer_load_failures,
             &context.worker_registry,
@@ -311,7 +335,6 @@ pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> 
     }
 }
 
-/// 404 in the control plane's envelope: no tokenizer has that id or name.
 fn tokenizer_not_found(tokenizer_id: &str) -> Response {
     refusal(
         StatusCode::NOT_FOUND,
@@ -324,7 +347,6 @@ fn tokenizer_not_found(tokenizer_id: &str) -> Response {
 pub async fn get_tokenizer_info(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     debug!("Get tokenizer info for '{}'", tokenizer_id);
 
-    // Try by ID first, then by name
     let entry: Option<TokenizerEntry> = context
         .tokenizer_registry
         .get_by_id(tokenizer_id)
@@ -348,7 +370,6 @@ pub async fn get_tokenizer_info(context: &Arc<AppContext>, tokenizer_id: &str) -
 pub async fn get_tokenizer_status(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     debug!("Get tokenizer status for '{}'", tokenizer_id);
 
-    // First check if tokenizer is already loaded (by ID or name)
     let entry = context
         .tokenizer_registry
         .get_by_id(tokenizer_id)
@@ -364,9 +385,14 @@ pub async fn get_tokenizer_status(context: &Arc<AppContext>, tokenizer_id: &str)
         .into_response();
     }
 
-    // Check job status (jobs are tracked by ID)
+    // The queue also holds other job types, so an ID match alone is insufficient.
     if let Some(job_queue) = context.worker_job_queue.get() {
-        if let Some(job_status) = job_queue.get_status(tokenizer_id) {
+        if let Some(job_status) = job_queue.get_status(tokenizer_id).filter(|status| {
+            matches!(
+                status.job_type.as_str(),
+                Job::ADD_TOKENIZER_TYPE | Job::REMOVE_TOKENIZER_TYPE
+            )
+        }) {
             return Json(AddTokenizerResponse {
                 id: tokenizer_id.to_string(),
                 status: job_status.status.clone(),
@@ -379,7 +405,6 @@ pub async fn get_tokenizer_status(context: &Arc<AppContext>, tokenizer_id: &str)
         }
     }
 
-    // Not found
     refusal(
         StatusCode::NOT_FOUND,
         "TOKENIZER_NOT_FOUND",
@@ -388,16 +413,5 @@ pub async fn get_tokenizer_status(context: &Arc<AppContext>, tokenizer_id: &str)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_get_tokenizer_empty_registry() {
-        let registry = Arc::new(TokenizerRegistry::new());
-        let result = get_tokenizer(&registry, "any");
-        match result {
-            Err(e) => assert!(e.contains("No tokenizers available")),
-            Ok(_) => panic!("Expected error"),
-        }
-    }
-}
+#[path = "../../../tests/unit/endpoints/tokenize/handlers/tests.rs"]
+mod tests;

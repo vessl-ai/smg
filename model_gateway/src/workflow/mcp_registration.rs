@@ -8,17 +8,15 @@ use wfaas::{
     WorkflowContext, WorkflowDefinition, WorkflowError, WorkflowResult,
 };
 
-use super::data::McpWorkflowData;
+use super::data::{require_app_context, McpWorkflowData};
 use crate::{
     app_context::AppContext, observability::metrics::Metrics, routers::common::openai_bridge,
 };
 
-/// MCP server connection configuration
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct McpServerConfigRequest {
     /// Server name (unique identifier)
     pub name: String,
-    /// Server configuration (transport, proxy, etc.)
     pub config: McpServerConfig,
 }
 
@@ -29,17 +27,8 @@ impl McpServerConfigRequest {
     }
 }
 
-/// Step 1: Connect and register MCP server
-///
-/// This step establishes a connection to the MCP server using McpOrchestrator.
-/// The orchestrator handles:
-/// 1. Establishing the connection
-/// 2. Loading tools, prompts, and resources
-/// 3. Applying tool configurations (aliases, response formats)
-/// 4. Registering the server as a static server
-///
-/// The connection is retried aggressively (100 attempts) with a long timeout (2 hours)
-/// to handle slow-starting servers or network issues.
+/// Static registration includes inventory discovery and tool configuration.
+/// See `McpOrchestrator::connect_static_server`.
 pub struct ConnectMcpServerStep;
 
 #[async_trait]
@@ -49,15 +38,10 @@ impl StepExecutor<McpWorkflowData> for ConnectMcpServerStep {
         context: &mut WorkflowContext<McpWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         let config_request = &context.data.config;
-        let app_context = context
-            .data
-            .app_context
-            .as_ref()
-            .ok_or_else(|| WorkflowError::ContextValueNotFound("app_context".to_string()))?;
+        let app_context = require_app_context(context.data.app_context.as_ref())?;
 
         debug!("Connecting to MCP server: {}", config_request.name);
 
-        // Get MCP orchestrator from app context
         let mcp_orchestrator =
             app_context
                 .mcp_orchestrator
@@ -81,7 +65,6 @@ impl StepExecutor<McpWorkflowData> for ConnectMcpServerStep {
             ),
         })?;
 
-        // Update active MCP servers metric
         Metrics::set_mcp_servers_active(mcp_orchestrator.list_servers().len());
 
         info!(
@@ -89,23 +72,18 @@ impl StepExecutor<McpWorkflowData> for ConnectMcpServerStep {
             config_request.name
         );
 
-        // Mark as connected for validation step
         context.data.connected = true;
 
         Ok(StepResult::Success)
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true // Connection failures are retryable
+        true
     }
 }
 
-/// Step 2: Validate registration based on required flag
-///
-/// This step checks if the server is marked as required. If the server is required
-/// but wasn't successfully connected, this step fails the workflow.
-/// For optional servers, this step always succeeds, allowing the workflow to complete
-/// even if earlier steps failed.
+/// On connection failure, servers required for router startup fail the workflow.
+/// For optional servers (the default), validation warns and succeeds in that case.
 pub struct ValidateRegistrationStep;
 
 #[async_trait]
@@ -123,7 +101,6 @@ impl StepExecutor<McpWorkflowData> for ValidateRegistrationStep {
                 config_request.name
             );
 
-            // Mark as validated
             context.data.validated = true;
 
             return Ok(StepResult::Success);
@@ -155,16 +132,8 @@ impl StepExecutor<McpWorkflowData> for ValidateRegistrationStep {
     }
 }
 
-/// Create MCP server registration workflow
-///
-/// This workflow adapts its failure behavior based on the `required` field in the server config:
-/// - If `required == true`: Uses FailWorkflow - router startup fails if server cannot be reached
-/// - If `required == false` (default): Uses ContinueNextStep - logs warning but continues
-///
-/// Workflow configuration:
-/// - ConnectMcpServer: 100 retries, 2hr timeout (aggressive retry for slow servers)
-///   - Handles connection, inventory discovery, and registration in one step
-/// - ValidateRegistration: Final validation step
+/// Retries accommodate slow startup and network failures. Even if connection fails,
+/// continue to [`ValidateRegistrationStep`] to apply the server's `required` flag.
 pub fn create_mcp_registration_workflow() -> WorkflowDefinition<McpWorkflowData> {
     WorkflowDefinition::new("mcp_registration", "MCP Server Registration")
         .add_step(
@@ -195,7 +164,6 @@ pub fn create_mcp_registration_workflow() -> WorkflowDefinition<McpWorkflowData>
         )
 }
 
-/// Helper to create initial workflow data for MCP registration
 pub fn create_mcp_workflow_data(
     config: McpServerConfigRequest,
     app_context: Arc<AppContext>,

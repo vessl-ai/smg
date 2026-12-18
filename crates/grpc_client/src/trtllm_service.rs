@@ -2,21 +2,25 @@ use std::{collections::HashMap, future::Future, pin::Pin};
 
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
+    messages::CreateMessageRequest,
 };
-use tonic::{transport::Channel, Request};
+use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
+    channel::Channel,
     request_fields::{
-        body_format, completion_constraint, plain_constraint, stop_strings, ConstraintKind,
-        OutputConstraint, PlainSampling,
+        body_format, completion_constraint, plain_constraint, seed_bits, stop_strings,
+        ConstraintKind, OutputConstraint, PlainSampling,
     },
     AbortOnDropClient, BoxedTraceInjector,
 };
 
 // Include the generated protobuf code
-#[expect(clippy::allow_attributes)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "the generator decides which lints fire, so these allows cannot be expects"
+)]
 pub mod proto {
     #![allow(
         clippy::all,
@@ -29,13 +33,16 @@ pub mod proto {
 
 /// Streaming `generate()` response that auto-aborts on drop. Concrete
 /// alias for the generic `crate::AbortOnDropStream`.
-pub type AbortOnDropStream = crate::AbortOnDropStream<proto::GenerateResponse, TrtllmServiceClient>;
+pub type AbortOnDropStream =
+    crate::AbortOnDropStream<Box<proto::GenerateResponse>, TrtllmServiceClient>;
 
 /// gRPC client for TensorRT-LLM service
 #[derive(Clone)]
 pub struct TrtllmServiceClient {
     client: proto::trtllm_service_client::TrtllmServiceClient<Channel>,
     trace_injector: BoxedTraceInjector,
+    /// The client's own channel, the one its generated stub rides.
+    channel: Channel,
 }
 
 impl AbortOnDropClient for TrtllmServiceClient {
@@ -55,7 +62,9 @@ impl TrtllmServiceClient {
     crate::impl_engine_client_basics!(
         proto,
         proto::trtllm_service_client::TrtllmServiceClient<Channel>,
-        "TensorRT-LLM"
+        "TensorRT-LLM",
+        "trtllm.TrtllmService",
+        proto::trtllm_service_server::SERVICE_NAME
     );
 
     /// Abort a request
@@ -158,7 +167,7 @@ impl TrtllmServiceClient {
             max_tokens,
             streaming: body.stream,
             stop,
-            stop_token_ids: vec![],
+            stop_token_ids: body.stop_token_ids.clone().unwrap_or_default(),
             ignore_eos: body.ignore_eos,
             guided_decoding,
             multimodal_input,
@@ -237,63 +246,16 @@ impl TrtllmServiceClient {
         Ok(grpc_request)
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        let sampling_config = Self::build_sampling_config_from_responses(body);
-        let output_config = proto::OutputConfig {
-            logprobs: body.top_logprobs.map(|v| v as i32),
-            prompt_logprobs: None,
-            return_context_logits: false,
-            return_generation_logits: false,
-            exclude_input_from_output: true,
-            return_encoder_output: false,
-            return_perf_metrics: false,
-        };
-
-        let guided_decoding = Self::build_guided_decoding_from_responses(constraint)?;
-
-        let max_tokens = body.max_output_tokens.unwrap_or(2048);
-
-        let grpc_request = proto::GenerateRequest {
-            request_id,
-            tokenized: Some(proto::TokenizedInput {
-                original_text: processed_text,
-                input_token_ids: token_ids,
-                query_token_ids: vec![],
-            }),
-            sampling_config: Some(sampling_config),
-            output_config: Some(output_config),
-            max_tokens,
-            streaming: body.stream.unwrap_or(false),
-            stop: stop_strings(body.stop.as_ref()),
-            stop_token_ids: vec![],
-            ignore_eos: false,
-            guided_decoding,
-            multimodal_input: None,
-            include_stop_token_in_output: false,
-            ..Default::default()
-        };
-
-        Ok(grpc_request)
-    }
-
     /// Build SamplingConfig from ChatCompletionRequest
     ///
     /// Uses sensible defaults when values are not specified:
     /// - temperature: 1.0 (neutral sampling)
     /// - top_p: 1.0 (no nucleus filtering)
     /// - repetition_penalty: 1.0 (no penalty)
+    #[expect(
+        deprecated,
+        reason = "ChatCompletionRequest.seed is marked Legacy by openai-protocol, but the engine still honors it"
+    )]
     fn build_sampling_config_from_chat(request: &ChatCompletionRequest) -> proto::SamplingConfig {
         proto::SamplingConfig {
             beam_width: 1,
@@ -303,9 +265,11 @@ impl TrtllmServiceClient {
             top_p_min: None,
             top_p_reset_ids: None,
             top_p_decay: None,
-            seed: None,
+            seed: request
+                .sampling_seed
+                .or_else(|| request.seed.map(seed_bits)),
             temperature: Some(request.temperature.unwrap_or(1.0)),
-            min_tokens: None,
+            min_tokens: request.min_tokens,
             beam_search_diversity_rate: None,
             repetition_penalty: Some(request.repetition_penalty.unwrap_or(1.0)),
             presence_penalty: request.presence_penalty,
@@ -343,10 +307,7 @@ impl TrtllmServiceClient {
     ) -> Result<Option<proto::GuidedDecodingParams>, String> {
         // Collect non-tool constraint (response_format, ebnf, regex)
         let format = body_format(request, set_aside)?;
-        let mut guided = format.schema.map(|schema| proto::GuidedDecodingParams {
-            guide_type: proto::guided_decoding_params::GuideType::JsonSchema as i32,
-            guide: schema,
-        });
+        let mut guided = Self::guide_of(format.format);
 
         if guided.is_none() {
             if let Some(ebnf) = format.ebnf {
@@ -387,32 +348,6 @@ impl TrtllmServiceClient {
         }
 
         Ok(guided)
-    }
-
-    /// Build SamplingConfig from ResponsesRequest
-    fn build_sampling_config_from_responses(request: &ResponsesRequest) -> proto::SamplingConfig {
-        proto::SamplingConfig {
-            beam_width: 1,
-            num_return_sequences: 1,
-            top_k: (request.top_k >= 0).then_some(request.top_k),
-            top_p: Some(request.top_p.unwrap_or(1.0)),
-            top_p_min: None,
-            top_p_reset_ids: None,
-            top_p_decay: None,
-            seed: None,
-            temperature: Some(request.temperature.unwrap_or(1.0)),
-            min_tokens: None,
-            beam_search_diversity_rate: None,
-            repetition_penalty: Some(request.repetition_penalty),
-            presence_penalty: request.presence_penalty,
-            frequency_penalty: request.frequency_penalty,
-            prompt_ignore_length: None,
-            length_penalty: None,
-            early_stopping: None,
-            no_repeat_ngram_size: None,
-            min_p: (request.min_p != 0.0).then_some(request.min_p),
-            beam_width_array: vec![],
-        }
     }
 
     /// Build GuidedDecodingParams from ResponsesRequest constraint
@@ -577,7 +512,9 @@ impl TrtllmServiceClient {
             top_p_min: None,
             top_p_reset_ids: None,
             top_p_decay: None,
-            seed: request.seed.map(|s| s as u64),
+            seed: request
+                .sampling_seed
+                .or_else(|| request.seed.map(seed_bits)),
             temperature: Some(request.temperature.unwrap_or(1.0)),
             min_tokens: request.min_tokens,
             beam_search_diversity_rate: None,
@@ -602,6 +539,9 @@ impl TrtllmServiceClient {
                 ConstraintKind::JsonSchema => proto::guided_decoding_params::GuideType::JsonSchema,
                 ConstraintKind::Regex => proto::guided_decoding_params::GuideType::Regex,
                 ConstraintKind::Ebnf => proto::guided_decoding_params::GuideType::EbnfGrammar,
+                ConstraintKind::StructuralTag => {
+                    proto::guided_decoding_params::GuideType::StructuralTag
+                }
             };
             proto::GuidedDecodingParams {
                 guide_type: guide_type as i32,
@@ -654,46 +594,20 @@ fn refuse_logit_bias(bias: Option<&HashMap<String, f32>>) -> Result<(), String> 
 // Proto → protocol type conversions (load metrics)
 // ---------------------------------------------------------------------------
 
-/// A rank's poll figures, field for field (the message mirrors the vLLM
-/// service's); the measured input capacity stays absent when the servicer
-/// reports none.
-impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
-    fn from(load: proto::SchedulerLoad) -> Self {
-        Self {
-            dp_rank: load.dp_rank,
-            num_running_reqs: load.num_running_reqs,
-            num_waiting_reqs: load.num_waiting_reqs,
-            num_waiting_uncached_tokens: load.num_waiting_uncached_tokens,
-            num_total_reqs: load.num_total_reqs,
-            num_used_tokens: load.num_used_tokens,
-            max_total_num_tokens: load.max_total_num_tokens,
-            token_usage: load.token_usage,
-            gen_throughput: load.gen_throughput,
-            prefill_throughput: load.prefill_throughput,
-            cache_hit_rate: load.cache_hit_rate,
-            utilization: load.utilization,
-            max_running_requests: load.max_running_requests,
-            ..Default::default()
-        }
-    }
-}
+// The measured input capacity stays absent when the servicer reports none.
+crate::impl_rank_load_conversions!(proto);
 
-impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadResponse {
-    fn from(resp: proto::GetLoadsResponse) -> Self {
-        Self {
-            timestamp: resp.timestamp,
-            version: resp.version,
-            dp_rank_count: resp.dp_rank_count,
-            loads: resp.loads.into_iter().map(Into::into).collect(),
-            aggregate: None,
-            sampled_at: None,
-        }
-    }
+/// TRT-LLM reports liveness via a free-form status string whose only healthy
+/// value is `"OK"` (per `trtllm_service.proto`); anything else is an error
+/// description and must be treated as unhealthy.
+pub fn status_healthy(status: &str) -> bool {
+    status.trim().eq_ignore_ascii_case("ok")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::{testing::refused_endpoint, DEFAULT_CONNECT_TIMEOUT};
 
     /// A request with a `logit_bias` is refused: the wire has no sparse map.
     /// (The completion builder keeps a receiver, and a lazy channel needs the
@@ -718,11 +632,12 @@ mod tests {
             "model": "m", "prompt": "hi", "logit_bias": {"1": -100}
         }))
         .expect("a completion request");
+        let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
+            .expect("a channel to nowhere");
         let client = TrtllmServiceClient {
-            client: proto::trtllm_service_client::TrtllmServiceClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
-            ),
+            client: proto::trtllm_service_client::TrtllmServiceClient::new(channel.clone()),
             trace_injector: std::sync::Arc::new(crate::NoopTraceInjector),
+            channel,
         };
         let error = client
             .build_generate_request_from_completion(
@@ -745,7 +660,6 @@ mod tests {
             )
             .is_ok());
     }
-    use crate::channel::testing::refused_endpoint;
 
     /// A poll's answer reaches the worker's report rank for rank, the
     /// measured capacity included where the servicer reports one.
@@ -757,6 +671,7 @@ mod tests {
             dp_rank_count: 2,
             loads: vec![
                 proto::SchedulerLoad {
+                    is_placeholder: false,
                     dp_rank: 0,
                     num_running_reqs: 3,
                     num_waiting_reqs: 1,
@@ -776,8 +691,10 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            dp_rank_count_verified: true,
         };
         let loads = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!loads.dp_rank_count_unverified);
         assert_eq!(
             (
                 loads.dp_rank_count,
@@ -823,6 +740,72 @@ mod tests {
         );
     }
 
+    /// A chat request's `seed` reaches the sampling config, as a completion
+    /// request's does and with the same bits; a request without one sends none.
+    #[test]
+    fn chat_and_completion_sampling_configs_carry_the_seed() {
+        let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "seed": 7
+        }))
+        .expect("a chat request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_chat(&chat).seed,
+            Some(7)
+        );
+        let negative: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "seed": -1
+        }))
+        .expect("a chat request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_chat(&negative).seed,
+            Some(u64::MAX)
+        );
+        let completion: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "prompt": "hi", "seed": 7
+        }))
+        .expect("a completion request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_completion(&completion).seed,
+            Some(7)
+        );
+        let unset: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("a chat request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_chat(&unset).seed,
+            None
+        );
+    }
+
+    /// A chat or completion request's `sampling_seed` reaches the sampling config whole, as on the
+    /// plain route, and wins over `seed` when a request sets both; `seed` alone still arrives.
+    #[test]
+    fn chat_and_completion_sampling_seed_reaches_the_engine_request() {
+        let chat = |sampling_seed: Option<u64>, seed: Option<i64>| {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "sampling_seed": sampling_seed, "seed": seed
+            }))
+            .expect("a chat request");
+            TrtllmServiceClient::build_sampling_config_from_chat(&request).seed
+        };
+        let completion = |sampling_seed: Option<u64>, seed: Option<i64>| {
+            let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "prompt": "hi", "sampling_seed": sampling_seed, "seed": seed
+            }))
+            .expect("a completion request");
+            TrtllmServiceClient::build_sampling_config_from_completion(&request).seed
+        };
+        let both =
+            |sampling_seed, seed| (chat(sampling_seed, seed), completion(sampling_seed, seed));
+        assert_eq!(both(Some(7), None), (Some(7), Some(7)));
+        assert_eq!(both(Some(7), Some(42)), (Some(7), Some(7)));
+        assert_eq!(both(Some(u64::MAX), None), (Some(u64::MAX), Some(u64::MAX)));
+        assert_eq!(both(None, Some(42)), (Some(42), Some(42)));
+        assert_eq!(both(None, None), (None, None));
+    }
+
     #[test]
     fn plain_sampling_seed_and_stop_token_ids_reach_the_request() {
         let body: GenerateRequest = serde_json::from_value(serde_json::json!({
@@ -839,6 +822,61 @@ mod tests {
         .unwrap();
         assert_eq!(request.sampling_config.unwrap().seed, Some(7));
         assert_eq!(request.stop_token_ids, vec![1, 2]);
+    }
+
+    /// A chat request's `stop_token_ids` reach the engine request, as a completion
+    /// request's do; a chat request without them sends none.
+    #[test]
+    fn chat_stop_token_ids_reach_the_request() {
+        let stop_token_ids_of = |stop_token_ids: Option<Vec<u32>>| {
+            let body: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stop_token_ids": stop_token_ids
+            }))
+            .expect("a chat request");
+            TrtllmServiceClient::build_generate_request_from_chat_parts(
+                "r".into(),
+                &body,
+                "hi".into(),
+                vec![3],
+                None,
+                OutputConstraint::default(),
+            )
+            .expect("built")
+            .stop_token_ids
+        };
+        assert_eq!(stop_token_ids_of(Some(vec![1, 2])), vec![1, 2]);
+        assert_eq!(stop_token_ids_of(None), Vec::<u32>::new());
+    }
+
+    /// A chat request's `min_tokens` reaches the sampling config, as a
+    /// completion request's does; a request without one leaves it unset.
+    #[test]
+    fn chat_and_completion_sampling_configs_carry_min_tokens() {
+        let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "min_tokens": 30
+        }))
+        .expect("a chat request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_chat(&chat).min_tokens,
+            Some(30)
+        );
+        let completion: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "prompt": "hi", "min_tokens": 30
+        }))
+        .expect("a completion request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_completion(&completion).min_tokens,
+            Some(30)
+        );
+        let unset: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("a chat request");
+        assert_eq!(
+            TrtllmServiceClient::build_sampling_config_from_chat(&unset).min_tokens,
+            None
+        );
     }
 
     /// A `response_format` set aside for the builder reads as absent: the tag
@@ -1001,78 +1039,6 @@ mod tests {
         assert_eq!(config.top_k, None);
     }
 
-    #[test]
-    fn test_responses_sampling_config_is_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let cfg = TrtllmServiceClient::build_sampling_config_from_responses(&request);
-
-        assert_eq!(cfg.top_k, Some(40));
-        assert_eq!(cfg.min_p, Some(0.05));
-        assert_eq!(cfg.repetition_penalty, Some(1.2));
-        assert_eq!(cfg.frequency_penalty, Some(0.3));
-        assert_eq!(cfg.presence_penalty, Some(-0.4));
-
-        // Default top_k (-1) maps to None, letting TRT-LLM use its own default.
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_cfg = TrtllmServiceClient::build_sampling_config_from_responses(&disabled);
-        assert_eq!(disabled_cfg.top_k, None);
-        // Default min_p (0.0) maps to None for the same reason.
-        assert_eq!(disabled_cfg.min_p, None);
-    }
-
-    #[tokio::test]
-    async fn a_responses_request_s_stop_sequences_reach_the_engine_request() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // A client over a lazy channel nothing listens on (made under the
-        // runtime a channel needs): the builders dial nothing.
-        let client = TrtllmServiceClient {
-            client: proto::trtllm_service_client::TrtllmServiceClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
-            ),
-            trace_injector: std::sync::Arc::new(crate::NoopTraceInjector),
-        };
-        let build = |request: &ResponsesRequest| {
-            client
-                .build_generate_request_from_responses(
-                    "r".to_string(),
-                    request,
-                    String::new(),
-                    vec![1],
-                    None,
-                )
-                .expect("build request")
-        };
-
-        // The string form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::String(
-                "STOP".to_string(),
-            )),
-            ..Default::default()
-        };
-        assert_eq!(build(&request).stop, vec!["STOP"]);
-
-        // A request without `stop` leaves the list empty.
-        assert!(build(&ResponsesRequest::default()).stop.is_empty());
-    }
-
     #[tokio::test]
     async fn connect_fails_on_a_malformed_or_refused_endpoint() {
         let malformed = TrtllmServiceClient::connect("not an endpoint").await;
@@ -1145,6 +1111,10 @@ mod tests {
                 ConstraintKind::Ebnf,
                 proto::guided_decoding_params::GuideType::EbnfGrammar,
             ),
+            (
+                ConstraintKind::StructuralTag,
+                proto::guided_decoding_params::GuideType::StructuralTag,
+            ),
         ] {
             assert_eq!(
                 TrtllmServiceClient::guide_of(Some((kind, "v".to_string()))),
@@ -1155,5 +1125,17 @@ mod tests {
             );
         }
         assert_eq!(TrtllmServiceClient::guide_of(None), None);
+    }
+
+    #[test]
+    fn status_healthy_matches_ok_exactly() {
+        assert!(status_healthy("ok"));
+        assert!(status_healthy("OK"));
+        assert!(status_healthy("  OK  "));
+
+        assert!(!status_healthy("not ok"));
+        assert!(!status_healthy("checking"));
+        assert!(!status_healthy("degraded"));
+        assert!(!status_healthy(""));
     }
 }

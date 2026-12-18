@@ -4,26 +4,26 @@
 //! Request building is the last reader of the parsed request; the spec it
 //! hands on (the Messages spec is begun by preparation, which renders its
 //! tools, and completed by request building) is the only request-derived
-//! input available to response processing and streaming tasks. The Harmony
-//! variant is the one deliberate exception: its tool loop re-reads the
-//! request across iterations, so its spec explicitly owns a handle to it.
+//! input available to response processing and streaming tasks.
 
 use std::sync::Arc;
 
 use llm_multimodal::registry::transcription::TranscriptionFamily;
 use openai_protocol::{
     chat::ChatCompletionRequest,
-    common::{StreamOptions, StringOrArray, Tool, ToolChoice},
+    common::{ResponseFormat, StreamOptions, StringOrArray, Tool, ToolChoice},
     completion::CompletionRequest,
     generate::GenerateRequest,
     messages::{self, CreateMessageRequest},
     profile::ProviderProfile,
-    responses::ResponsesRequest,
 };
 
 use crate::routers::grpc::{
-    regular::{stages::decisions::scoring::DecisionScoring, symphony::Assignment},
-    utils::Names,
+    regular::{
+        stages::decisions::scoring::DecisionScoring,
+        symphony::{Assignment, StopRest},
+    },
+    wire::Wire,
 };
 
 /// Response-phase contract for one request, handed on by request building.
@@ -33,12 +33,22 @@ pub(crate) enum ResponseSpec {
     Generate(GenerateResponseSpec),
     Completion(CompletionResponseSpec),
     Messages(Box<MessagesResponseSpec>),
-    /// Embedding/classify response processing needs only dispatch metadata.
-    Embedding,
+    /// Embedding response processing: the encoding the request asked for;
+    /// the rest is dispatch metadata.
+    Embedding(EmbeddingResponseSpec),
+    /// Classify response processing needs only dispatch metadata.
     Classify,
     Decisions(DecisionsResponseSpec),
-    Harmony(HarmonyResponseSpec),
     Transcription(TranscriptionResponseSpec),
+}
+
+/// Response-phase contract for an embeddings request: whether the answer's
+/// vectors leave as the base64 of their little-endian f32 bytes
+/// (`encoding_format: "base64"`) or as float arrays, as read by request
+/// building where the request is at hand.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EmbeddingResponseSpec {
+    pub base64: bool,
 }
 
 #[derive(Clone)]
@@ -74,15 +84,13 @@ pub(crate) struct TranscriptionResponseSpec {
 
 #[derive(Clone)]
 pub(crate) struct ChatResponseSpec {
-    /// Provider dialect of the model the client asked for, as request
-    /// validation selects it; picks provider-specific response behaviour.
-    pub provider: ProviderProfile,
-    pub separate_reasoning: bool,
+    /// The wire the answer leaves in, selected by the profile of the model
+    /// the client asked for ([`Wire::of`]): the stream's shape follows it.
+    pub wire: Wire,
     pub tool_choice: Option<ToolChoice>,
     /// The tools the response is read against, shared with the readers that
     /// type its calls (one per choice) rather than copied into each.
     pub tools: Option<Arc<[Tool]>>,
-    pub history_tool_calls_count: usize,
     pub stream_options: Option<StreamOptions>,
     /// `parallel_tool_calls: false`: only the first tool call is returned.
     pub first_tool_call_only: bool,
@@ -93,66 +101,97 @@ pub(crate) struct ChatResponseSpec {
     pub top_logprobs: Option<u32>,
     pub stop: Option<StringOrArray>,
     pub stop_token_ids: Option<Vec<u32>>,
+    pub min_tokens: u32,
     pub no_stop_trim: bool,
     pub ignore_eos: bool,
     /// Fallback when preparation derived no override.
     pub skip_special_tokens: bool,
+    /// The rendered prompt a stream's first opening chunk carries, for a
+    /// request that asked for it (`return_prompt_text`): moved in by response
+    /// processing from `ResponseState::prompt_text` for the attempt that
+    /// answers, so no attempt's clone of the spec copies the text.
+    pub prompt_text: Option<String>,
     /// Rendered prompt tokens the provider does not bill; set by request building.
     pub unbilled_prompt_tokens: u32,
-    /// Whether the prompt ends inside the model's thinking block, decided by
-    /// request building from the rendered prompt.
-    pub reasoning_in_prefill: bool,
-    /// Set by request building when Symphony reads the response (`regular::symphony`):
+    /// The image tokens the gateway's multimodal expansion wrote into the
+    /// prompt, summed over the request's images, reported as
+    /// `prompt_tokens_details.image_tokens`; set by request building from the
+    /// multimodal intermediate. `None` for a request without an image the
+    /// gateway processed (no media, or media a worker processes itself).
+    pub image_tokens: Option<u32>,
+    /// Set by request building for the response (`regular::symphony`):
     /// the table, and the part of the rendered prompt the engine replays.
-    pub symphony: Option<Assignment>,
-    /// The parser names the request's preparation resolved once from the model's
-    /// cards (`ProcessingState::parser_names`), handed on by request building for
-    /// the response's two readers (the reasoning parser's and the tool-call
-    /// parser's names); `None` when no resolution was made (a spec built from the
-    /// request alone), and the readers resolve them as before.
-    pub parser_names: Option<Names>,
+    pub symphony: Assignment,
+    /// Thought boundaries shared by all choices, each with its own stop decoder.
+    pub stop_rest: Option<Arc<StopRest>>,
+    /// Stop token IDs the table sends the engine beyond the request's own
+    /// (`helpers::table_stop_ids`); the decoder does not stop on them.
+    pub engine_stop_ids: Vec<u32>,
 }
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
 /// request declares tools (an empty list included), a message declares one,
-/// or the model's provider reads tool calls without any
-/// ([`ProviderProfile::parses_tool_calls_without_tools`]). A `tool_choice`
+/// the model's provider reads tool calls without any
+/// ([`ProviderProfile::parses_tool_calls_without_tools`]), or the table that
+/// reads the response does (`table_reads`). A `tool_choice`
 /// of `none` is the drivers' to check. [`ChatResponseSpec::tools`] is `Some`
 /// exactly then, and Symphony keeps a table's calls exactly then
 /// (`regular::symphony::assign_for`), so a call the conversation established
-/// without a tool inventory comes back as a call under either parser. `provider`
-/// is the model's profile as the request's preparation derived it once.
+/// without a tool inventory comes back as a call when Symphony reads the output. `provider`
+/// is the model's profile as the request's preparation derived it once;
+/// `table_reads` is the word of the table that reads the response
+/// (`Format::reads_calls_without_tools` of the Symphony crate).
 pub(crate) fn scans_for_tool_calls_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
+    table_reads: bool,
 ) -> bool {
-    request.declares_tools() || provider.parses_tool_calls_without_tools()
+    request.declares_tools_for(provider)
+        || provider.parses_tool_calls_without_tools()
+        || table_reads
 }
 
 impl From<&ChatCompletionRequest> for ChatResponseSpec {
     fn from(request: &ChatCompletionRequest) -> Self {
-        Self::for_request(request, ProviderProfile::for_model(&request.model))
+        Self::for_request(
+            request,
+            ProviderProfile::for_model(&request.model),
+            Assignment::plain(),
+        )
     }
 }
 
 impl ChatResponseSpec {
-    /// The spec of `request` under `provider`, its model's profile as the
-    /// request's preparation derived it once; `From` derives the profile for
-    /// a request that carries none.
-    pub(crate) fn for_request(request: &ChatCompletionRequest, provider: ProviderProfile) -> Self {
+    /// A `json_object` or `json_schema`
+    /// response format holds the answer to JSON; a structural tag is free text
+    /// around its tags.
+    pub(crate) fn json_mode_of(request: &ChatCompletionRequest) -> bool {
+        matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+        )
+    }
+
+    /// Build the response contract from the request and its resolved output format.
+    pub(crate) fn for_request(
+        request: &ChatCompletionRequest,
+        provider: ProviderProfile,
+        assignment: Assignment,
+    ) -> Self {
+        let table_reads = assignment.format.reads_calls_without_tools();
         Self {
-            provider,
-            separate_reasoning: request.separate_reasoning,
+            wire: Wire::of(provider),
             tool_choice: request.tool_choice.clone(),
             // Every tool the model may call, dynamic tools declared on messages
             // included: the request's own list shared, not copied (a new list
             // only when a message declares a tool). `None` when the response is
             // not scanned for tool calls: the request declares no tools anywhere
             // (`ChatCompletionRequest::declares_tools`, the one answer every
-            // gate reads) and the provider does not parse tool calls without
-            // them (`scans_for_tool_calls_for`).
-            tools: scans_for_tool_calls_for(request, provider).then(|| request.shared_tool_list()),
-            history_tool_calls_count: request.history_tool_calls_count(),
+            // gate reads) and neither the provider nor the table that reads
+            // the response parses tool calls without them
+            // (`scans_for_tool_calls_for`).
+            tools: scans_for_tool_calls_for(request, provider, table_reads)
+                .then(|| request.shared_tool_list_for(provider)),
             stream_options: request.stream_options.clone(),
             first_tool_call_only: request.disables_parallel_tool_calls(),
             expected_choices: request.choices(),
@@ -160,13 +199,16 @@ impl ChatResponseSpec {
             top_logprobs: request.top_logprobs,
             stop: request.stop.clone(),
             stop_token_ids: request.stop_token_ids.clone(),
+            min_tokens: request.min_tokens.unwrap_or_default(),
             no_stop_trim: request.no_stop_trim,
             ignore_eos: request.ignore_eos,
             skip_special_tokens: request.skip_special_tokens,
+            prompt_text: None,
             unbilled_prompt_tokens: 0,
-            reasoning_in_prefill: false,
-            symphony: None,
-            parser_names: None,
+            image_tokens: None,
+            symphony: assignment,
+            stop_rest: None,
+            engine_stop_ids: Vec::new(),
         }
     }
 }
@@ -198,9 +240,6 @@ pub(crate) struct MessagesResponseSpec {
     /// The thinking blocks carry their text: a `thinking.display` other than
     /// `omitted`, or none (see `ThinkingDisplay::returns_text`).
     pub thinking_text_returned: bool,
-    /// Whether the prompt ends inside the model's thinking block, decided by
-    /// request building from the rendered prompt.
-    pub reasoning_in_prefill: bool,
     /// The rendered prompt's whole token count, set by request building:
     /// what the stream's `message_start` reports as `input_tokens` before
     /// the engine has said anything. The final `message_delta` carries the
@@ -208,45 +247,119 @@ pub(crate) struct MessagesResponseSpec {
     /// outside the cache and `cache_read_input_tokens`, which this count
     /// includes.
     pub prompt_tokens: u32,
-    pub tool_choice: Option<messages::ToolChoice>,
+    /// The request's `max_tokens`: the budget an engine `length` finish is
+    /// read against (see [`Self::length_stop_reason`]).
+    pub max_tokens: u32,
+    /// The context window the selected worker advertises for the model, set
+    /// by request building and again when a retry selects another worker;
+    /// `None` when the worker advertises none.
+    pub context_window: Option<u32>,
     pub has_tools: bool,
-    pub history_tool_calls_count: usize,
     /// The custom tools as chat tools, converted once: the template renders
     /// them (narrowed by `tool_choice`), the constraints and the parsers
     /// read them; shared with the reader that types the calls.
     pub chat_tools: Arc<[Tool]>,
     /// The stop sequences as the decoders match them.
     pub stop_sequences: Option<StringOrArray>,
-    /// Symphony's assignment when a table reads the message (see `regular::symphony`).
-    pub symphony: Option<Assignment>,
+    /// Symphony's assignment for this message (see `regular::symphony`).
+    pub symphony: Assignment,
+    /// Thought boundaries for the message's stop decoder.
+    pub stop_rest: Option<Arc<StopRest>>,
     /// `disable_parallel_tool_use: true`: only the first tool call is
     /// returned.
     pub first_tool_call_only: bool,
-    /// The parser names the request's preparation resolved once from the model's
-    /// cards (`ProcessingState::parser_names`), handed on by request building for
-    /// the response's two readers (the reasoning parser's and the tool-call
-    /// parser's names); `None` when no resolution was made (a spec built from the
-    /// request alone), and the readers resolve them as before.
-    pub parser_names: Option<Names>,
+}
+
+/// A Messages request's tools as the pipeline carries them: whether the
+/// request declared a `tools` field, and its custom tools as chat tools,
+/// converted once. The route takes them out of the request it still owns
+/// before the request is shared, so the schemas move instead of being copied
+/// per request; a reader with only a borrowed request converts by reference.
+#[derive(Clone)]
+pub(crate) struct MessagesTools {
+    pub declared: bool,
+    pub chat_tools: Arc<[Tool]>,
+}
+
+impl MessagesTools {
+    /// The tools taken out of `request`: its `tools` field reads `None` from
+    /// here on, and `declared` remembers that it was set.
+    pub(crate) fn take_from(request: &mut CreateMessageRequest) -> Self {
+        let tools = request.tools.take();
+        Self {
+            declared: tools.is_some(),
+            chat_tools: tools
+                .map(messages::into_chat_tools)
+                .unwrap_or_default()
+                .into(),
+        }
+    }
+}
+
+impl From<&CreateMessageRequest> for MessagesTools {
+    /// The tools of a request its caller keeps, converted by reference.
+    fn from(request: &CreateMessageRequest) -> Self {
+        Self {
+            declared: request.tools.is_some(),
+            chat_tools: request.chat_tools().into(),
+        }
+    }
 }
 
 impl From<&CreateMessageRequest> for MessagesResponseSpec {
     fn from(request: &CreateMessageRequest) -> Self {
+        Self::with_tools(request, None)
+    }
+}
+
+impl MessagesResponseSpec {
+    /// The spec of `request`, its tools handed in by the route that owned the
+    /// request (`tools`) or, when `None`, converted from the request by
+    /// reference.
+    pub(crate) fn with_tools(request: &CreateMessageRequest, tools: Option<MessagesTools>) -> Self {
+        let tools = tools.unwrap_or_else(|| MessagesTools::from(request));
         Self {
             thinking_requested: request.thinking_toggle().unwrap_or(false),
             thinking_text_returned: request
                 .thinking_display()
                 .is_none_or(messages::ThinkingDisplay::returns_text),
-            reasoning_in_prefill: false,
             prompt_tokens: 0,
-            tool_choice: request.tool_choice.clone(),
-            has_tools: request.tools.is_some(),
-            history_tool_calls_count: request.history_tool_calls_count(),
-            chat_tools: request.chat_tools().into(),
+            max_tokens: request.max_tokens,
+            context_window: None,
+            has_tools: tools.declared,
+            chat_tools: tools.chat_tools,
             stop_sequences: request.stop_sequences.clone().map(StringOrArray::Array),
-            symphony: None,
+            symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: request.disables_parallel_tool_use(),
-            parser_names: None,
+        }
+    }
+}
+
+impl MessagesResponseSpec {
+    /// The stop reason of an engine `length` finish, which the engines report
+    /// alike for the request's budget and for the model's window:
+    /// `max_tokens` when the generation used the whole budget, else
+    /// `model_context_window_exceeded`. A generation that stopped short of
+    /// the budget ran out of window (an engine that clamps the budget to the
+    /// window finishes this way); so did one whose prompt and output together
+    /// reached the worker's advertised window. `prompt_tokens` is the
+    /// engine's count of the prompt it held, as the finish reports it: media
+    /// expanded on the worker makes it larger than the rendered count this
+    /// spec carries.
+    pub fn length_stop_reason(
+        &self,
+        prompt_tokens: u32,
+        output_tokens: u32,
+    ) -> messages::StopReason {
+        let short_of_budget = output_tokens < self.max_tokens;
+        let window_filled = self
+            .context_window
+            .is_some_and(|window| prompt_tokens.saturating_add(output_tokens) >= window);
+        if short_of_budget || window_filled {
+            messages::StopReason::ModelContextWindowExceeded
+        } else {
+            messages::StopReason::MaxTokens
         }
     }
 }
@@ -295,159 +408,6 @@ impl CompletionResponseSpec {
     }
 }
 
-/// Harmony's spec owns the request: the tool loop and channel parsers
-/// legitimately re-read it after dispatch. Post-build code reaches the
-/// request only through this explicit handle.
-#[derive(Clone)]
-pub(crate) enum HarmonyResponseSpec {
-    Chat(Arc<ChatCompletionRequest>),
-    Responses(Arc<ResponsesRequest>),
-}
-
 #[cfg(test)]
-mod tests {
-    use serde_json::{json, Value};
-
-    use super::*;
-    use crate::routers::grpc::testing::tool;
-
-    fn chat_request(value: Value) -> ChatCompletionRequest {
-        serde_json::from_value(value).expect("request deserializes")
-    }
-
-    fn tool_names(spec: &ChatResponseSpec) -> Vec<String> {
-        spec.tools
-            .iter()
-            .flat_map(|tools| tools.iter())
-            .map(|tool| tool.function.name.clone())
-            .collect()
-    }
-
-    #[test]
-    fn chat_spec_tools_include_dynamic_tools() {
-        let request = chat_request(json!({
-            "model": "kimi-k3",
-            "messages": [
-                {"role": "system", "content": "", "tools": [tool("get_weather")]},
-                {"role": "user", "content": "what is the weather in beijing?"}
-            ],
-            "tool_choice": "required"
-        }));
-
-        let spec = ChatResponseSpec::from(&request);
-
-        assert_eq!(tool_names(&spec), ["get_weather"]);
-    }
-
-    /// The point of sharing: with request tools and no message-declared tool,
-    /// the spec holds the request's own list, not a copy of it.
-    #[test]
-    fn chat_spec_shares_the_request_s_tool_list() {
-        let request = chat_request(json!({
-            "model": "kimi-k3",
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool("get_weather")]
-        }));
-
-        let spec = ChatResponseSpec::from(&request);
-
-        assert!(Arc::ptr_eq(
-            request.tools.as_ref().expect("the request's tools"),
-            spec.tools.as_ref().expect("the spec's tools")
-        ));
-    }
-
-    #[test]
-    fn chat_spec_tools_keep_request_tools_first() {
-        let request = chat_request(json!({
-            "model": "kimi-k3",
-            "messages": [
-                {"role": "system", "content": "", "tools": [tool("dynamic_a")]},
-                {"role": "user", "content": "hi"},
-                {"role": "developer", "content": "", "tools": [tool("dynamic_b")]}
-            ],
-            "tools": [tool("global")]
-        }));
-
-        let spec = ChatResponseSpec::from(&request);
-
-        assert_eq!(tool_names(&spec), ["global", "dynamic_a", "dynamic_b"]);
-    }
-
-    #[test]
-    fn chat_spec_tools_follow_an_empty_request_list_beside_a_message_declaration() {
-        // The empty request-level list is a declaration (the normalizer answers
-        // it with `tool_choice: none`, which switches the calls off); the
-        // message's tool is the set.
-        let request = chat_request(json!({
-            "model": "kimi-k3",
-            "messages": [
-                {"role": "system", "content": "", "tools": [tool("get_weather")]},
-                {"role": "user", "content": "hi"}
-            ],
-            "tools": []
-        }));
-
-        assert_eq!(
-            tool_names(&ChatResponseSpec::from(&request)),
-            ["get_weather"]
-        );
-    }
-
-    #[test]
-    fn chat_spec_tools_none_for_a_message_declaration_the_profile_does_not_read() {
-        let request = chat_request(json!({
-            "model": "self-hosted-model",
-            "messages": [
-                {"role": "system", "content": "", "tools": [tool("get_weather")]},
-                {"role": "user", "content": "hi"}
-            ]
-        }));
-
-        assert!(ChatResponseSpec::from(&request).tools.is_none());
-    }
-
-    #[test]
-    fn chat_spec_tools_none_without_any_declaration() {
-        let request = chat_request(json!({
-            "model": "kimi-k3",
-            "messages": [{"role": "user", "content": "hi"}]
-        }));
-
-        assert!(ChatResponseSpec::from(&request).tools.is_none());
-    }
-
-    #[test]
-    fn chat_spec_provider_follows_the_requested_model() {
-        let minimax = chat_request(json!({
-            "model": "MiniMax-M3",
-            "messages": [{"role": "user", "content": "hi"}]
-        }));
-        let openai = chat_request(json!({
-            "model": "gpt-4o",
-            "messages": [{"role": "user", "content": "hi"}]
-        }));
-
-        assert_eq!(
-            ChatResponseSpec::from(&minimax).provider,
-            ProviderProfile::Minimax
-        );
-        assert_eq!(
-            ChatResponseSpec::from(&openai).provider,
-            ProviderProfile::OpenAi
-        );
-    }
-
-    #[test]
-    fn chat_spec_scans_minimax_responses_for_tool_calls_without_tools() {
-        let request = chat_request(json!({
-            "model": "MiniMax-M3",
-            "messages": [{"role": "user", "content": "try again"}]
-        }));
-
-        assert_eq!(
-            ChatResponseSpec::from(&request).tools.as_deref(),
-            Some(&[][..])
-        );
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/spec/tests.rs"]
+mod tests;

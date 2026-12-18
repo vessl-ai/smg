@@ -20,7 +20,6 @@ from .constants import (
     DEFAULT_HOST,
     DEFAULT_ROUTER_TIMEOUT,
     ENV_SHOW_ROUTER_LOGS,
-    get_parser,
     get_zmq_engine_count,
     host_port,
     trtllm_runs_engines_own_servicer,
@@ -232,15 +231,26 @@ class Gateway:
             self.prefill_workers = list(prefills)
             self.decode_workers = list(decodes)
             mode_args = build_epd_mode_args(encodes, prefills, decodes, encode_policy)
+            # A disaggregated gateway autoloads each worker's tokenizer after
+            # the worker reports healthy and holds `/readiness` until every one
+            # is registered. The worker count puts this launch on the
+            # readiness-aware wait of the regular branch, so a class's first
+            # request does not race that load (a 503 `tokenizer_not_ready`).
+            # A launch that names no worker (a fleet registered through the
+            # API afterwards) keeps the health wait: readiness needs each role.
+            fleet = [*encodes, *prefills, *decodes]
             self._launch(
                 mode_args=mode_args,
                 timeout=timeout,
                 show_output=show_output,
                 extra_args=extra_args,
+                num_workers=len(fleet) or None,
                 log_msg=(
                     f"EPD gateway ({len(encodes)} encode, "
                     f"{len(prefills)} prefill, {len(decodes)} decode)"
                 ),
+                worker_urls=self._fleet_urls(mode_args),
+                workers=fleet,
             )
         elif is_pd_mode:
             self.pd_mode = True
@@ -259,12 +269,18 @@ class Gateway:
             for dc in decodes:
                 mode_args += ["--decode", dc.worker_url]
 
+            # The readiness-aware wait, as for the EPD gateway above; an empty
+            # launch keeps the health wait the same way.
+            fleet = [*prefills, *decodes]
             self._launch(
                 mode_args=mode_args,
                 timeout=timeout,
                 show_output=show_output,
                 extra_args=extra_args,
+                num_workers=len(fleet) or None,
                 log_msg=f"PD gateway ({len(prefills)} prefill, {len(decodes)} decode)",
+                worker_urls=self._fleet_urls(mode_args),
+                workers=fleet,
             )
         elif is_cloud_mode:
             assert cloud_backend is not None
@@ -298,7 +314,7 @@ class Gateway:
             # worker launched (see get_zmq_engine_count).
             engine_count = get_zmq_engine_count()
             if engine_count > 1:
-                mode_args += ["--zmq-engine-count", str(engine_count)]
+                mode_args += ["--engine-count", str(engine_count)]
             self._launch(
                 mode_args=mode_args,
                 timeout=timeout,
@@ -401,6 +417,17 @@ class Gateway:
         if not tail:
             return f"its output file {self.log_path} is empty"
         return f"last {len(tail)} lines of {self.log_path}:\n" + "\n".join(tail)
+
+    @staticmethod
+    def _fleet_urls(mode_args: list[str]) -> list[str]:
+        """The worker URLs a disaggregated launch names: the token after each
+        ``--encode``, ``--prefill`` and ``--decode`` flag, which the readiness
+        wait takes as its registration gate."""
+        return [
+            mode_args[i + 1]
+            for i, arg in enumerate(mode_args[:-1])
+            if arg in ("--encode", "--prefill", "--decode")
+        ]
 
     def _launch(
         self,
@@ -528,10 +555,6 @@ class Gateway:
         ]
         if self.log_dir:
             cmd.extend(["--log-dir", self.log_dir])
-        # The lane's parser (E2E_PARSER); unset, the gateway keeps its default.
-        parser = get_parser()
-        if parser:
-            cmd.extend(["--parser", parser])
         return cmd
 
     def _build_cloud_args(self, cloud_backend: str, history_backend: str) -> list[str]:
@@ -591,6 +614,34 @@ class Gateway:
             resp = httpx.get(f"{self.base_url}/health", timeout=timeout)
             return resp.status_code == 200
         except (httpx.RequestError, httpx.TimeoutException):
+            return False
+
+    def flush_cache(self, timeout: float = 30.0) -> bool:
+        """Best-effort KV cache flush across workers connected to this gateway.
+
+        Issues ``POST /flush_cache`` and returns ``True`` when the gateway
+        confirms HTTP 200. Engines or gateway modes that do not support cache
+        flushing (or transient transport errors) log and return ``False``
+        without raising.
+        """
+        try:
+            resp = httpx.post(f"{self.base_url}/flush_cache", timeout=timeout)
+            if resp.status_code == 200:
+                logger.info("Flushed worker KV cache via gateway %s", self.base_url)
+                return True
+            logger.warning(
+                "Gateway %s /flush_cache returned %d (%s); skipping cache flush",
+                self.base_url,
+                resp.status_code,
+                resp.text[:200],
+            )
+            return False
+        except (httpx.RequestError, httpx.TimeoutException) as exc:
+            logger.warning(
+                "Gateway %s /flush_cache failed (%s); skipping cache flush",
+                self.base_url,
+                exc,
+            )
             return False
 
     def _worker_from_api_response(self, w: dict) -> WorkerInfo:

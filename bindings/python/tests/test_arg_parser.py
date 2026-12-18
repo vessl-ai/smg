@@ -6,6 +6,7 @@ without starting actual router instances.
 """
 
 import argparse
+import logging
 import re
 import sys
 from types import SimpleNamespace
@@ -23,6 +24,49 @@ from smg.smg_rs import (
 
 class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_role_engine_counts_and_hidden_legacy_flags(self, use_prefix):
+        prefix = "--router-" if use_prefix else "--"
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        args = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    f"{prefix}engine-count",
+                    "2",
+                    f"{prefix}prefill-engine-count",
+                    "4",
+                    f"{prefix}decode-engine-count",
+                    "16",
+                    f"{prefix}encode-engine-count",
+                    "1",
+                ]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (
+            args.engine_count,
+            args.prefill_engine_count,
+            args.decode_engine_count,
+            args.encode_engine_count,
+        ) == (
+            2,
+            4,
+            16,
+            1,
+        )
+        legacy = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [f"{prefix}zmq-engine-count", "4", f"{prefix}decode-zmq-engine-count", "16"]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (legacy.zmq_engine_count, legacy.decode_zmq_engine_count) == (4, 16)
+        assert legacy.engine_count is None and legacy.decode_engine_count is None
+        assert "zmq-engine-count" not in parser.format_help()
+        with pytest.raises(SystemExit):
+            parser.parse_args([f"{prefix}encode-engine-count", "0"])
 
     @pytest.mark.parametrize("role", ["prefill", "decode"])
     def test_pd_readiness_capacity_flags(self, role):
@@ -71,7 +115,7 @@ class TestRouterArgs:
         # Test basic defaults
         assert args.host == "0.0.0.0"
         assert args.port == 30000
-        assert args.policy == "cache_aware"
+        assert args.policy is None
         assert args.worker_urls == []
         assert args.pd_disaggregation is False
         assert args.prefill_urls == []
@@ -726,6 +770,41 @@ class TestParseRouterArgs:
             with pytest.raises(SystemExit):
                 parse_router_args([flag, raw])
 
+    def test_media_fetch_retry_flags(self):
+        """Media fetch retry flags default to None, validate bounds, and reach the binding."""
+        defaults = parse_router_args([])
+        assert defaults.mm_fetch_max_retries is None
+        assert defaults.mm_fetch_initial_backoff_ms is None
+        assert defaults.mm_fetch_max_backoff_ms is None
+
+        assert parse_router_args(["--mm-fetch-max-retries", "0"]).mm_fetch_max_retries == 0
+        args = parse_router_args(
+            [
+                "--mm-fetch-max-retries",
+                "3",
+                "--mm-fetch-initial-backoff-ms",
+                "100",
+                "--mm-fetch-max-backoff-ms",
+                "2000",
+            ]
+        )
+        assert args.mm_fetch_max_retries == 3
+        assert args.mm_fetch_initial_backoff_ms == 100
+        assert args.mm_fetch_max_backoff_ms == 2000
+        with patch("smg.router._Router") as native:
+            Router.from_args(args)
+        assert native.call_args.kwargs["mm_fetch_max_retries"] == 3
+        assert native.call_args.kwargs["mm_fetch_initial_backoff_ms"] == 100
+        assert native.call_args.kwargs["mm_fetch_max_backoff_ms"] == 2000
+
+        for raw in ("-1", "invalid", "1.5"):
+            with pytest.raises(SystemExit):
+                parse_router_args(["--mm-fetch-max-retries", raw])
+        for flag in ("--mm-fetch-initial-backoff-ms", "--mm-fetch-max-backoff-ms"):
+            for raw in ("0", "-1", "invalid", "1.5"):
+                with pytest.raises(SystemExit):
+                    parse_router_args([flag, raw])
+
     def test_rdma_listen_ip_takes_an_ip_address_only(self):
         """The RDMA listener address is parsed as the router validates it: a plain IPv4
         or IPv6 literal (padding dropped, blank is unset); a non-address, a hostname, a
@@ -956,6 +1035,9 @@ class TestParseRouterArgs:
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
 
+        enabled = parse_router_args(["--tenant-token-metrics-enabled"])
+        assert enabled.tenant_token_metrics_enabled is True
+
         defaults = parse_router_args([])
         assert defaults.trust_tenant_header is False
         assert defaults.tenant_header_name == "x-smg-tenant-id"
@@ -966,6 +1048,7 @@ class TestParseRouterArgs:
         assert defaults.priority_scheduler_tenant_metric_top_n == 32
         assert defaults.tenant_rate_limit_enabled is False
         assert defaults.tenant_rate_limit_config is None
+        assert defaults.tenant_token_metrics_enabled is False
 
     def test_tenant_api_key_without_separator_is_rejected(self):
         """A key without the ':' separator fails to parse, and the error does
@@ -986,6 +1069,7 @@ class TestParseRouterArgs:
                 "--router-tenant-rate-limit-enabled",
                 "--router-tenant-rate-limit-config",
                 "/etc/smg/rate-limit.yaml",
+                "--router-tenant-token-metrics-enabled",
             ]
         )
 
@@ -995,6 +1079,7 @@ class TestParseRouterArgs:
         assert router_args.tenant_api_keys == [("team-red", "secret-red")]
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
+        assert router_args.tenant_token_metrics_enabled is True
 
     def test_prefixed_disable_overload_protection_flag(self):
         """The --router-prefixed disable flag reaches the same field."""
@@ -1299,6 +1384,8 @@ class TestParseRouterArgs:
             "example.com/connector",
             "--kv-engine-id-annotation",
             "example.com/engine-id",
+            "--pairing-protocol-label",
+            "example.com/rollout",
         ]
         args_b = [
             "--service-discovery",
@@ -1313,6 +1400,8 @@ class TestParseRouterArgs:
             "example.com/connector",
             "--kv-engine-id-annotation",
             "example.com/engine-id",
+            "--pairing-protocol-label",
+            "example.com/rollout",
         ]
 
         for args in [args_a, args_b]:
@@ -1324,12 +1413,14 @@ class TestParseRouterArgs:
             assert router_args.service_discovery_namespace == "default"
             assert router_args.kv_connector_annotation == "example.com/connector"
             assert router_args.kv_engine_id_annotation == "example.com/engine-id"
+            assert router_args.pairing_protocol_label == "example.com/rollout"
 
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser)
         defaults = parser.parse_args([])
         assert defaults.kv_connector_annotation == RouterArgs.kv_connector_annotation
         assert defaults.kv_engine_id_annotation == RouterArgs.kv_engine_id_annotation
+        assert defaults.pairing_protocol_label == RouterArgs.pairing_protocol_label
 
     def test_repeated_list_flags_accumulate(self):
         """Repeated occurrences of list flags append, matching the Rust CLI."""
@@ -1375,6 +1466,12 @@ class TestParseRouterArgs:
                 "/ca/one.pem",
                 "--ca-cert-paths",
                 "/ca/two.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/one.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/two.pem",
+                "--tls-client-auth",
+                "optional",
                 "--mesh-peer-urls",
                 "peer1:39527",
                 "--mesh-peer-urls",
@@ -1410,6 +1507,8 @@ class TestParseRouterArgs:
         assert router_args.request_id_headers == ["x-request-id", "x-trace-id"]
         assert router_args.cors_allowed_origins == ["http://a", "http://b"]
         assert router_args.ca_cert_paths == ["/ca/one.pem", "/ca/two.pem"]
+        assert router_args.tls_client_ca_paths == ["/client-ca/one.pem", "/client-ca/two.pem"]
+        assert router_args.tls_client_auth == "optional"
         assert router_args.mesh_peer_urls == ["peer1:39527", "peer2:39527"]
         assert router_args.prometheus_duration_buckets == [0.1, 0.5]
         assert router_args.control_plane_api_keys == [
@@ -1447,9 +1546,29 @@ class TestParseRouterArgs:
         assert router_args.worker_urls == []
         assert router_args.cors_allowed_origins == []
         assert router_args.ca_cert_paths == []
+        assert router_args.tls_client_ca_paths == []
         assert router_args.mesh_peer_urls == []
         assert router_args.control_plane_api_keys == []
         assert router_args.jwt_role_mapping == {}
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--tls-client-ca-paths"],
+            [
+                "--tls-cert-path",
+                "server.crt",
+                "--tls-key-path",
+                "server.key",
+                "--tls-client-ca-paths",
+            ],
+            ["--tls-client-ca-paths", "--port", "8080"],
+        ],
+    )
+    def test_tls_client_ca_paths_rejects_empty_flag(self, argv):
+        """Bare --tls-client-ca-paths must fail parsing rather than disabling mTLS."""
+        with pytest.raises(SystemExit):
+            parse_router_args(argv)
 
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""
@@ -1974,6 +2093,21 @@ class TestAdminMaxConnections:
         with pytest.raises(SystemExit):
             parse_router_args(["--admin-max-connections", "-1"])
 
+    def test_the_help_names_the_port_and_the_probe_listener(self):
+        """The bound needs --admin-port and a probe on the admin port falls
+        under it: the help says both and sends probes to --health-check-port,
+        which no bound covers."""
+        # Wide enough that the formatter breaks no flag at its hyphens.
+        parser = argparse.ArgumentParser(
+            formatter_class=lambda prog: argparse.HelpFormatter(prog, width=10_000)
+        )
+        RouterArgs.add_cli_args(parser)
+        help_text = " ".join(parser.format_help().split())
+
+        assert "Needs --admin-port. Probes on the admin port fall under the bound" in help_text
+        assert "--health-check-port, which no bound covers" in help_text
+        assert "--admin-port, which it does not cover" not in help_text
+
 
 class TestPrometheusHostDefault:
     """--prometheus-host is unset by default: the router derives the metrics
@@ -2033,52 +2167,46 @@ class TestControlPlaneApiKeyEntryErrors:
         assert "'bad'" not in text
 
 
-class TestParserFlag:
-    """--parser picks the gateway's chat parser: symphony by default, or legacy."""
-
-    def test_defaults_to_symphony_and_takes_legacy(self):
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser)
-        assert RouterArgs().parser == "symphony"
-        assert RouterArgs.from_cli_args(parser.parse_args([])).parser == "symphony"
-        chosen = RouterArgs.from_cli_args(parser.parse_args(["--parser", "legacy"]))
-        assert chosen.parser == "legacy"
-        chosen = RouterArgs.from_cli_args(parser.parse_args(["--parser", "symphony"]))
-        assert chosen.parser == "symphony"
-
-    def test_refuses_an_unknown_parser(self):
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser)
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--parser", "fast"])
-
-
 class TestParserNames:
-    """--tool-call-parser and --reasoning-parser take the legacy parsers' names, Symphony's tables'
-    names, and a name a table answers to that no legacy parser has, which a launcher passes for a
-    model family whose table has no older parser."""
+    """The CLI accepts the Symphony registry's public names."""
 
-    def test_a_tables_name_without_a_legacy_parser_is_a_choice_of_both_flags(self):
-        for choices in (get_available_tool_call_parsers(), get_available_reasoning_parsers()):
-            assert choices == sorted(set(choices))
-            assert "muse" in choices
-            assert "muse_spark" in choices
-            assert "hf" in choices
-        # A legacy parser's name stays a choice of its own flag only.
-        assert "qwen_xml" in get_available_tool_call_parsers()
-        assert "qwen_xml" not in get_available_reasoning_parsers()
+    def test_parser_flags_accept_registered_formats_and_the_tokenizer_template(self):
+        choices = get_available_tool_call_parsers()
+        assert choices == get_available_reasoning_parsers() == sorted(set(choices))
+        assert {"sarashina", "muse_spark", "qwen3_tagged", "hf"} <= set(choices)
+        assert {"muse", "qwen_xml", "base", "deepseek_r1", "pythonic", "passthrough"}.isdisjoint(
+            choices
+        )
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser)
         args = RouterArgs.from_cli_args(
             parser.parse_args(
-                ["--parser", "symphony", "--reasoning-parser", "muse", "--tool-call-parser", "muse"]
+                ["--reasoning-parser", "muse_spark", "--tool-call-parser", "sarashina"]
             )
         )
-        assert (args.parser, args.tool_call_parser, args.reasoning_parser) == (
-            "symphony",
-            "muse",
-            "muse",
-        )
+        assert (args.tool_call_parser, args.reasoning_parser) == ("sarashina", "muse_spark")
+        for flags in (
+            ["--tool-call-parser", "qwen_xml"],
+            ["--reasoning-parser", "base"],
+            ["--parser", "legacy"],
+        ):
+            with pytest.raises(SystemExit):
+                parser.parse_args(flags)
+
+    def test_combined_launcher_inherits_only_backend_names_registered_by_symphony(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--tool-call-parser")
+        parser.add_argument("--reasoning-parser")
+        RouterArgs.add_cli_args(parser, use_router_prefix=True)
+
+        def parse(*flags):
+            return RouterArgs.from_cli_args(parser.parse_args(flags), use_router_prefix=True)
+
+        backend = ["--tool-call-parser", "qwen3_xml", "--reasoning-parser", "qwen3"]
+        settings = parse(*backend)
+        assert (settings.tool_call_parser, settings.reasoning_parser) == (None, "qwen3")
+        settings = parse(*backend, "--router-tool-call-parser", "qwen3_tagged")
+        assert (settings.tool_call_parser, settings.reasoning_parser) == ("qwen3_tagged", "qwen3")
 
 
 class TestDrainSettleSecs:
@@ -2329,9 +2457,9 @@ class TestSecretSources:
         assert args.redis_url == "redis://new.example:6379"
 
     def test_the_key_files_reach_the_arguments_as_paths(self, tmp_path, monkeypatch):
-        """A key read from a file leaves the file's path on the arguments beside
-        the value, by the flag or the environment: the target of the key
-        reload. A key given as a value leaves no path."""
+        """A key file named by the flag or the environment reaches the arguments
+        as its path alone: the binding reads it and the key reload watches it.
+        A key given as a value leaves no path."""
         api_key = tmp_path / "api-key"
         api_key.write_text("file-shared-key\n")
         tenants = tmp_path / "tenants"
@@ -2352,12 +2480,13 @@ class TestSecretSources:
         assert by_flag.api_key_file == str(api_key)
         assert by_flag.tenant_api_keys_file == str(tenants)
         assert by_flag.control_plane_api_keys_file == str(operators)
-        assert by_flag.api_key == "file-shared-key"
+        assert by_flag.api_key is None, "the binding reads the file"
+        assert by_flag.tenant_api_keys == [] and by_flag.control_plane_api_keys == []
 
         monkeypatch.setenv("SMG_API_KEY_FILE", str(api_key))
         by_env = parse_router_args([])
         assert by_env.api_key_file == str(api_key)
-        assert by_env.api_key == "file-shared-key"
+        assert by_env.api_key is None
         monkeypatch.delenv("SMG_API_KEY_FILE")
 
         by_value = parse_router_args(["--api-key", "flag-key", "--tenant-api-key", "red:flag-red"])
@@ -2365,34 +2494,55 @@ class TestSecretSources:
         assert by_value.tenant_api_keys_file is None
         assert by_value.control_plane_api_keys_file is None
 
-    def test_a_key_file_without_its_value_is_refused_by_the_binding(self, tmp_path):
-        """A direct RouterArgs naming a key file without the key read from it
-        would start the gateway without that key while the record named the
-        file: the binding refuses it by name. With the value beside the file,
-        as from_cli_args passes them, it is taken."""
+    def test_the_binding_reads_a_key_file_and_refuses_a_key_given_twice(self, tmp_path):
+        """A RouterArgs naming a key file alone is taken: the binding reads the
+        file as the CLI does. A key beside its file is refused as given twice,
+        by the two keywords; no refusal carries a key."""
         key_file = tmp_path / "api-key"
         key_file.write_text("file-shared-key\n")
+        tenants = tmp_path / "tenants"
+        tenants.write_text("red:file-red\n")
+        operators = tmp_path / "control-plane-keys"
+        operators.write_text("ops:Ops:admin:file-ops-key\n")
         worker_urls = ["http://localhost:8000"]
-        with pytest.raises(ValueError, match=r"^api_key_file names a key file without the key"):
-            Router.from_args(RouterArgs(worker_urls=worker_urls, api_key_file=str(key_file)))
-        with pytest.raises(ValueError, match=r"^tenant_api_keys_file names a key file"):
-            Router.from_args(
-                RouterArgs(worker_urls=worker_urls, tenant_api_keys_file=str(key_file))
-            )
         Router.from_args(
             RouterArgs(
-                worker_urls=worker_urls, api_key="file-shared-key", api_key_file=str(key_file)
+                worker_urls=worker_urls,
+                api_key_file=str(key_file),
+                tenant_api_keys_file=str(tenants),
+                control_plane_api_keys_file=str(operators),
             )
         )
+        with pytest.raises(ValueError, match=r"^api_key and api_key_file are both given"):
+            Router.from_args(
+                RouterArgs(worker_urls=worker_urls, api_key="k", api_key_file=str(key_file))
+            )
+        with pytest.raises(ValueError, match=r"^tenant_api_keys and tenant_api_keys_file"):
+            Router.from_args(
+                RouterArgs(
+                    worker_urls=worker_urls,
+                    tenant_api_keys=[("red", "k")],
+                    tenant_api_keys_file=str(tenants),
+                )
+            )
+        with pytest.raises(ValueError, match=r"^control_plane_auth.api_keys and") as excinfo:
+            Router.from_args(
+                RouterArgs(
+                    worker_urls=worker_urls,
+                    control_plane_api_keys=[("ops", "Ops", "k", "admin")],
+                    control_plane_api_keys_file=str(operators),
+                )
+            )
+        assert "file-ops-key" not in str(excinfo.value)
 
     def test_the_key_files_are_watched_only_when_asked(self):
         assert parse_router_args([]).secrets_auto_reload is False
         assert parse_router_args(["--secrets-auto-reload"]).secrets_auto_reload is True
 
     def test_secrets_are_read_from_files(self, tmp_path, monkeypatch):
-        """A secret file is read whole with its trailing newline dropped, a
-        tenant key file one entry per line with blank and comment lines
-        skipped; the file is named by its flag or its environment variable."""
+        """A store URL file is read whole with its trailing newline dropped; a
+        key file reaches the arguments as its path, for the binding to read.
+        Each file is named by its flag or its environment variable."""
         api_key = tmp_path / "api-key"
         api_key.write_text("file-shared-key\n")
         tenants = tmp_path / "tenants"
@@ -2422,12 +2572,10 @@ class TestSecretSources:
                 str(pg),
             ]
         )
-        assert by_flag.api_key == "file-shared-key"
-        assert by_flag.tenant_api_keys == [("red", "file-red"), ("blue", "file-blue")]
-        assert by_flag.control_plane_api_keys == [
-            ("ops", "Ops", "file-ops-key", "admin"),
-            ("ro", "Read", "file-ro-key", "user"),
-        ]
+        assert by_flag.api_key is None and by_flag.api_key_file == str(api_key)
+        assert by_flag.tenant_api_keys == [] and by_flag.tenant_api_keys_file == str(tenants)
+        assert by_flag.control_plane_api_keys == []
+        assert by_flag.control_plane_api_keys_file == str(operators)
         assert by_flag.postgres_db_url == "postgresql://u:file-pg@db.example:5432/smg"
 
         monkeypatch.setenv("SMG_API_KEY_FILE", str(api_key))
@@ -2435,9 +2583,9 @@ class TestSecretSources:
         monkeypatch.setenv("CONTROL_PLANE_API_KEYS_FILE", str(operators))
         monkeypatch.setenv("SMG_REDIS_URL_FILE", str(redis))
         by_env = parse_router_args(["--history-backend", "redis"])
-        assert by_env.api_key == "file-shared-key"
-        assert by_env.tenant_api_keys == [("red", "file-red"), ("blue", "file-blue")]
-        assert len(by_env.control_plane_api_keys) == 2
+        assert by_env.api_key is None and by_env.api_key_file == str(api_key)
+        assert by_env.tenant_api_keys == [] and by_env.tenant_api_keys_file == str(tenants)
+        assert by_env.control_plane_api_keys_file == str(operators)
         assert by_env.redis_url == "redis://:file-redis@cache.example:6379/1"
 
     @pytest.mark.parametrize(
@@ -2525,26 +2673,8 @@ class TestSecretSources:
         comments_only = tmp_path / "comments-only"
         comments_only.write_text("# nothing here\n\n")
 
+        # The store URL files are the launcher's: refused by the flag and the path.
         for argv, flag, reason in [
-            (["--api-key-file", str(missing)], "--api-key-file", "cannot be read"),
-            (["--api-key-file", str(empty)], "--api-key-file", "is empty"),
-            (["--api-key-file", str(two_lines)], "--api-key-file", "more than one line"),
-            (
-                ["--tenant-api-keys-file", str(comments_only)],
-                "--tenant-api-keys-file",
-                "holds no entry",
-            ),
-            (["--tenant-api-keys-file", str(missing)], "--tenant-api-keys-file", "cannot be read"),
-            (
-                ["--control-plane-api-keys-file", str(comments_only)],
-                "--control-plane-api-keys-file",
-                "holds no entry",
-            ),
-            (
-                ["--control-plane-api-keys-file", str(missing)],
-                "--control-plane-api-keys-file",
-                "cannot be read",
-            ),
             (
                 ["--history-backend", "postgres", "--postgres-db-url-file", str(two_lines)],
                 "--postgres-db-url-file",
@@ -2560,6 +2690,35 @@ class TestSecretSources:
                 parse_router_args(argv)
             text = str(excinfo.value)
             assert flag in text and str(tmp_path) in text and reason in text, text
+            assert "first-secret" not in text
+
+        # The key files are the binding's: refused by the file's setting and the path.
+        worker_urls = ["http://localhost:8000"]
+        for kwargs, setting, reason in [
+            ({"api_key_file": str(missing)}, "api-key-file", "cannot be read"),
+            ({"api_key_file": str(empty)}, "api-key-file", "is empty"),
+            ({"api_key_file": str(two_lines)}, "api-key-file", "more than one line"),
+            (
+                {"tenant_api_keys_file": str(comments_only)},
+                "tenant-api-keys-file",
+                "holds no entry",
+            ),
+            ({"tenant_api_keys_file": str(missing)}, "tenant-api-keys-file", "cannot be read"),
+            (
+                {"control_plane_api_keys_file": str(comments_only)},
+                "control-plane-api-keys-file",
+                "holds no entry",
+            ),
+            (
+                {"control_plane_api_keys_file": str(missing)},
+                "control-plane-api-keys-file",
+                "cannot be read",
+            ),
+        ]:
+            with pytest.raises(ValueError) as excinfo:
+                Router.from_args(RouterArgs(worker_urls=worker_urls, **kwargs))
+            text = str(excinfo.value)
+            assert setting in text and str(tmp_path) in text and reason in text, text
             assert "first-secret" not in text
 
     def test_tenant_entries_from_the_environment_are_checked_like_the_flags(self, monkeypatch):
@@ -2603,8 +2762,8 @@ class TestSecretSources:
 
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=True)
 
-        assert args.api_key == "file-shared-key"
-        assert args.tenant_api_keys == [("red", "file-red")]
+        assert args.api_key is None and args.api_key_file == str(api_key)
+        assert args.tenant_api_keys == [] and args.tenant_api_keys_file == str(tenants)
 
     def test_the_help_names_the_sources_and_shows_no_value(self, monkeypatch):
         """The launcher's --help prints every default, so a secret from the
@@ -2668,6 +2827,24 @@ class TestEngineMetrics:
         assert _rust_router_kwargs()["engine_metrics"] is False
 
 
+class TestDebugHeaders:
+    """--debug-headers is off by default, as on the Rust CLI, and reaches the Rust
+    router: a launcher-started router keeps the routed worker's address off its
+    responses unless asked."""
+
+    def test_off_by_default(self):
+        assert RouterArgs().debug_headers is False
+        assert parse_router_args([]).debug_headers is False
+
+    def test_flag_turns_it_on(self):
+        assert parse_router_args(["--debug-headers"]).debug_headers is True
+        assert _prefixed(["--router-debug-headers"]).debug_headers is True
+
+    def test_reaches_the_rust_router(self):
+        assert _rust_router_kwargs(debug_headers=True)["debug_headers"] is True
+        assert _rust_router_kwargs()["debug_headers"] is False
+
+
 class TestPdPairingMode:
     """--pd-pairing-mode takes the Rust CLI's choices with its default (lenient) and
     reaches the Rust router; a launcher-started router always paired leniently."""
@@ -2689,6 +2866,164 @@ class TestPdPairingMode:
         assert _rust_router_kwargs(pd_pairing_mode="strict")["pd_pairing_mode"] == "strict"
 
 
+class TestGrandCentral:
+    def test_the_switch_and_document_have_defaults(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central == "off"
+            assert args.policy_spec is None
+
+    @pytest.mark.parametrize("value", ["on", "off"])
+    def test_the_switch_parses_each_choice(self, value):
+        assert parse_router_args(["--grand-central", value]).grand_central == value
+        assert _prefixed(["--router-grand-central", value]).grand_central == value
+        # The option's name before the rename parses onto the same field.
+        assert parse_router_args(["--policy-controller", value]).grand_central == value
+        assert _prefixed(["--router-policy-controller", value]).grand_central == value
+
+    def test_an_unknown_switch_value_is_refused(self):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--grand-central", "other"])
+
+    def test_the_document_path_survives_parsing(self):
+        assert parse_router_args(["--policy-spec", "routing.yaml"]).policy_spec == "routing.yaml"
+        assert _prefixed(["--router-policy-spec", "routing.yaml"]).policy_spec == "routing.yaml"
+
+    def test_the_switch_and_document_reach_the_native_constructor(self):
+        keywords = _rust_router_kwargs(grand_central="on", policy_spec="routing.yaml")
+        assert keywords["grand_central"] == "on"
+        assert keywords["policy_spec"] == "routing.yaml"
+
+    def test_the_two_policy_spec_switches_are_off_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.print_policy_spec is False
+            assert args.check_policy_spec is False
+
+    def test_the_two_policy_spec_switches_parse(self):
+        assert parse_router_args(["--print-policy-spec"]).print_policy_spec is True
+        checked = parse_router_args(["--policy-spec", "routing.yaml", "--check-policy-spec"])
+        assert checked.check_policy_spec is True
+        assert checked.policy_spec == "routing.yaml"
+
+    @pytest.mark.parametrize(
+        ("line", "said"),
+        [
+            (["--check-policy-spec"], "--check-policy-spec needs --policy-spec FILE"),
+            (
+                ["--print-policy-spec", "--policy-spec", "routing.yaml"],
+                "--print-policy-spec cannot be used with --policy-spec",
+            ),
+            (
+                ["--print-policy-spec", "--check-policy-spec"],
+                "--print-policy-spec cannot be used with --check-policy-spec",
+            ),
+        ],
+    )
+    def test_the_parser_refuses_what_the_cli_refuses_of_the_two_switches(self, line, said, capsys):
+        with pytest.raises(SystemExit) as refused:
+            parse_router_args(line)
+        assert refused.value.code == 2
+        assert said in capsys.readouterr().err
+
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--router-check-policy-spec"])
+    def test_the_serving_command_takes_neither_switch(self, switch):
+        with pytest.raises(SystemExit):
+            _prefixed([switch])
+
+    def test_the_two_policy_spec_switches_reach_the_native_constructor(self):
+        keywords = _rust_router_kwargs(print_policy_spec=True)
+        assert keywords["print_policy_spec"] is True
+        assert keywords["check_policy_spec"] is False
+
+    def test_a_controllers_address_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_address is None
+        assert _rust_router_kwargs()["grand_central_address"] is None
+
+    def test_a_controllers_address_survives_parsing(self):
+        address = "controller:30100"
+        parsed = parse_router_args(["--grand-central-address", address])
+        assert parsed.grand_central_address == address
+        prefixed = _prefixed(["--router-grand-central-address", address])
+        assert prefixed.grand_central_address == address
+
+    def test_a_controllers_address_reaches_the_native_constructor(self):
+        address = "controller:30100"
+        keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
+        assert keywords["grand_central_address"] == address
+
+    def test_the_root_of_a_controllers_dial_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_ca_cert_path is None
+        assert _rust_router_kwargs()["grand_central_ca_cert_path"] is None
+
+    def test_the_root_of_a_controllers_dial_survives_parsing(self):
+        root = "/etc/smg/controller/ca.crt"
+        parsed = parse_router_args(["--grand-central-ca-cert-path", root])
+        assert parsed.grand_central_ca_cert_path == root
+        prefixed = _prefixed(["--router-grand-central-ca-cert-path", root])
+        assert prefixed.grand_central_ca_cert_path == root
+
+    def test_the_root_of_a_controllers_dial_reaches_the_native_constructor(self):
+        root = "/etc/smg/controller/ca.crt"
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path=root,
+        )
+        assert keywords["grand_central_ca_cert_path"] == root
+
+    def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
+        assert parse_router_args([]).policy is None
+        assert _prefixed([]).policy is None
+        assert _rust_router_kwargs()["policy"] is None
+        assert _prefixed(["--router-policy", "cache_aware"]).policy == "cache_aware"
+
+    @pytest.mark.parametrize(
+        ("policies", "message"),
+        [
+            (
+                {"prefill_policy": "random"},
+                "Using --prefill-policy 'random' for prefill nodes and --policy 'cache_aware' for decode nodes.",
+            ),
+            (
+                {"decode_policy": "random"},
+                "Using --policy 'cache_aware' for prefill nodes and --decode-policy 'random' for decode nodes.",
+            ),
+            (
+                {"prefill_policy": "random", "decode_policy": "random"},
+                "Both --prefill-policy and --decode-policy are specified. "
+                "The main --policy flag will be ignored for PD mode.",
+            ),
+        ],
+    )
+    def test_pd_policy_messages_use_the_default_without_a_document(self, caplog, policies, message):
+        args = RouterArgs(pd_disaggregation=True, **policies)
+        with caplog.at_level(logging.INFO):
+            args._validate_router_args()
+            assert caplog.messages == [message]
+            caplog.clear()
+            args.policy_spec = "routing.yaml"
+            args._validate_router_args()
+            assert caplog.messages == []
+
+    @pytest.mark.parametrize(
+        ("flags", "policy"),
+        [
+            ([], "passthrough"),
+            (["--router-grand-central", "on", "--router-policy-spec", "routing.yaml"], None),
+        ],
+    )
+    def test_single_worker_serve_preserves_the_policy_when_given_a_document(self, flags, policy):
+        from smg.serve import ServeOrchestrator
+
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=True)
+        args = parser.parse_args(flags)
+        args.data_parallel_size = 1
+        with patch("smg.serve.BACKEND_LAUNCHERS", {"worker": object}):
+            assert ServeOrchestrator("worker", args, [])._build_router_args().policy == policy
+
+
 class TestPowerOfTwoLoadMetric:
     """--power-of-two-load-metric takes resident_tokens:<request_tokens> besides the
     metric names, and refuses it without a non-negative cost at parse time."""
@@ -2700,6 +3035,28 @@ class TestPowerOfTwoLoadMetric:
     def test_resident_tokens_without_a_cost_is_refused(self):
         with pytest.raises(SystemExit):
             parse_router_args(["--power-of-two-load-metric", "resident_tokens"])
+
+
+class TestGroupedDpSticky:
+    """--grouped-dp-sticky takes the Rust CLI's choices with its default (off: no
+    request is pinned to an engine of a grouped worker) and reaches the Rust router."""
+
+    def test_default_is_the_rust_cli_default(self):
+        assert RouterArgs().grouped_dp_sticky == "off"
+        assert parse_router_args([]).grouped_dp_sticky == "off"
+
+    @pytest.mark.parametrize("mode", ["off", "hash"])
+    def test_each_choice_parses(self, mode):
+        assert parse_router_args(["--grouped-dp-sticky", mode]).grouped_dp_sticky == mode
+        assert _prefixed(["--router-grouped-dp-sticky", mode]).grouped_dp_sticky == mode
+
+    def test_an_unknown_mode_is_refused_at_parse_time(self):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--grouped-dp-sticky", "round_robin"])
+
+    def test_reaches_the_rust_router(self):
+        assert _rust_router_kwargs(grouped_dp_sticky="hash")["grouped_dp_sticky"] == "hash"
+        assert _rust_router_kwargs()["grouped_dp_sticky"] == "off"
 
 
 class TestRuntimeWorkerThreads:

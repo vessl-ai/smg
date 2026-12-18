@@ -13,7 +13,11 @@
 //! 3. the crop window: a long side under 728 px takes crops of the short side
 //!    when the aspect ratio is over 1.5 and none otherwise; from 728 px the
 //!    window is 504, or the short side when that is under 504 and the aspect
-//!    ratio over 4;
+//!    ratio over 4. The serving engines' modules part at 728 px itself: one
+//!    takes the 504 window there, another keeps the rule of the smaller
+//!    images through it, so a 728 x 728 image takes 4 crops or none; a
+//!    preprocessor config that carries [`INCLUSIVE_WINDOW_KEY`] selects the
+//!    second reading;
 //! 4. with a window, each side at least one window long is rounded to a
 //!    multiple of the window (up when the fraction is over 0.2), the view is
 //!    resized to that size (Pillow BILINEAR) and cut into windows row by row,
@@ -25,15 +29,16 @@
 //!    through).
 //!
 //! The rule bounds nothing but the long side. The serving engine publishes
-//! 3164 feature tokens as its per-image maximum for the family (the count of
+//! 3164 prompt tokens as its per-image maximum for the family (the layout of
 //! a 3024 x 3024 image, the size it names as the one with the most features:
-//! 36 crops, five newlines, the view) and admits a larger item only under
+//! 36 crops, five newlines, the view; 3085 of those positions carry a
+//! feature) and admits a larger item only under
 //! its batched-token budget, a deployment flag (2048, 8192 or 16384 by the
 //! engine's memory size at the pin). A thin image (an aspect ratio past 4
 //! with a short side of 32 px or more, one under 32 px after the cap
 //! included) takes a window as small as its short side, with the crop count
 //! growing as the long side over it: a 2000 x 40 image plans 50 crops and
-//! 4321 tokens, a 96768 x 32 image 3024 one-pixel windows and 8.6 GiB of
+//! 4321 prompt tokens, a 96768 x 32 image 3024 one-pixel windows and 8.6 GiB of
 //! float32. A plan past the published maximum, like a side that caps to
 //! zero, is refused before any pixel moves, with the size, the crops, the
 //! count and the limit named: strips thinner than about 1:36 that an engine
@@ -54,10 +59,13 @@
 //! `[N, 3, 728, 728]`, the crops as `patch_pixel_values` `[P, 3, 504, 504]`
 //! (flat, split per image by `num_patches`), `num_patches` `[N]`, and
 //! `patch_newline_mask` `[P]`, one per crop, set after every crop row but the
-//! last. The token count per image is `crops * (81 + 2) + 169 + 2 +
-//! newlines`: the crops each between a start and an end token, a newline
-//! token after every row but the last, then the view between its own start
-//! and end tokens.
+//! last. The prompt layout per image is `crops * (81 + 2) + 169 + 2 +
+//! newlines` tokens: the crops each between a start and an end token, a
+//! newline token after every row but the last, then the view between its own
+//! start and end tokens. The feature count per image is the image tokens
+//! inside that layout, `crops * 81 + 169`: the rows the encoder produces and
+//! the engine scatters into those positions. The start, end and newline
+//! tokens around them are prompt text, as the other tile families' are.
 
 use std::{borrow::Cow, collections::HashMap};
 
@@ -70,12 +78,13 @@ use crate::vision::{
     processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
     scratch,
     transforms::{self, TransformError},
+    PreProcessorConfig,
 };
 
 /// The global view's side after the tensor resize.
-pub const IMAGE_SIZE: u32 = 728;
+pub(crate) const IMAGE_SIZE: u32 = 728;
 /// A crop's side after the tensor resize.
-pub const PATCH_SIZE: u32 = 504;
+pub(crate) const PATCH_SIZE: u32 = 504;
 /// The longest side a decoded image is scaled down to before anything else.
 const MAX_IMAGE_SIZE: u32 = 3024;
 /// The feature tokens of the global view.
@@ -83,9 +92,13 @@ pub const IMAGE_FEATURE_TOKENS: usize = 169;
 /// The feature tokens of one crop.
 pub const PATCH_FEATURE_TOKENS: usize = 81;
 /// The per-image maximum the serving engine publishes for the family: the
-/// count of a 3024 x 3024 image (36 crops, five newlines, the view). A plan
-/// past it is refused; see the module doc.
-pub const MAX_IMAGE_TOKENS: usize = 3164;
+/// prompt layout of a 3024 x 3024 image (36 crops, five newlines, the view),
+/// structural tokens included. A plan past it is refused; see the module doc.
+pub(crate) const MAX_IMAGE_TOKENS: usize = 3164;
+/// Internal selector of the inclusive crop window boundary: a long side up to
+/// and with 728 px keeps the rule of the smaller images. The gateway sets it
+/// on the preprocessor config of a worker whose engine reads the rule so.
+pub const INCLUSIVE_WINDOW_KEY: &str = "step3_vl_inclusive_window";
 
 /// The crops, flat across the batch: `[P, 3, 504, 504]`.
 pub const PATCH_PIXEL_VALUES: &str = "patch_pixel_values";
@@ -128,7 +141,7 @@ impl CropPlan {
     }
 
     /// The newline tokens between the crop rows.
-    pub fn num_newlines(&self) -> usize {
+    pub(crate) fn num_newlines(&self) -> usize {
         self.crops.map_or(0, |grid| grid.rows - 1)
     }
 
@@ -140,6 +153,13 @@ impl CropPlan {
             + IMAGE_FEATURE_TOKENS
             + 2
             + self.num_newlines()
+    }
+
+    /// The positions of that expansion that carry an encoder feature: the
+    /// image tokens of every crop and of the view. The start, end and newline
+    /// tokens around them are prompt text with no feature behind them.
+    pub(crate) fn num_features(&self) -> usize {
+        self.num_patches() * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS
     }
 }
 
@@ -164,10 +184,11 @@ fn capped_size(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-/// The crop window of a view, `0` for none.
-fn window_size(long: u32, short: u32) -> u32 {
+/// The crop window of a view, `0` for none. A long side of exactly 728 px
+/// keeps the rule of the smaller images under `inclusive_window`.
+fn window_size(long: u32, short: u32, inclusive_window: bool) -> u32 {
     let ratio = f64::from(long) / f64::from(short);
-    if long < IMAGE_SIZE {
+    if long < IMAGE_SIZE || (inclusive_window && long == IMAGE_SIZE) {
         if ratio > 1.5 {
             short
         } else {
@@ -216,6 +237,9 @@ pub struct Step3VLProcessor {
     /// Whether the image takes crops beside its global view
     /// (`vision_config.enable_patch`, true when the config says nothing).
     enable_patch: bool,
+    /// Whether a 728 px long side keeps the rule of the smaller images
+    /// ([`INCLUSIVE_WINDOW_KEY`]); it takes the 504 px window otherwise.
+    inclusive_window: bool,
     /// Every byte through `ToTensor` then `Normalize` with CLIP's mean and std,
     /// per channel.
     table: [[f32; 256]; 3],
@@ -234,9 +258,10 @@ impl Step3VLProcessor {
     }
 
     /// The processor with crops on or off.
-    pub fn with_crops(enable_patch: bool) -> Self {
+    pub(crate) fn with_crops(enable_patch: bool) -> Self {
         Self {
             enable_patch,
+            inclusive_window: false,
             table: transforms::to_tensor_then_normalize_table(&CLIP_MEAN, &CLIP_STD),
         }
     }
@@ -244,19 +269,20 @@ impl Step3VLProcessor {
     /// The processor as the reference builds it for a checkpoint: its
     /// constants, and `vision_config.enable_patch` from the model config
     /// (crops on when the config says nothing). The family ships no
-    /// preprocessor config, and the reference reads none.
-    pub fn from_model_config(config: &Value) -> Self {
+    /// preprocessor config, and the reference reads none: the one key read
+    /// from it is [`INCLUSIVE_WINDOW_KEY`], which the gateway sets.
+    pub(crate) fn from_configs(config: &Value, preprocessor_config: &PreProcessorConfig) -> Self {
         let enable_patch = config
             .get("vision_config")
             .and_then(|vision| vision.get("enable_patch"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        Self::with_crops(enable_patch)
-    }
-
-    /// Whether images take crops beside their global view.
-    pub fn crops_enabled(&self) -> bool {
-        self.enable_patch
+        Self {
+            inclusive_window: preprocessor_config
+                .get_extra::<bool>(INCLUSIVE_WINDOW_KEY)
+                .unwrap_or(false),
+            ..Self::with_crops(enable_patch)
+        }
     }
 
     /// The plan of a `width` x `height` image: the pad, the view and the crop
@@ -267,7 +293,7 @@ impl Step3VLProcessor {
         let view = capped_size(padded_w, padded_h);
         let (long, short) = (view.0.max(view.1), view.0.min(view.1));
         let window = if self.enable_patch {
-            window_size(long, short)
+            window_size(long, short, self.inclusive_window)
         } else {
             0
         };
@@ -305,13 +331,12 @@ impl Step3VLProcessor {
             // pastes it, with the image's own long side: it is held to the
             // allocation limit the loader reserves every decoded image against
             // (`image::Limits::default()`, the decoder's), so a strip's long
-            // side can ask for no more memory than a decoded image may.
-            let bytes = u64::from(side)
-                .saturating_mul(u64::from(side))
-                .saturating_mul(3);
-            if let Some(limit) = image::Limits::default()
-                .max_alloc
-                .filter(|limit| *limit < bytes)
+            // side can ask for no more memory than a decoded image may. It is
+            // the largest buffer of the path past that limit: the float views
+            // are cut from the view under the cap.
+            let square = u64::from(side);
+            if let Some((bytes, limit)) =
+                transforms::buffer_over_decoder_limit(square, square, transforms::RGB_PIXEL_BYTES)
             {
                 return Err(TransformError::ShapeError(format!(
                     "a {width}x{height} image pads a {side}x{side} square of {bytes} bytes before its resize, above the {limit} bytes the image decoder admits for one decoded image"
@@ -327,7 +352,7 @@ impl Step3VLProcessor {
         let tokens = plan.num_tokens();
         if tokens > MAX_IMAGE_TOKENS {
             return Err(TransformError::ShapeError(format!(
-                "a {width}x{height} image plans {} crops and {tokens} feature tokens, above the {MAX_IMAGE_TOKENS} the serving engine publishes as its per-image maximum (a {MAX_IMAGE_SIZE}x{MAX_IMAGE_SIZE} image's; a larger item is admitted only under its batched-token budget, a deployment setting)",
+                "a {width}x{height} image plans {} crops and {tokens} prompt tokens, above the {MAX_IMAGE_TOKENS} the serving engine publishes as its per-image maximum (a {MAX_IMAGE_SIZE}x{MAX_IMAGE_SIZE} image's; a larger item is admitted only under its batched-token budget, a deployment setting)",
                 plan.num_patches()
             )));
         }
@@ -346,41 +371,43 @@ impl Step3VLProcessor {
     ) -> Result<(), TransformError> {
         let (width, height) = rgb.dimensions();
         if (width, height) == (side, side) {
-            let (pixels, _) = rgb.as_raw().as_chunks::<3>();
+            let (pixels, _) = transforms::rgb_pixels(rgb).as_chunks::<3>();
+            // Eight pixels a step: a plane's walk looks up eight bytes
+            // between two tests of its end, and an array a step keeps the
+            // extend trusted, so every float is still written once.
+            let (eights, rest) = pixels.as_chunks::<8>();
             for (channel, table) in self.table.iter().enumerate() {
-                planes.extend(
-                    pixels
-                        .iter()
-                        .map(|pixel| table[usize::from(pixel[channel])]),
-                );
+                let value = |pixel: [u8; 3]| table[usize::from(pixel[channel])];
+                planes.extend(eights.iter().flat_map(|eight| eight.map(value)));
+                planes.extend(rest.iter().map(|&pixel| value(pixel)));
             }
         } else {
-            let resized = transforms::resize_bilinear_torch_aa_normalized(
-                rgb.as_raw(),
+            transforms::resize_bilinear_torch_aa_normalized(
+                transforms::rgb_pixels(rgb),
                 width,
                 height,
                 side,
                 side,
                 &self.table,
+                planes,
             )?;
-            let (pixels, _) = resized.as_chunks::<3>();
-            for channel in 0..3 {
-                planes.extend(pixels.iter().map(|pixel| pixel[channel]));
-            }
         }
         Ok(())
     }
 
     /// One image through the reference's steps under its checked `plan`: its
-    /// view's planes come back, its crops' planes and newline flags are
-    /// appended to the batch's `crops` and `newlines`.
+    /// view's planes are appended to the batch's `views`, its crops' planes
+    /// and newline flags to the batch's `crops` and `newlines`.
     fn process(
         &self,
         image: &DynamicImage,
         plan: CropPlan,
+        views: &mut Vec<f32>,
         crops: &mut Vec<f32>,
         newlines: &mut Vec<i64>,
-    ) -> Result<Vec<f32>, TransformError> {
+    ) -> Result<(), TransformError> {
+        // An RGB8 input is borrowed in its own container, which may be longer
+        // than its pixels: every read of its bytes below ends at them.
         let source: Cow<'_, RgbImage> = match image {
             DynamicImage::ImageRgb8(rgb) => Cow::Borrowed(rgb),
             other => Cow::Owned(other.to_rgb8()),
@@ -394,23 +421,21 @@ impl Step3VLProcessor {
             padded
         } else {
             Cow::Owned(transforms::resize_bilinear_pil_rgb(
-                padded.as_raw(),
+                transforms::rgb_pixels(&padded),
                 padded.width(),
                 padded.height(),
                 plan.view.0,
                 plan.view.1,
             )?)
         };
-        let side = IMAGE_SIZE as usize;
-        let mut view_planes = scratch::take_f32_cap(3 * side * side);
-        self.normalized_square(&view, IMAGE_SIZE, &mut view_planes)?;
+        self.normalized_square(&view, IMAGE_SIZE, views)?;
 
         if let Some(grid) = plan.crops {
             let cut = if view.dimensions() == grid.source {
                 Cow::Borrowed(view.as_ref())
             } else {
                 Cow::Owned(transforms::resize_bilinear_pil_rgb(
-                    view.as_raw(),
+                    transforms::rgb_pixels(&view),
                     view.width(),
                     view.height(),
                     grid.source.0,
@@ -436,7 +461,7 @@ impl Step3VLProcessor {
                 }
             }
         }
-        Ok(view_planes)
+        Ok(())
     }
 }
 
@@ -459,48 +484,49 @@ impl VisionPreProcessor for Step3VLProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
         let side = IMAGE_SIZE as usize;
         let view_len = 3 * side * side;
         let patch = PATCH_SIZE as usize;
-        // Every plan is checked, and the batch's crops buffer sized from
-        // them, before any pixel moves: a refused image costs nothing, and
-        // every crop's planes are written into the buffer once.
+        // Every plan is checked, and the batch's crops and views buffers
+        // sized from them, before any pixel moves: a refused image costs
+        // nothing, and every crop's and every view's planes are written into
+        // their buffer once.
         let plans = images
             .iter()
             .map(|image| self.checked_plan(image.width(), image.height()))
             .collect::<Result<Vec<_>, _>>()?;
         let total_crops: usize = plans.iter().map(CropPlan::num_patches).sum();
-        let mut crops = if total_crops == 0 {
-            Vec::new()
+        // The views of the whole batch stand back to back in one buffer and
+        // its crops in another. A sent batch returns the storage of its views
+        // alone, and a take gets the smallest kept buffer that holds its ask:
+        // the larger ask takes first, so a returned buffer that holds both
+        // serves it and the smaller one is the buffer allocated.
+        let views_len = images.len() * view_len;
+        let crops_len = total_crops * 3 * patch * patch;
+        let (mut views, mut crops) = if crops_len > views_len {
+            let crops = scratch::take_f32_cap(crops_len);
+            (scratch::take_f32_cap(views_len), crops)
         } else {
-            scratch::take_f32_cap(total_crops * 3 * patch * patch)
+            let views = scratch::take_f32_cap(views_len);
+            let crops = if total_crops == 0 {
+                Vec::new()
+            } else {
+                scratch::take_f32_cap(crops_len)
+            };
+            (views, crops)
         };
         let mut newlines = Vec::with_capacity(total_crops);
-        let mut views: Vec<Vec<f32>> = Vec::with_capacity(images.len());
         let mut counts = Vec::with_capacity(images.len());
-        let mut tokens = Vec::with_capacity(images.len());
+        let mut features = Vec::with_capacity(images.len());
         let mut sizes = Vec::with_capacity(images.len());
         for (image, plan) in images.iter().zip(&plans) {
-            views.push(self.process(image, *plan, &mut crops, &mut newlines)?);
+            self.process(image, *plan, &mut views, &mut crops, &mut newlines)?;
             counts.push(plan.num_patches() as i64);
-            tokens.push(plan.num_tokens());
+            features.push(plan.num_features());
             sizes.push((image.width(), image.height()));
         }
-        // One image's planes are the batch; several are copied back to back.
-        let data = if views.len() == 1 {
-            views.swap_remove(0)
-        } else {
-            let mut data = Vec::with_capacity(views.len() * view_len);
-            for view in views {
-                data.extend_from_slice(&view);
-                scratch::give_f32(view);
-            }
-            data
-        };
-        let encoder_input = Array4::from_shape_vec((images.len(), 3, side, side), data)
+        let encoder_input = Array4::from_shape_vec((images.len(), 3, side, side), views)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let model_specific = HashMap::from([
             (
@@ -527,14 +553,16 @@ impl VisionPreProcessor for Step3VLProcessor {
         ]);
         Ok(PreprocessedEncoderInputs {
             encoder_input: encoder_input.into(),
-            feature_token_counts: tokens,
+            feature_token_counts: features,
             item_sizes: sizes,
             model_specific,
         })
     }
 
+    /// The features of a `width` x `height` image, the count `preprocess`
+    /// reports for it: the image tokens of its layout, not the layout's length.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        Ok(self.checked_plan(width, height)?.num_tokens())
+        Ok(self.checked_plan(width, height)?.num_features())
     }
 
     fn model_name(&self) -> &'static str {
@@ -552,13 +580,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::lcg_rgb_image;
 
     fn plan(width: u32, height: u32) -> CropPlan {
         Step3VLProcessor::new().plan(width, height)
     }
 
-    /// The reference's crop counts, newline counts and token counts over the
-    /// sizes that exercise every branch of its rule: no crops under a 728 px
+    /// The features of the engine's most-features image: 36 crops and the view.
+    const MAX_FEATURES: usize = 36 * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS;
+
+    /// The reference's crop counts, newline counts and token counts, and the
+    /// feature counts behind them, over the sizes that exercise every branch
+    /// of its rule: no crops under a 728 px
     /// long side at a gentle aspect ratio, crops of the short side past 1.5,
     /// the 504 window from 728 px, the short-side window past an aspect ratio
     /// of 4, the square pad under 32 px, and the 3024 px cap.
@@ -588,13 +621,15 @@ mod tests {
             assert_eq!(plan.num_patches(), crops, "{width}x{height} crops");
             assert_eq!(plan.num_newlines(), newlines, "{width}x{height} newlines");
             assert_eq!(plan.num_tokens(), tokens, "{width}x{height} tokens");
-            // The public entry point agrees with the plan inside the bound and
-            // refuses past it (2000x40 and 40x2000 here).
+            let features = crops * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS;
+            assert_eq!(plan.num_features(), features, "{width}x{height} features");
+            // The public entry point counts the features of a plan inside the
+            // bound and refuses past it (2000x40 and 40x2000 here).
             let counted = Step3VLProcessor::new().calculate_num_tokens(width, height);
             if tokens > MAX_IMAGE_TOKENS {
                 assert!(counted.is_err(), "{width}x{height} refused");
             } else {
-                assert_eq!(counted.unwrap(), tokens, "{width}x{height} counted");
+                assert_eq!(counted.unwrap(), features, "{width}x{height} counted");
             }
         }
     }
@@ -673,6 +708,36 @@ mod tests {
         assert_eq!(plan(640, 480).crops, None);
     }
 
+    /// A side of whole windows and exactly a fifth of one more: the rule
+    /// compares a floating point fraction with 0.2, where 2.2 - 2 reads just
+    /// over 0.2 and the side rounds up, and 8.2 - 8 just under it and the
+    /// side rounds down. A whole-number form of the comparison lays one
+    /// window fewer on the first four rows. One pixel to either side of the
+    /// fifth, both forms agree.
+    #[test]
+    fn a_side_one_fifth_past_whole_windows_rounds_as_the_fraction_reads() {
+        for (width, height, window, source, columns, rows) in [
+            (660, 300, 300, (900, 300), 3, 1),
+            (300, 660, 300, (300, 900), 1, 3),
+            (480, 150, 150, (600, 150), 4, 1),
+            (2100, 500, 500, (2500, 500), 5, 1),
+            (2460, 300, 300, (2400, 300), 8, 1),
+            (661, 300, 300, (900, 300), 3, 1),
+            (659, 300, 300, (600, 300), 2, 1),
+        ] {
+            assert_eq!(
+                plan(width, height).crops,
+                Some(CropGrid {
+                    window,
+                    source,
+                    columns,
+                    rows,
+                }),
+                "{width}x{height}"
+            );
+        }
+    }
+
     /// The window starts of a side: one per window with the last pulled back
     /// to the edge, and one window at 0 for a side under the window.
     #[test]
@@ -687,13 +752,17 @@ mod tests {
     /// A model config switches the crops off; the view stays.
     #[test]
     fn the_model_config_switches_the_crops_off() {
-        let processor =
-            Step3VLProcessor::from_model_config(&json!({"vision_config": {"enable_patch": false}}));
-        assert!(!processor.crops_enabled());
+        let none = PreProcessorConfig::default();
+        let processor = Step3VLProcessor::from_configs(
+            &json!({"vision_config": {"enable_patch": false}}),
+            &none,
+        );
+        assert!(!processor.enable_patch);
         let plan = processor.plan(1920, 1080);
         assert_eq!(plan.crops, None);
         assert_eq!(plan.num_tokens(), 171);
-        assert!(Step3VLProcessor::from_model_config(&json!({"vision_config": {}})).crops_enabled());
+        assert_eq!(plan.num_features(), IMAGE_FEATURE_TOKENS);
+        assert!(Step3VLProcessor::from_configs(&json!({"vision_config": {}}), &none).enable_patch);
     }
 
     /// The tensors of a 1000x300 image: one view, two crops of which the
@@ -705,7 +774,10 @@ mod tests {
         let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(1000, 300, Rgb([200, 100, 50])));
         let out = processor.preprocess(&[&image]).unwrap();
         assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
-        assert_eq!(out.feature_token_counts, vec![337]);
+        assert_eq!(
+            out.feature_token_counts,
+            vec![2 * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS]
+        );
         assert_eq!(out.item_sizes, vec![(1000, 300)]);
         let Some(ModelSpecificValue::Tensor { data, shape }) =
             out.model_specific.get(PATCH_PIXEL_VALUES)
@@ -732,6 +804,36 @@ mod tests {
         ));
     }
 
+    /// An image already of the square's side is appended as its bytes
+    /// through the table, the red plane, then the green, then the blue,
+    /// whether its pixels fill whole groups of eight or leave up to seven
+    /// past the last group.
+    #[test]
+    fn an_image_of_the_side_appends_its_bytes_through_the_table() {
+        let processor = Step3VLProcessor::new();
+        for side in 1..=9_u32 {
+            let bytes: Vec<u8> = (0..3 * side * side).map(|i| (i * 37 % 256) as u8).collect();
+            let rgb = RgbImage::from_raw(side, side, bytes.clone()).unwrap();
+            let mut planes = vec![-1.0];
+            processor
+                .normalized_square(&rgb, side, &mut planes)
+                .unwrap();
+            let pixels = (side * side) as usize;
+            assert_eq!(planes.len(), 1 + 3 * pixels, "side {side}");
+            assert_eq!(planes[0], -1.0, "side {side}");
+            for channel in 0..3 {
+                for pixel in 0..pixels {
+                    let byte = bytes[3 * pixel + channel];
+                    assert_eq!(
+                        planes[1 + channel * pixels + pixel].to_bits(),
+                        processor.table[channel][usize::from(byte)].to_bits(),
+                        "side {side}, channel {channel}, pixel {pixel}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Two images of a batch stack their views and lay their crops back to
     /// back, with the per-image counts and the newline flags in crop order.
     #[test]
@@ -741,7 +843,13 @@ mod tests {
         let frame = DynamicImage::ImageRgb8(RgbImage::from_pixel(1920, 1080, Rgb([40, 50, 60])));
         let out = processor.preprocess(&[&small, &frame]).unwrap();
         assert_eq!(out.encoder_input.shape(), &[2, 3, 728, 728]);
-        assert_eq!(out.feature_token_counts, vec![171, 836]);
+        assert_eq!(
+            out.feature_token_counts,
+            vec![
+                IMAGE_FEATURE_TOKENS,
+                8 * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS
+            ]
+        );
         assert!(matches!(
             out.model_specific.get(NUM_PATCHES),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &[0, 8]
@@ -775,6 +883,64 @@ mod tests {
         ));
     }
 
+    /// The view's planes, the crops' planes and the newline flags `process`
+    /// makes of `image`.
+    fn processed(
+        processor: &Step3VLProcessor,
+        image: &DynamicImage,
+    ) -> (Vec<f32>, Vec<f32>, Vec<i64>) {
+        let (width, height) = (image.width(), image.height());
+        let plan = processor.checked_plan(width, height).unwrap();
+        let (mut view, mut crops, mut newlines) = (Vec::new(), Vec::new(), Vec::new());
+        processor
+            .process(image, plan, &mut view, &mut crops, &mut newlines)
+            .unwrap();
+        (view, crops, newlines)
+    }
+
+    /// A `width` x `height` image in a container seven bytes longer than its
+    /// pixels (`ImageBuffer::from_raw` takes any that is long enough)
+    /// processes as the exact image does.
+    fn assert_a_longer_container_processes_as_its_image(width: u32, height: u32, crops: bool) {
+        let processor = Step3VLProcessor::with_crops(crops);
+        let exact = lcg_rgb_image(width, height, 5);
+        let mut container = exact.to_rgb8().into_raw();
+        container.extend_from_slice(&[0xAB; 7]);
+        let longer = RgbImage::from_raw(width, height, container).unwrap();
+        let longer = DynamicImage::ImageRgb8(longer);
+
+        assert_eq!(
+            processed(&processor, &longer),
+            processed(&processor, &exact)
+        );
+    }
+
+    /// An input at the view's size: its planes are read straight from its
+    /// bytes.
+    #[test]
+    fn a_longer_container_gives_the_planes_of_a_view_size_image() {
+        assert_a_longer_container_processes_as_its_image(728, 728, false);
+    }
+
+    /// An input under the view's size goes through the view's resize.
+    #[test]
+    fn a_longer_container_resizes_to_the_view_as_its_image() {
+        assert_a_longer_container_processes_as_its_image(600, 400, true);
+    }
+
+    /// An input past the long-side cap is resized under it first.
+    #[test]
+    fn a_longer_container_resizes_under_the_cap_as_its_image() {
+        assert_a_longer_container_processes_as_its_image(3025, 32, false);
+    }
+
+    /// An input at the view's size that takes crops is resized to a whole
+    /// number of windows for them.
+    #[test]
+    fn a_longer_container_resizes_for_the_crops_as_its_image() {
+        assert_a_longer_container_processes_as_its_image(728, 728, true);
+    }
+
     /// An empty batch and a zero-sized image are refused.
     #[test]
     fn an_empty_batch_and_a_zero_sized_image_are_refused() {
@@ -789,16 +955,18 @@ mod tests {
     #[test]
     fn a_plan_past_the_engines_declared_image_is_refused_before_any_pixel_moves() {
         let processor = Step3VLProcessor::new();
-        // The engine's own count: a 3024 x 3024 image, 36 crops, five newlines.
+        // The engine's own count: a 3024 x 3024 image, 36 crops, five newlines;
+        // 3085 of its 3164 positions carry a feature.
         assert_eq!(processor.plan(3024, 3024).num_tokens(), MAX_IMAGE_TOKENS);
         assert_eq!(
             processor.calculate_num_tokens(3024, 3024).unwrap(),
-            MAX_IMAGE_TOKENS
+            MAX_FEATURES
         );
         // One row of 36 windows of 84 px: just under the count, the engine's own plan.
+        assert_eq!(processor.plan(3024, 84).num_tokens(), MAX_IMAGE_TOKENS - 5);
         assert_eq!(
             processor.calculate_num_tokens(3024, 84).unwrap(),
-            36 * (PATCH_FEATURE_TOKENS + 2) + IMAGE_FEATURE_TOKENS + 2
+            MAX_FEATURES
         );
         // 6048 x 64: the short side passes the pad, the cap halves it to 32, 95 windows.
         let error = processor
@@ -808,7 +976,7 @@ mod tests {
         assert!(
             error.contains("6048x64")
                 && error.contains("95 crops")
-                && error.contains("8056 feature tokens")
+                && error.contains("8056 prompt tokens")
                 && error.contains("3164"),
             "{error}"
         );
@@ -842,13 +1010,13 @@ mod tests {
         assert_eq!(processor.plan(10_000, 10).square, Some(10_000));
         assert_eq!(
             processor.calculate_num_tokens(10_000, 10).unwrap(),
-            MAX_IMAGE_TOKENS
+            MAX_FEATURES
         );
         // The last square inside the limit (536832387 bytes) and the first
         // past it.
         assert_eq!(
             processor.calculate_num_tokens(13_377, 31).unwrap(),
-            MAX_IMAGE_TOKENS
+            MAX_FEATURES
         );
         let error = processor
             .calculate_num_tokens(13_378, 31)

@@ -1,7 +1,8 @@
-//! Round-robin load balancing policy
+//! A shared round-robin counter can pin interleaved candidate sets to subsets of their workers.
+//! Keep a separate rotation for each set, such as each PD cohort's decode partners.
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::Hasher,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -9,16 +10,15 @@ use std::{
 };
 
 use dashmap::DashMap;
+use rustc_hash::FxHasher;
+use smg_worker::identity::basic::Worker;
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
-use crate::worker::Worker;
 
-/// Distinct candidate sets one instance keeps a rotation for; past this a
-/// new set evicts the least recently used one. Sets come and go with worker
-/// health, so this is a bound on memory, not a limit on fleets.
+/// Health changes can create new sets. Evicting the least recently used set at capacity
+/// bounds rotation memory without limiting fleet size.
 const MAX_TRACKED_SETS: usize = 4096;
 
-/// One candidate set's rotation.
 #[derive(Debug)]
 struct Rotation {
     next: AtomicUsize,
@@ -26,21 +26,13 @@ struct Rotation {
     last_used: AtomicU64,
 }
 
-/// Round-robin selection policy
+/// For unnamed or narrowed lists, rotate through admitted workers in caller order. Keep that
+/// order and the worker handles stable. A new handle changes the set even at the same URL.
+/// New rotations share an advancing start so membership changes don't favor index zero.
 ///
-/// Selects workers in sequential order, cycling through all healthy workers.
-/// The rotation is kept per candidate set: one instance serves several sets
-/// (the decode partners of each PD cohort, say), and each set walks its own
-/// workers in turn. A single counter would advance on every call whatever
-/// the set, so its position modulo one set's size would follow how the sets
-/// happen to interleave, pinning each set to a subset of its workers.
-///
-/// A set is identified by its healthy workers in the order the caller lists
-/// them; callers hand over a stable order (a pool snapshot, a pair index's
-/// partners), which the rotation relies on either way. A set seen for the
-/// first time starts from a shared, advancing position rather than its
-/// first worker, so a fleet whose shape keeps changing does not lean on
-/// index 0.
+/// A whole named list rotates by row. An admitted row needs just one worker read at any pool size.
+/// If all rows are admitted, rotation is strict. Otherwise admitted workers keep their turns
+/// and share refused turns evenly through a separate rotation. The order can then vary.
 #[derive(Debug, Default)]
 pub struct RoundRobinPolicy {
     counters: DashMap<u64, Rotation>,
@@ -57,26 +49,27 @@ impl RoundRobinPolicy {
         }
     }
 
-    /// The identity of a candidate set: its healthy workers' URLs, in
-    /// order. A worker that re-registers under the same URL resumes its
-    /// sets' rotations, which is harmless; the hashing is a short string
-    /// per healthy candidate, on every selection.
+    /// Hash one address per admitted worker to keep the cost independent of URL length.
     fn set_key(workers: &[Arc<dyn Worker>], healthy: &[usize]) -> u64 {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FxHasher::default();
         for &i in healthy {
-            workers[i].url().hash(&mut hasher);
+            hasher.write_usize(Arc::as_ptr(&workers[i]).addr());
         }
         hasher.finish()
     }
 
-    /// This set's next position, creating its rotation on first sight.
-    ///
-    /// Age is measured in misses, since only misses evict: the steady state
-    /// is a read guard, a relaxed load of the miss count and two per-set
-    /// atomics, with no shared write. A miss is a new shape: at the cap it
-    /// evicts the least recently used set first, a scan of the tracked sets
-    /// that only a churning fleet at the cap pays. `last_used` only moves
-    /// forward, so selections completing out of order cannot age a set.
+    /// A snapshot list is immutable, so its address identifies its members in order. A new list
+    /// gets its own rotation while the old one ages out. Reusing a freed worker or list address
+    /// is harmless even if a list inherits a set's rotation.
+    fn list_key(list: &Arc<[Arc<dyn Worker>]>) -> u64 {
+        let mut hasher = FxHasher::default();
+        hasher.write_usize(Arc::as_ptr(list).addr());
+        hasher.finish()
+    }
+
+    /// Only misses can evict, so count age in misses to avoid a shared counter write on hits.
+    /// Only misses at capacity scan for eviction. `last_used` must never move backwards when
+    /// selections finish out of order.
     fn advance(&self, key: u64) -> usize {
         if let Some(rotation) = self.counters.get(&key) {
             rotation
@@ -86,8 +79,7 @@ impl RoundRobinPolicy {
         }
         let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
         if self.counters.len() >= MAX_TRACKED_SETS {
-            // The iterator's shard guards are dropped with the statement,
-            // before the removal takes its shard's write lock.
+            // Drop the iterator's shard guards before removal takes a shard write lock.
             let stale = self
                 .counters
                 .iter()
@@ -97,9 +89,8 @@ impl RoundRobinPolicy {
                 self.counters.remove(&stale);
             }
         }
-        // The shared position advances only for the request that inserts,
-        // so concurrent first sightings of one set do not skip starts; a
-        // set another request inserted meanwhile is refreshed as used now.
+        // Only the inserter advances the shared start so races on one set don't skip starts.
+        // Refresh `last_used` even if another request inserted the rotation.
         let rotation = self.counters.entry(key).or_insert_with(|| Rotation {
             next: AtomicUsize::new(self.next_start.fetch_add(1, Ordering::Relaxed)),
             last_used: AtomicU64::new(now),
@@ -111,6 +102,19 @@ impl RoundRobinPolicy {
 
 impl LoadBalancingPolicy for RoundRobinPolicy {
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        if let Some(named) = info.named.filter(|named| named.positions.is_none()) {
+            debug_assert!(
+                std::ptr::eq(&named.list[..], workers),
+                "a list named whole is the slice handed"
+            );
+            if !workers.is_empty() {
+                let row = self.advance(Self::list_key(named.list)) % workers.len();
+                if info.admits(workers[row].routing_state()) {
+                    return Some(row);
+                }
+            }
+        }
+
         let healthy_indices = get_healthy_worker_indices(workers, info);
 
         if healthy_indices.is_empty() {
@@ -121,6 +125,10 @@ impl LoadBalancingPolicy for RoundRobinPolicy {
         let selected_idx = count % healthy_indices.len();
 
         Some(healthy_indices[selected_idx])
+    }
+
+    fn hears_request_complete(&self) -> bool {
+        false
     }
 
     fn name(&self) -> &'static str {
@@ -139,172 +147,5 @@ impl LoadBalancingPolicy for RoundRobinPolicy {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::worker::WorkerStatus;
-
-    use super::*;
-    use crate::{
-        policies::test_support::make_workers,
-        worker::{test_support::no_health_check, BasicWorkerBuilder, WorkerType},
-    };
-
-    #[test]
-    fn test_round_robin_selection() {
-        let policy = RoundRobinPolicy::new();
-        let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
-
-        // Should select workers in order: 0, 1, 2, 0, 1, 2, ...
-        let info = SelectWorkerInfo::default();
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        assert_eq!(policy.select_worker(&workers, &info), Some(1));
-        assert_eq!(policy.select_worker(&workers, &info), Some(2));
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        assert_eq!(policy.select_worker(&workers, &info), Some(1));
-    }
-
-    #[test]
-    fn test_round_robin_with_unhealthy_workers() {
-        let policy = RoundRobinPolicy::new();
-        let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
-
-        // Mark middle worker as unhealthy
-        workers[1].set_status(WorkerStatus::NotReady);
-
-        // Should skip unhealthy worker: 0, 2, 0, 2, ...
-        let info = SelectWorkerInfo::default();
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        assert_eq!(policy.select_worker(&workers, &info), Some(2));
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        assert_eq!(policy.select_worker(&workers, &info), Some(2));
-    }
-
-    #[test]
-    fn test_round_robin_reset() {
-        let policy = RoundRobinPolicy::new();
-        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
-
-        // Advance the counter
-        let info = SelectWorkerInfo::default();
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        assert_eq!(policy.select_worker(&workers, &info), Some(1));
-
-        // Reset should start from beginning
-        policy.reset();
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    }
-
-    fn assert_even_two_pool_coverage(prefill: [usize; 4], decode: [usize; 4]) {
-        assert_eq!(
-            prefill,
-            [10, 10, 10, 10],
-            "even two-pool round-robin coverage: prefill"
-        );
-        assert_eq!(
-            decode,
-            [10, 10, 10, 10],
-            "even two-pool round-robin coverage: decode"
-        );
-    }
-
-    fn make_regular_workers(prefix: &str, n: usize) -> Vec<Arc<dyn Worker>> {
-        (0..n)
-            .map(|i| {
-                Arc::new(
-                    BasicWorkerBuilder::new(format!("http://{prefix}{i}:8000"))
-                        .worker_type(WorkerType::Regular)
-                        .health_config(no_health_check())
-                        .build(),
-                ) as Arc<dyn Worker>
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_one_instance_keeps_each_candidate_set_fair() {
-        // One instance serving two interleaved sets: each set gets its own
-        // rotation, so the interleaving cannot pin a set to some of its
-        // workers (a single counter would give each set only two of four).
-        let prefill_workers = make_regular_workers("p", 4);
-        let decode_workers = make_regular_workers("d", 4);
-        let info = SelectWorkerInfo::default();
-
-        let shared = RoundRobinPolicy::new();
-        let mut shared_prefill = [0usize; 4];
-        let mut shared_decode = [0usize; 4];
-        for _ in 0..40 {
-            let p = shared.select_worker(&prefill_workers, &info).unwrap();
-            let d = shared.select_worker(&decode_workers, &info).unwrap();
-            shared_prefill[p] += 1;
-            shared_decode[d] += 1;
-        }
-        assert_even_two_pool_coverage(shared_prefill, shared_decode);
-    }
-
-    #[test]
-    fn test_a_set_that_shrinks_and_grows_keeps_rotating() {
-        // Health changes the set's identity. The shrunken set is new, so it
-        // starts from the shared position (1 by then), not from worker 0
-        // again; the full set resumes where it left off when it returns.
-        let workers = make_regular_workers("w", 3);
-        let info = SelectWorkerInfo::default();
-        let policy = RoundRobinPolicy::new();
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        workers[1].set_status(WorkerStatus::NotReady);
-        assert_eq!(policy.select_worker(&workers, &info), Some(2));
-        assert_eq!(policy.select_worker(&workers, &info), Some(0));
-        workers[1].set_status(WorkerStatus::Ready);
-        assert_eq!(policy.select_worker(&workers, &info), Some(1));
-        assert_eq!(policy.select_worker(&workers, &info), Some(2));
-    }
-
-    #[test]
-    fn test_past_the_cap_a_new_set_evicts_the_least_recently_used() {
-        let info = SelectWorkerInfo::default();
-        let policy = RoundRobinPolicy::new();
-        let hot = make_regular_workers("hot", 2);
-        assert_eq!(policy.select_worker(&hot, &info), Some(0));
-        // Distinct one-worker sets fill the map to just under the cap.
-        let filler: Vec<Vec<Arc<dyn Worker>>> = (0..MAX_TRACKED_SETS + 3)
-            .map(|i| make_regular_workers(&format!("f{i}-"), 1))
-            .collect();
-        for set in &filler[..MAX_TRACKED_SETS - 2] {
-            policy.select_worker(set, &info);
-        }
-        // The hot set is used again, so it is recent when the cap is hit.
-        assert_eq!(policy.select_worker(&hot, &info), Some(1));
-        for set in &filler[MAX_TRACKED_SETS - 2..] {
-            policy.select_worker(set, &info);
-        }
-        // Evictions took the oldest fillers, one per miss: the map stays at
-        // the cap and the hot set kept its rotation, which continues.
-        assert_eq!(policy.counters.len(), MAX_TRACKED_SETS);
-        assert!(policy
-            .counters
-            .contains_key(&RoundRobinPolicy::set_key(&hot, &[0, 1])));
-        assert!(!policy
-            .counters
-            .contains_key(&RoundRobinPolicy::set_key(&filler[0], &[0])));
-        assert_eq!(policy.select_worker(&hot, &info), Some(0));
-    }
-
-    #[test]
-    fn test_independent_counters_pass_even_two_pool_coverage() {
-        let prefill_workers = make_regular_workers("p", 4);
-        let decode_workers = make_regular_workers("d", 4);
-        let info = SelectWorkerInfo::default();
-
-        let prefill_policy = RoundRobinPolicy::new();
-        let decode_policy = RoundRobinPolicy::new();
-        let mut indep_prefill = [0usize; 4];
-        let mut indep_decode = [0usize; 4];
-        for _ in 0..40 {
-            let p = prefill_policy
-                .select_worker(&prefill_workers, &info)
-                .unwrap();
-            let d = decode_policy.select_worker(&decode_workers, &info).unwrap();
-            indep_prefill[p] += 1;
-            indep_decode[d] += 1;
-        }
-        assert_even_two_pool_coverage(indep_prefill, indep_decode);
-    }
-}
+#[path = "../../tests/unit/policies/round_robin/tests.rs"]
+mod tests;

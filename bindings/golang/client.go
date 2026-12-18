@@ -30,11 +30,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	grpcclient "github.com/lightseek/smg/go-grpc-sdk/internal/grpc"
+	grpcclient "github.com/smg-project/smg/bindings/golang/internal/grpc"
 )
 
 // Client is the main client for interacting with SGLang gRPC API.
@@ -67,6 +69,25 @@ type ClientConfig struct {
 	// Timeouts configures timeout values for various operations.
 	// If nil, default values will be used.
 	Timeouts *Timeouts
+}
+
+// GatewayConfig holds settings for launching an smg gateway under a controller.
+type GatewayConfig struct {
+	// GrandCentralAnswerWaitMs sets the wait per controller reply from 1 to 50 ms. Leave nil for 5 ms.
+	GrandCentralAnswerWaitMs *int `json:"grand_central_answer_wait_ms,omitempty"`
+}
+
+// Command prepares smg launch under a controller at host:port.
+// Call Run or Start on the returned command.
+func (config GatewayConfig) Command(ctx context.Context, controllerAddress string) (*exec.Cmd, error) {
+	if wait := config.GrandCentralAnswerWaitMs; wait != nil && (*wait < 1 || *wait > 50) {
+		return nil, fmt.Errorf("grand_central_answer_wait_ms must be 1 to 50 milliseconds, got %d", *wait)
+	}
+	args := []string{"launch", "--grand-central", "on", "--grand-central-address", controllerAddress}
+	if wait := config.GrandCentralAnswerWaitMs; wait != nil {
+		args = append(args, "--grand-central-answer-wait-ms", strconv.Itoa(*wait))
+	}
+	return exec.CommandContext(ctx, "smg", args...), nil
 }
 
 // ChannelBufferSizes configures buffer sizes for internal channels.
@@ -174,29 +195,29 @@ type ChatCompletionRequest struct {
 	// Model specifies the model to use for completion (e.g., "default")
 	Model string `json:"model"`
 	// Messages is the list of messages in the conversation
-	Messages            []ChatMessage    `json:"messages"`
-	Temperature         *float32         `json:"temperature,omitempty"`
-	TopP                *float32         `json:"top_p,omitempty"`
-	TopK                *int             `json:"top_k,omitempty"`
-	MaxCompletionTokens *int             `json:"max_completion_tokens,omitempty"`
-	Stream              bool             `json:"stream"`
-	StreamOptions       *StreamOptions   `json:"stream_options,omitempty"`
-	Tools               []Tool           `json:"tools,omitempty"`
-	ToolChoice          interface{}      `json:"tool_choice,omitempty"`
-	Stop                interface{}      `json:"stop,omitempty"`
-	StopTokenIDs        []int            `json:"stop_token_ids,omitempty"`
-	SkipSpecialTokens   bool             `json:"skip_special_tokens,omitempty"`
-	IgnoreEos           bool             `json:"ignore_eos,omitempty"`
-	NoStopTrim          bool             `json:"no_stop_trim,omitempty"`
-	FrequencyPenalty    *float32         `json:"frequency_penalty,omitempty"`
-	PresencePenalty     *float32         `json:"presence_penalty,omitempty"`
-	MinP                *float32         `json:"min_p,omitempty"`
-	RepetitionPenalty   *float32         `json:"repetition_penalty,omitempty"`
-	ResponseFormat      *ResponseFormat  `json:"response_format,omitempty"`
-	Seed                *int             `json:"seed,omitempty"`
-	Logprobs            bool             `json:"logprobs,omitempty"`
-	TopLogprobs         *int             `json:"top_logprobs,omitempty"`
-	User                string           `json:"user,omitempty"`
+	Messages            []ChatMessage   `json:"messages"`
+	Temperature         *float32        `json:"temperature,omitempty"`
+	TopP                *float32        `json:"top_p,omitempty"`
+	TopK                *int            `json:"top_k,omitempty"`
+	MaxCompletionTokens *int            `json:"max_completion_tokens,omitempty"`
+	Stream              bool            `json:"stream"`
+	StreamOptions       *StreamOptions  `json:"stream_options,omitempty"`
+	Tools               []Tool          `json:"tools,omitempty"`
+	ToolChoice          interface{}     `json:"tool_choice,omitempty"`
+	Stop                interface{}     `json:"stop,omitempty"`
+	StopTokenIDs        []int           `json:"stop_token_ids,omitempty"`
+	SkipSpecialTokens   bool            `json:"skip_special_tokens,omitempty"`
+	IgnoreEos           bool            `json:"ignore_eos,omitempty"`
+	NoStopTrim          bool            `json:"no_stop_trim,omitempty"`
+	FrequencyPenalty    *float32        `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float32        `json:"presence_penalty,omitempty"`
+	MinP                *float32        `json:"min_p,omitempty"`
+	RepetitionPenalty   *float32        `json:"repetition_penalty,omitempty"`
+	ResponseFormat      *ResponseFormat `json:"response_format,omitempty"`
+	Seed                *int            `json:"seed,omitempty"`
+	Logprobs            bool            `json:"logprobs,omitempty"`
+	TopLogprobs         *int            `json:"top_logprobs,omitempty"`
+	User                string          `json:"user,omitempty"`
 	// Rid is forwarded to the backend as the request id for log correlation
 	Rid *string `json:"rid,omitempty"`
 }
@@ -256,9 +277,12 @@ type Choice struct {
 
 // Message represents a message in the response
 type Message struct {
-	Role      string     `json:"role"`
-	Content   string     `json:"content"`
-	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// The thought a thinking model wrote apart from its answer, as the
+	// converter separates it; empty when the model wrote none.
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 }
 
 // ToolCall represents a tool call in the response
@@ -301,9 +325,11 @@ type StreamChoice struct {
 
 // MessageDelta represents incremental message updates
 type MessageDelta struct {
-	Role      string          `json:"role,omitempty"`
-	Content   string          `json:"content,omitempty"`
-	ToolCalls []ToolCallDelta `json:"tool_calls,omitempty"`
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+	// A piece of the thought, apart from the content.
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
 }
 
 // CreateChatCompletion creates a non-streaming chat completion with context support.
@@ -335,7 +361,21 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 	}
 	defer stream.Close()
 
+	return collectChatCompletion(stream)
+}
+
+// chunkSource is a stream of chat completion chunks, one JSON chunk per
+// RecvJSON, io.EOF at its end.
+type chunkSource interface {
+	RecvJSON() (string, error)
+}
+
+// collectChatCompletion reads a stream to its end into one non-streaming
+// response: the content, the reasoning and the tool calls of its choice added
+// up, the last finish reason, the last usage and identity the chunks carried.
+func collectChatCompletion(stream chunkSource) (*ChatCompletionResponse, error) {
 	var fullContent strings.Builder
+	var fullReasoning strings.Builder
 	var toolCalls toolCallAssembler
 	var finishReason string
 	var usage Usage
@@ -375,6 +415,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 			if choice.Delta.Content != "" {
 				fullContent.WriteString(choice.Delta.Content)
 			}
+			if choice.Delta.ReasoningContent != "" {
+				fullReasoning.WriteString(choice.Delta.ReasoningContent)
+			}
 			toolCalls.add(choice.Delta.ToolCalls)
 			if choice.FinishReason != "" {
 				finishReason = choice.FinishReason
@@ -387,9 +430,10 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 	}
 
 	message := Message{
-		Role:      "assistant",
-		Content:   fullContent.String(),
-		ToolCalls: toolCalls.toolCalls(),
+		Role:             "assistant",
+		Content:          fullContent.String(),
+		ReasoningContent: fullReasoning.String(),
+		ToolCalls:        toolCalls.toolCalls(),
 	}
 
 	if finishReason == "" {

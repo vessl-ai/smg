@@ -23,12 +23,13 @@ use openai_protocol::{
 
 use super::{
     chat::{self, ChatRouterContext},
-    context::{ResponsesComponents, SharedComponents},
+    context::ResponsesComponents,
     health,
     provider::ProviderRegistry,
     responses::route::{self as responses_route, ResponsesRouterContext},
 };
 use crate::{
+    error::bad_request,
     header_utils::extract_auth_header,
     known,
     metrics::{metrics_labels, Metrics},
@@ -65,7 +66,6 @@ pub struct OpenAIRouter {
     workers: Arc<dyn WorkerSource>,
     provider_registry: ProviderRegistry,
     healthy: AtomicBool,
-    shared_components: Arc<SharedComponents>,
     responses_components: Arc<ResponsesComponents>,
     retry_config: RetryConfig,
     realtime_registry: Arc<RealtimeRegistry>,
@@ -93,12 +93,7 @@ impl OpenAIRouter {
     pub async fn new(ctx: &ExternalContext) -> Result<Self, String> {
         let mcp_orchestrator = ctx.mcp_orchestrator("OpenAI")?;
 
-        let shared_components = Arc::new(SharedComponents {
-            client: ctx.client.clone(),
-        });
-
         let responses_components = Arc::new(ResponsesComponents {
-            shared: Arc::clone(&shared_components),
             mcp_orchestrator,
             mcp_format_registry: ctx.mcp_formats.clone(),
             response_storage: ctx.responses.clone(),
@@ -110,7 +105,6 @@ impl OpenAIRouter {
             workers: ctx.workers.clone(),
             provider_registry: ProviderRegistry::new(),
             healthy: AtomicBool::new(true),
-            shared_components,
             responses_components,
             retry_config: ctx.retry.clone(),
             realtime_registry: ctx.realtime.clone(),
@@ -165,7 +159,6 @@ impl ExternalRouter for OpenAIRouter {
         let deps = ChatRouterContext {
             workers: &self.workers,
             provider_registry: &self.provider_registry,
-            shared_components: &self.shared_components,
             retry_config,
         };
         chat::route_chat(&deps, headers, tenant_meta, body, model_id).await
@@ -282,10 +275,7 @@ impl ExternalRouter for OpenAIRouter {
                 {
                     return StatusCode::PAYLOAD_TOO_LARGE.into_response();
                 }
-                return crate::error::bad_request(
-                    "invalid_body",
-                    format!("Failed to read body: {e}"),
-                );
+                return bad_request("invalid_body", format!("Failed to read body: {e}"));
             }
         };
 

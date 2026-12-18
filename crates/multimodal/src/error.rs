@@ -22,15 +22,38 @@ pub enum TransformError {
     #[error("Shape error: {0}")]
     ShapeError(String),
 
-    /// The bytes the audio would decode to are over the cap `knob` sets: a
-    /// size refusal, which the decoder reports as
-    /// [`MediaConnectorError::DecodedTooLarge`].
-    #[error("decoded audio payload is {bytes} bytes, exceeding {knob}={limit}")]
+    /// The storage of a media buffer (a processor's output, decoded audio or a
+    /// resampler's buffer) could not be reserved: the allocator refused it, or
+    /// its size passes what a `Vec` can hold. It prints as a `ShapeError` does.
+    #[error("Shape error: {0}")]
+    ReserveRefused(String),
+
+    /// A managed caller could not admit this allocation in its CPU budget.
+    #[error("{0}")]
+    CpuBudgetExhausted(String),
+
+    /// The bytes the audio would decode to, or a resample of it would hold,
+    /// are over the cap `knob` sets: a size refusal. `stage` names what was
+    /// measured: `"decoded"`, which the decoder reports as
+    /// [`MediaConnectorError::DecodedTooLarge`], or `"resampled"`, which
+    /// stays a transform error of preprocessing with the same code.
+    #[error("{stage} audio payload is {bytes} bytes, exceeding {knob}={limit}")]
     DecodedTooLarge {
+        stage: &'static str,
         bytes: usize,
         limit: usize,
         knob: &'static str,
     },
+}
+
+impl TransformError {
+    /// Refuses a batch with no item: `Err(EmptyBatch)`.
+    pub(crate) fn if_empty<T>(batch: &[T]) -> Result<(), Self> {
+        if batch.is_empty() {
+            return Err(Self::EmptyBatch);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -106,6 +129,9 @@ pub enum MediaConnectorError {
     DataUrl(String),
     #[error("{media} input payload exceeds the maximum size of {limit} bytes")]
     PayloadTooLarge { media: &'static str, limit: usize },
+    /// The caller's shared allowance cannot hold the next media buffer.
+    #[error("{0}")]
+    InputBudgetExhausted(String),
     /// The bytes the media would decode to are over the cap `knob` sets
     /// (`SMG_VIDEO_MAX_DECODED_BYTES`, `SMG_AUDIO_MAX_DECODED_BYTES`): a size
     /// refusal, the request's own
@@ -118,6 +144,14 @@ pub enum MediaConnectorError {
         limit: usize,
         knob: &'static str,
     },
+    /// The pixel tensors the request's images would put on the wire are
+    /// longer than one gRPC message carries (its four-byte length prefix): a
+    /// size refusal, the request's own ([`MediaFault::Client`],
+    /// [`MediaErrorCode::TooLarge`]), answered by fewer or smaller images.
+    #[error(
+        "the request's images would be {bytes} bytes of pixel tensors on the wire, over the {limit}-byte message cap; send fewer or smaller images"
+    )]
+    PixelsOverWireCap { bytes: usize, limit: usize },
     /// The list of a video's picks would be longer than the decoder's
     /// process can be given in one argument: a size refusal, the request's
     /// own ([`MediaFault::Client`], [`MediaErrorCode::TooLarge`]), answered
@@ -133,8 +167,9 @@ pub enum MediaConnectorError {
     #[error("media decode task failed: {0}")]
     Blocking(#[from] tokio::task::JoinError),
     /// This process's own I/O after the bytes arrived: the scratch file a
-    /// decoder reads from, the pipe of the decoder process it runs (see
-    /// [`MediaFault::Internal`]); never the request's or the media host's.
+    /// decoder reads from, the pipe of the decoder process it runs, the
+    /// storage of its decoded samples (see [`MediaFault::Internal`]); never
+    /// the request's or the media host's.
     #[error("I/O error while decoding media: {0}")]
     DecodeIo(#[source] std::io::Error),
     /// A decoder this process cannot run: not installed, not executable, or
@@ -204,20 +239,33 @@ pub enum MediaFault {
 /// media code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaErrorCode {
-    /// `media_fetch_failed`: the media could not be fetched or read: a URL
-    /// that cannot be parsed or is not allowed, a host that cannot be
-    /// resolved or does not deliver within the fetch budget, an origin that
-    /// refuses or fails, a transfer that broke, a payload that is not the
-    /// media it claims to be, a media parameter out of range.
+    /// `invalid_multimodal_request`: the request's media is refused as the
+    /// request sent it, under the code the media stage already answers a
+    /// modality the model does not take: a data URL that is malformed or not
+    /// base64, a payload that is not the media it claims to be, a URL that
+    /// does not parse or names no host, a host the policy refuses by name or
+    /// by the address it resolves to, a local path outside the allow list, a
+    /// media parameter out of range (`fps`, `max_long_side_pixel`), a decode
+    /// over the work bound (`SMG_VIDEO_MAX_DECODE_PIXELS`) or over the
+    /// decoder's time budget. Not a host's trouble: the request itself is
+    /// what to fix; a video's message says what fits (a shorter clip, a
+    /// smaller frame budget). How long a decode takes also depends on this
+    /// side's load, so the code is not a promise that a retry can never help.
+    InvalidRequest,
+    /// `media_fetch_failed`: a fetch or read that was attempted failed: a
+    /// host that cannot be resolved or does not deliver within the fetch
+    /// budget, an origin that refuses or fails, a transfer that broke, a
+    /// redirect the policy refuses or too many of them, a local file the
+    /// request names that could not be read.
     FetchFailed,
     /// `media_too_large`: the media is over a size cap: its input bytes
     /// ([`MediaConnectorError::PayloadTooLarge`]), the bytes it would decode
     /// to ([`MediaConnectorError::DecodedTooLarge`]: a video's frames, an
     /// audio clip's samples), the frame list a video's picks would need
     /// ([`MediaConnectorError::FrameListTooLong`]), or the image decoder's
-    /// own limits. A bound on
-    /// decode work rather than on size (`SMG_VIDEO_MAX_DECODE_PIXELS`) is
-    /// not one: a clip over it is a fetch failure.
+    /// own limits. A bound on decode work rather than on size
+    /// (`SMG_VIDEO_MAX_DECODE_PIXELS`) is not one: a clip over it is refused
+    /// as sent, `invalid_multimodal_request`.
     TooLarge,
 }
 
@@ -225,6 +273,7 @@ impl MediaErrorCode {
     /// The code as the envelope spells it.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::InvalidRequest => "invalid_multimodal_request",
             Self::FetchFailed => "media_fetch_failed",
             Self::TooLarge => "media_too_large",
         }
@@ -232,7 +281,7 @@ impl MediaErrorCode {
 
     /// The code spelled `code`, if it is one.
     pub fn parse(code: &str) -> Option<Self> {
-        [Self::FetchFailed, Self::TooLarge]
+        [Self::InvalidRequest, Self::FetchFailed, Self::TooLarge]
             .into_iter()
             .find(|candidate| candidate.as_str() == code)
     }
@@ -241,12 +290,19 @@ impl MediaErrorCode {
 impl MediaConnectorError {
     /// How the public API names this error; see [`MediaErrorCode`]. A size
     /// refusal is told apart from every other failure of the media, so a
-    /// client can tell what to shrink from what to re-host.
+    /// client can tell what to shrink from what to re-host; media refused as
+    /// the request sent it (a malformed reference or payload, a host the
+    /// policy refuses, a parameter out of range) is told apart from a fetch
+    /// that was attempted and failed, so a client can tell what to fix in
+    /// the request from what to retry. A failure of this process's own
+    /// ([`MediaFault::Internal`]) is answered with no media code; its value
+    /// here is not read.
     pub fn code(&self) -> MediaErrorCode {
         match self {
             Self::PixelBudgetExceeded { .. }
             | Self::PayloadTooLarge { .. }
             | Self::DecodedTooLarge { .. }
+            | Self::PixelsOverWireCap { .. }
             | Self::FrameListTooLong { .. }
             | Self::Image(image::ImageError::Limits(_)) => MediaErrorCode::TooLarge,
             Self::InvalidImageLongSideCap { .. }
@@ -258,20 +314,21 @@ impl MediaConnectorError {
             | Self::InvalidUrl(_)
             | Self::DisallowedDomain(_)
             | Self::DisallowedAddress { .. }
-            | Self::UnresolvableHost { .. }
-            | Self::DisallowedRedirect { .. }
-            | Self::TooManyRedirects { .. }
             | Self::DisallowedLocalPath(_)
-            | Self::Http(_)
-            | Self::Io(_)
             | Self::Base64Decode(_)
             | Self::DataUrl(_)
-            | Self::Blocking(_)
-            | Self::DecodeIo(_)
-            | Self::DecoderUnavailable(_)
             | Self::Image(_)
             | Self::AudioDecode(_)
-            | Self::VideoDecode(_)
+            | Self::VideoDecode(_) => MediaErrorCode::InvalidRequest,
+            Self::UnresolvableHost { .. }
+            | Self::DisallowedRedirect { .. }
+            | Self::TooManyRedirects { .. }
+            | Self::Http(_)
+            | Self::Io(_)
+            | Self::Blocking(_)
+            | Self::InputBudgetExhausted(_)
+            | Self::DecodeIo(_)
+            | Self::DecoderUnavailable(_)
             | Self::Timeout { .. } => MediaErrorCode::FetchFailed,
         }
     }
@@ -285,9 +342,10 @@ impl MediaConnectorError {
         match self {
             Self::Http(http) => http_fault(http),
             Self::Timeout { .. } => MediaFault::Transient,
-            Self::Blocking(_) | Self::DecodeIo(_) | Self::DecoderUnavailable(_) => {
-                MediaFault::Internal
-            }
+            Self::Blocking(_)
+            | Self::DecodeIo(_)
+            | Self::DecoderUnavailable(_)
+            | Self::InputBudgetExhausted(_) => MediaFault::Internal,
             Self::InvalidImageLongSideCap { .. }
             | Self::InvalidSglangLongSideCap { .. }
             | Self::InvalidMaxLongSidePixel { .. }
@@ -307,6 +365,7 @@ impl MediaConnectorError {
             | Self::PixelBudgetExceeded { .. }
             | Self::PayloadTooLarge { .. }
             | Self::DecodedTooLarge { .. }
+            | Self::PixelsOverWireCap { .. }
             | Self::FrameListTooLong { .. }
             | Self::Image(_)
             | Self::AudioDecode(_)
@@ -491,17 +550,104 @@ mod tests {
                 host: "media.invalid".to_string(),
                 source: std::io::Error::from(std::io::ErrorKind::NotFound),
             },
-            MediaConnectorError::VideoDecode("not a video".to_string()),
             MediaConnectorError::DecodeIo(std::io::Error::other("no space left on device")),
         ] {
             assert_eq!(error.code(), MediaErrorCode::FetchFailed, "{error}");
         }
-        for code in [MediaErrorCode::FetchFailed, MediaErrorCode::TooLarge] {
+        for code in [
+            MediaErrorCode::InvalidRequest,
+            MediaErrorCode::FetchFailed,
+            MediaErrorCode::TooLarge,
+        ] {
             assert_eq!(MediaErrorCode::parse(code.as_str()), Some(code));
         }
         assert_eq!(MediaErrorCode::FetchFailed.as_str(), "media_fetch_failed");
         assert_eq!(MediaErrorCode::TooLarge.as_str(), "media_too_large");
         assert_eq!(MediaErrorCode::parse("media_ref_too_large"), None);
+    }
+
+    /// Media refused as the request sent it (a malformed data URL or
+    /// payload, a reference that does not parse or names a host the policy
+    /// refuses, a media parameter out of range) is the request's own fault
+    /// under the media stage's `invalid_multimodal_request`, apart from a
+    /// fetch or read that was attempted and failed (`media_fetch_failed`),
+    /// so a client can tell what to fix in the request from what to retry
+    /// or re-host.
+    #[test]
+    fn media_refused_as_sent_has_the_media_stages_code() {
+        for error in [
+            MediaConnectorError::InvalidMaxLongSidePixel {
+                value: 0,
+                factor: 28,
+            },
+            MediaConnectorError::InvalidSampleFps {
+                value: -1.0,
+                min: 0.2,
+                max: 5.0,
+            },
+            MediaConnectorError::InvalidImageLongSideCap { value: 0 },
+            MediaConnectorError::InvalidVideoLongSideCap {
+                value: 100,
+                factor: 28,
+                min: 150,
+                max: 3584,
+            },
+            MediaConnectorError::InvalidUrl("not a url".to_string()),
+            MediaConnectorError::DisallowedDomain("other.example".to_string()),
+            MediaConnectorError::DisallowedAddress {
+                host: "127.0.0.1".to_string(),
+                address: IpAddr::from([127, 0, 0, 1]),
+                class: "loopback",
+            },
+            MediaConnectorError::DisallowedLocalPath("/etc/hostname".to_string()),
+            MediaConnectorError::Base64Decode(base64::DecodeError::InvalidByte(0, b'!')),
+            MediaConnectorError::DataUrl("missing comma in data url".to_string()),
+            MediaConnectorError::Image(image::ImageError::Decoding(
+                image::error::DecodingError::new(
+                    image::error::ImageFormatHint::Unknown,
+                    "the image format could not be determined",
+                ),
+            )),
+            MediaConnectorError::AudioDecode("not audio".to_string()),
+            MediaConnectorError::VideoDecode("not a video".to_string()),
+            // The decode-work bound and the decoder's time budget ride the
+            // same catch-all variants: refused as sent, on purpose.
+            MediaConnectorError::VideoDecode(
+                "video decode work 1200000000 pixels exceeds SMG_VIDEO_MAX_DECODE_PIXELS 400000000; \
+                 a shorter clip or a smaller frame budget fits it"
+                    .to_string(),
+            ),
+            MediaConnectorError::AudioDecode("ffmpeg timed out after 30 seconds".to_string()),
+        ] {
+            assert_eq!(error.code(), MediaErrorCode::InvalidRequest, "{error}");
+            assert_eq!(error.fault(), MediaFault::Client, "{error}");
+        }
+        for error in [
+            MediaConnectorError::UnresolvableHost {
+                host: "media.invalid".to_string(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            },
+            MediaConnectorError::DisallowedRedirect {
+                url: "http://media.example/a.png".to_string(),
+                target: "http://10.0.0.5/a.png".to_string(),
+                reason: "private".to_string(),
+            },
+            MediaConnectorError::TooManyRedirects {
+                url: "http://media.example/a.png".to_string(),
+                limit: 10,
+            },
+            MediaConnectorError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            MediaConnectorError::Timeout {
+                url: "https://media.example/clip.mp4".to_string(),
+                budget: Duration::from_secs(30),
+            },
+        ] {
+            assert_eq!(error.code(), MediaErrorCode::FetchFailed, "{error}");
+        }
+        assert_eq!(
+            MediaErrorCode::InvalidRequest.as_str(),
+            "invalid_multimodal_request"
+        );
     }
 
     /// A decode task that never answers is this process's fault.

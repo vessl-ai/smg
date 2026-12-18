@@ -30,12 +30,7 @@ pub(super) struct DeepseekV41VisionSpec;
 
 impl DeepseekV41VisionSpec {
     fn image_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        metadata
-            .config_u32(&["image_token_id"])
-            .map(|id| id as TokenId)
-            .ok_or_else(|| ModelRegistryError::MissingConfigField {
-                field: "image_token_id".to_string(),
-            })
+        metadata.config_token_id("image_token_id")
     }
 }
 
@@ -119,10 +114,7 @@ impl ModelProcessorSpec for DeepseekV41VisionSpec {
             Modality::Image => Ok(Box::new(DeepseekV41Processor::from_preprocessor_config(
                 preprocessor_config,
             ))),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -251,6 +243,32 @@ mod tests {
             config: &v4,
         };
         assert!(!DeepseekV41VisionSpec.matches(&v4_metadata));
+    }
+
+    /// The registry's first match: the 1214 id names the family, and a served
+    /// name no list holds is picked by the checkpoint's `model_type`.
+    #[test]
+    fn the_registry_picks_deepseek_v41_for_1214_and_for_any_served_name_of_its_checkpoint() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let checkpoint = json!({"model_type": "deepseek_v41", "image_token_id": IMAGE_TOKEN_ID});
+        let neutral = json!({});
+        let registry = crate::registry::ModelRegistry::new();
+        for (model_id, config) in [
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", &neutral),
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", &checkpoint),
+            ("served-vision-model", &checkpoint),
+        ] {
+            let metadata = ModelMetadata {
+                model_id,
+                tokenizer: &tokenizer,
+                config,
+            };
+            assert_eq!(
+                registry.lookup(&metadata).map(|spec| spec.name()),
+                Some("deepseek_v41"),
+                "{model_id} {config}"
+            );
+        }
     }
 
     #[test]

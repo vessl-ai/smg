@@ -10,15 +10,26 @@
 //! the inputs this pipeline precomputes, so the pipeline refuses them itself,
 //! on the per-item feature token count the placeholder expansion uses
 //! (nothing is counted twice), with the item's size and the budget in the
-//! same units. The worker-side pipeline takes the budget from its launcher;
+//! same units. An image is held to the budget twice: on the count its
+//! header's size alone gives, before any of its batch is decoded or any
+//! tensor built (a family whose crops grow with the plan writes hundreds of
+//! megabytes for an item the engine then never places), and on the count its
+//! preprocessing produced; a video or audio item, whose count comes from the
+//! sampled frames or the decoded length, on the produced count alone. The
+//! worker-side pipeline takes the budget from its launcher;
 //! the gateway's own placement takes the smallest a model's workers
 //! advertise, as it does the per-request item limits ([`super::item_limits`]).
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
-use llm_multimodal::{MediaItemInfo, Modality};
+use llm_multimodal::{
+    EncoderDtype, ImageFrame, MediaConnectorError, MediaItemInfo, Modality, TransformError,
+    VisionPreProcessor,
+};
+use smg_worker::identity::basic::Worker;
 
-use crate::worker::{Worker, WorkerRegistry};
+use super::capability::media_facts;
+use crate::routers::common::snapshot::WorkerRegistry;
 
 /// Worker label carrying the engine's encoder budget in feature tokens: the
 /// vLLM servicer's `GetServerInfo.mm_encoder_budget` (the "budget of N
@@ -43,10 +54,15 @@ fn worker_encoder_budget(worker: &dyn Worker) -> Option<usize> {
 /// The smallest encoder budget any registered worker of `model_id`
 /// advertises (healthy or not: a health flap must not move a model's bound
 /// request to request); `None` when none advertises one, which leaves an
-/// item's size to the engine, as before.
+/// item's size to the engine, as before. The model's membership snapshot
+/// keeps the answer ([`media_facts`]).
 pub(crate) fn engine_encoder_budget(registry: &WorkerRegistry, model_id: &str) -> Option<usize> {
-    registry
-        .get_by_model(model_id)
+    media_facts(registry, model_id, |facts| facts.encoder_budget)
+}
+
+/// The rule of [`engine_encoder_budget`] over the members of one snapshot.
+pub(super) fn encoder_budget_over(workers: &[Arc<dyn Worker>]) -> Option<usize> {
+    workers
         .iter()
         .filter_map(|worker| worker_encoder_budget(worker.as_ref()))
         .min()
@@ -132,108 +148,97 @@ pub(crate) fn check_item_feature_budget(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use llm_multimodal::VideoSamplingInfo;
-
-    use super::*;
-    use crate::worker::{
-        test_support::{grpc_worker, registry_with},
-        RuntimeType,
-    };
-
-    const MODEL: &str = "vision-model";
-
-    fn worker(url: &str, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
-        grpc_worker(url, MODEL, RuntimeType::Vllm, labels)
-    }
-
-    fn sampled(frames: usize) -> MediaItemInfo {
-        MediaItemInfo {
-            video_sampling: Some(VideoSamplingInfo {
-                source_fps: 30.0,
-                frame_indices: (0..frames).collect(),
-            }),
+/// Hold every image of a batch to the engine's budget before any of the
+/// batch is decoded or any tensor built, on the count its size alone gives:
+/// the size the header promised (`ImageFrame::size`, the dimensions the
+/// decode produces) through the processor's own size-to-count rule
+/// (`calculate_num_tokens`, the rule its preprocessing applies to the same
+/// size); the first image above the budget is the refusal, with the numbers
+/// and words of [`check_item_feature_budget`]. `None` is no budget. A size
+/// the processor's rule refuses is not counted: the first one, in request
+/// order, is handed back, so the caller refuses it in the preprocessing's
+/// own words and the rule is asked once for an image. A header with a side
+/// of zero is not handed back: no image has one, and it is left to the
+/// decode and the preprocessing.
+pub(crate) fn check_image_size_feature_budget(
+    processor: &dyn VisionPreProcessor,
+    images: &[Arc<ImageFrame>],
+    budget: Option<usize>,
+) -> Result<Option<TransformError>, ItemOverEncoderBudget> {
+    let mut refused = None;
+    for (index, image) in images.iter().enumerate() {
+        let size = image.size();
+        match processor.calculate_num_tokens(size.width, size.height) {
+            Ok(feature_tokens) => {
+                if let Some(budget) = budget.filter(|budget| feature_tokens > *budget) {
+                    return Err(ItemOverEncoderBudget {
+                        modality: Modality::Image,
+                        position: index + 1,
+                        count: images.len(),
+                        feature_tokens,
+                        sampled_frames: None,
+                        budget,
+                    });
+                }
+            }
+            Err(error) if refused.is_none() && size.width != 0 && size.height != 0 => {
+                refused = Some(error);
+            }
+            Err(_) => {}
         }
     }
-
-    /// One token over the budget is refused, with the item's size, its
-    /// sampled frames and the budget in the message; at the budget, and
-    /// under it, the item is admitted; no budget admits everything.
-    #[test]
-    fn an_item_one_token_over_the_budget_is_refused_naming_both_numbers() {
-        let items = [sampled(600), sampled(900)];
-        let error =
-            check_item_feature_budget(Modality::Video, &[156_600, 192_001], &items, Some(192_000))
-                .unwrap_err();
-        assert_eq!(
-            error,
-            ItemOverEncoderBudget {
-                modality: Modality::Video,
-                position: 2,
-                count: 2,
-                feature_tokens: 192_001,
-                sampled_frames: Some(900),
-                budget: 192_000,
-            }
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains("video item 2 of 2 is 192001 feature tokens (900 sampled frames)"),
-            "{message}"
-        );
-        assert!(message.contains("192000-token encoder budget"), "{message}");
-        assert!(message.contains("fewer frames"), "{message}");
-        assert!(check_item_feature_budget(
-            Modality::Video,
-            &[156_600, 192_000],
-            &items,
-            Some(192_000)
-        )
-        .is_ok());
-        assert!(
-            check_item_feature_budget(Modality::Video, &[156_600, 192_001], &items, None).is_ok()
-        );
-        // An image names no frames and asks for a smaller image.
-        let error = check_item_feature_budget(
-            Modality::Image,
-            &[577],
-            &[MediaItemInfo::default()],
-            Some(576),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "image item 1 of 1 is 577 feature tokens, above the 576-token encoder budget the \
-             engine can place for one item; send a smaller image"
-        );
-        // The refusal is found at any depth of an error chain.
-        let wrapped = anyhow::Error::new(error).context("Failed to process the plan");
-        assert!(ItemOverEncoderBudget::is(&wrapped));
-        assert!(!ItemOverEncoderBudget::is(&anyhow::anyhow!(
-            "something else"
-        )));
-    }
-
-    /// A model's budget is the smallest its workers advertise; a worker
-    /// without the label (or with a value that is no count) does not count,
-    /// and a model without any has no budget here.
-    #[test]
-    fn a_models_budget_is_the_smallest_its_workers_advertise() {
-        let registry = registry_with(vec![
-            worker("http://w1:50051", &[(MM_ENCODER_BUDGET_LABEL, "200000")]),
-            worker("http://w2:50051", &[(MM_ENCODER_BUDGET_LABEL, " 192000 ")]),
-            worker("http://w3:50051", &[(MM_ENCODER_BUDGET_LABEL, "none")]),
-            worker("http://w4:50051", &[]),
-        ]);
-        assert_eq!(engine_encoder_budget(&registry, MODEL), Some(192_000));
-        assert_eq!(engine_encoder_budget(&registry, "other-model"), None);
-        let unlabelled = registry_with(vec![
-            worker("http://w5:50051", &[]),
-            worker("http://w6:50051", &[(MM_ENCODER_BUDGET_LABEL, "0")]),
-        ]);
-        assert_eq!(engine_encoder_budget(&unlabelled, MODEL), None);
-    }
+    Ok(refused)
 }
+
+/// The longest message the gRPC framing carries: its length prefix is four
+/// bytes, and tonic refuses a longer message on whichever side encodes it
+/// (`Cannot return body with more than 4GB`), the request's own size.
+pub(crate) const WIRE_MESSAGE_CAP: usize = u32::MAX as usize;
+
+/// Hold a batch of images to the wire's own cap before any of the batch is
+/// decoded or any tensor built, where the caller resolved one (`cap`:
+/// [`WIRE_MESSAGE_CAP`] where the pixels ride inline in the gateway's own
+/// gRPC message, `None` where they travel beside it or the caller cannot
+/// tell, and then nothing is refused here: the framing itself answers a
+/// message it cannot carry): the pixel tensors they would put in one
+/// Generate request, planned from the size each header promised through the
+/// processor's own size-to-elements rule (`image_input_elements`) at the
+/// width the wire writes an element in (`wire_dtype`; when the plan does not
+/// know it yet, the processor's own bytes for one that emits pixel bytes and
+/// the narrowest float width the engines take, two bytes, otherwise, so the
+/// bound refuses only what no serialization could carry), must stay within
+/// the cap. The message's other fields are not counted: a
+/// request the pixels alone leave within the cap by a hair is refused by the
+/// framing itself, as the request's own size. An image the processor plans
+/// no element count for is not counted either.
+pub(crate) fn check_image_wire_cap(
+    processor: &dyn VisionPreProcessor,
+    images: &[Arc<ImageFrame>],
+    wire_dtype: Option<EncoderDtype>,
+    cap: Option<usize>,
+) -> Result<(), MediaConnectorError> {
+    let Some(cap) = cap else {
+        return Ok(());
+    };
+    let element_size = wire_dtype.map_or_else(
+        || if processor.emits_pixel_bytes() { 1 } else { 2 },
+        EncoderDtype::element_size,
+    );
+    let bytes = images
+        .iter()
+        .filter_map(|image| {
+            let size = image.size();
+            processor.image_input_elements(size.width, size.height)
+        })
+        .fold(0usize, |total, elements| {
+            total.saturating_add(elements.saturating_mul(element_size))
+        });
+    if bytes > cap {
+        return Err(MediaConnectorError::PixelsOverWireCap { bytes, limit: cap });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/multimodal/encoder_budget/tests.rs"]
+mod tests;

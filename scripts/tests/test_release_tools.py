@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -360,13 +361,14 @@ class Sandbox:
         """The v1.13.0 tree, tagged and pushed, then two commits of development on main."""
         self.put(
             "Cargo.toml",
-            '[workspace]\nmembers = ["model_gateway", "crates/tool_parser"]\n\n'
-            '[workspace.dependencies]\ntool-parser = { version = "0.5.0", path = "crates/tool_parser" }\n',
+            '[workspace]\nmembers = ["model_gateway", "crates/symphony"]\n\n'
+            '[workspace.dependencies]\nsmg-symphony = { version = "0.5.0", path = "crates/symphony" }\n',
         )
         self.put("model_gateway/Cargo.toml", versioned("smg", "1.13.0"))
         self.put("model_gateway/src/main.rs", 'fn main() {\n    println!("one");\n}\n')
-        self.put("crates/tool_parser/Cargo.toml", versioned("tool-parser", "0.5.0"))
-        self.put("crates/tool_parser/src/lib.rs", "pub fn parse() {}\n")
+        self.put("model_gateway/src/cli/mod.rs", 'fn read_args() {\n    println!("one");\n}\n')
+        self.put("crates/symphony/Cargo.toml", versioned("smg-symphony", "0.5.0"))
+        self.put("crates/symphony/src/lib.rs", "pub fn parse() {}\n")
         # a crate the checker lists that cargo never publishes (the real one is a generator's scaffold)
         self.put(
             "clients/openapi-gen/Cargo.toml",
@@ -383,6 +385,7 @@ class Sandbox:
         )
         self.put("grpc_servicer/servicer.py", "x = 1\n")
         self.put("bindings/golang/Cargo.toml", versioned("smg-golang", "1.13.0"))
+        self.put("bindings/golang/go.mod", f"module {GO_MODULE}\n\ngo 1.24.0\n")
         self.put("bindings/python/Cargo.toml", versioned("smg-python", "1.13.0"))
         self.put("bindings/python/pyproject.toml", '[project]\nname = "smg"\nversion = "1.13.0"\n')
         self.put("bindings/python/src/smg/version.py", '__version__ = "1.13.0"\n')
@@ -404,8 +407,8 @@ class Sandbox:
         self.git("tag", "v1.13.0")
         self.git("push", "--quiet", "origin", "main", "--tags")
         self.commit_main(
-            "feat(tool_parser): more",
-            "crates/tool_parser/src/lib.rs",
+            "feat(symphony): more",
+            "crates/symphony/src/lib.rs",
             "pub fn parse() {}\npub fn more() {}\n",
         )
         self.commit_main(
@@ -455,9 +458,9 @@ def test_cut_creates_the_branch_and_the_bump_commit(repo: Sandbox) -> None:
         assert repo.version_of(path, branch) == "1.14.0-rc.1", path
         assert repo.version_of(path) == "1.13.0", f"{path}: main's tree is untouched"
     assert (
-        repo.version_of("crates/tool_parser/Cargo.toml", branch) == "0.6.0"
+        repo.version_of("crates/symphony/Cargo.toml", branch) == "0.6.0"
     )  # a feat since v1.13.0: minor
-    assert 'tool-parser = { version = "0.6.0"' in repo.read("Cargo.toml", branch)
+    assert 'smg-symphony = { version = "0.6.0"' in repo.read("Cargo.toml", branch)
     message = repo.git("log", "-1", "--format=%B", branch)
     assert message.startswith("chore(release): bump versions for v1.14.0-rc.1\n")
     assert "Signed-off-by: Release Owner <owner@example.invalid>" in message
@@ -565,6 +568,72 @@ def test_cut_refreshes_the_lock_file_through_cargo(repo: Sandbox) -> None:
     assert done.returncode == 1 and "Cargo.lock needs a refresh" in done.stderr
 
 
+HARNESS_LOCK = "bench/harness/Cargo.lock"
+
+
+def harness_lock(version: str) -> str:
+    """A standalone lock file (a workspace of its own) that records the workspace crate smg-symphony by path."""
+    return f'version = 4\n\n[[package]]\nname = "smg-symphony"\nversion = "{version}"\n'
+
+
+def test_a_bump_refreshes_every_lock_file_that_records_a_workspace_crate(repo: Sandbox) -> None:
+    """A tracked lock file outside the root that records a workspace crate is refreshed through its own manifest
+    after the root's, by the branch's bump and main's move alike; a failed refresh names it among the finish lines.
+    A lock file that records no workspace crate is left alone."""
+    topic = "chore/main-versions-1.15.0-dev"
+    repo.commit_main("chore: a lock file", "Cargo.lock", "# lock\n")
+    repo.commit_main("chore: the harness lock", HARNESS_LOCK, harness_lock("0.5.0"))
+    other = 'version = 4\n\n[[package]]\nname = "other"\nversion = "0.1.0"\n'
+    repo.commit_main("chore: another lock", "bench/other/Cargo.lock", other)
+    # cargo writes the harness lock from the manifest, and fails it on main's move
+    refresh = (
+        "for arg; do\n"
+        '  [ "${previous:-}" = --manifest-path ] && manifest=$arg\n'
+        "  previous=$arg\n"
+        "done\n"
+        '[ -n "${manifest:-}" ] || exit 0\n'
+        f'[ "$(git branch --show-current)" != {topic} ] || exit 101\n'
+        "version=$(sed -n 's/^version = \"\\(.*\\)\"/\\1/p' crates/symphony/Cargo.toml)\n"
+        'printf \'version = 4\\n\\n[[package]]\\nname = "smg-symphony"\\nversion = "%s"\\n\' "$version"'
+        ' > "${manifest%Cargo.toml}Cargo.lock"\n'
+    )
+    (repo.bin / "cargo").write_text(CARGO_STUB + refresh)
+    done = repo.tool("cut", "1.14.0-rc.1", PUSH="1", check=False)
+    assert done.returncode == 1
+    harness = "cargo update --workspace --manifest-path bench/harness/Cargo.toml"
+    assert repo.cargo_log.read_text().splitlines() == [
+        "cargo update --workspace --offline",
+        f"{harness} --offline",
+        "cargo update --workspace --offline",
+        f"{harness} --offline",
+        harness,
+    ]
+    assert (
+        f"{harness} failed: {HARNESS_LOCK} does not follow the versions;"
+        f" the version edits sit on {topic}. Once the cause is fixed, finish by hand:"
+        in done.stderr
+    )
+    assert finish_lines(done.stderr)[:3] == [
+        "python3 scripts/release/sync_versions.py refs/heads/release/1.14 1.15.0-dev",
+        "cargo update --workspace",
+        harness,
+    ]
+    assert repo.read(HARNESS_LOCK, "release/1.14") == harness_lock("0.6.0").rstrip()
+    assert repo.read("bench/other/Cargo.lock", "release/1.14") == other.rstrip()
+
+
+def test_a_bump_stops_while_a_standalone_lock_file_records_an_old_version(repo: Sandbox) -> None:
+    """The bump checks the versions once the lock files are refreshed: a standalone lock file cargo left behind holds
+    it."""
+    repo.commit_main("chore: the harness lock", HARNESS_LOCK, harness_lock("0.5.0"))
+    done = repo.tool("cut", "1.14.0-rc.1", check=False)
+    assert done.returncode == 1
+    assert "the versions are still inconsistent" in done.stderr
+    assert repo.cargo_log.read_text().splitlines() == [
+        "cargo update --workspace --manifest-path bench/harness/Cargo.toml --offline"
+    ]
+
+
 def land_main_move(repo: Sandbox, dev: str) -> None:
     """The pull request a cut opened to move main 'merges': origin's main moves to the topic; the clone follows."""
     repo.git("push", "--quiet", "origin", f"refs/heads/chore/main-versions-{dev}:refs/heads/main")
@@ -586,8 +655,8 @@ def test_cut_moves_main_to_the_next_development_version_by_a_pull_request(repo: 
         assert repo.version_of(path, topic) == "1.15.0-dev", path
         assert repo.version_of(path, "release/1.14") == "1.14.0-rc.1", path
         assert repo.version_of(path) == "1.13.0", f"{path}: the checkout's main is untouched"
-    assert repo.version_of("crates/tool_parser/Cargo.toml", topic) == "0.6.0", "the branch's number"
-    assert 'tool-parser = { version = "0.6.0"' in repo.read("Cargo.toml", topic)
+    assert repo.version_of("crates/symphony/Cargo.toml", topic) == "0.6.0", "the branch's number"
+    assert 'smg-symphony = { version = "0.6.0"' in repo.read("Cargo.toml", topic)
     message = repo.git("log", "-1", "--format=%B", topic)
     assert message.startswith("chore(release): main reads 1.15.0-dev, above release/1.14\n")
     assert (
@@ -897,7 +966,7 @@ def test_a_failed_sync_of_the_move_names_the_finish_lines_and_they_complete_it(
     assert repo.git("rev-parse", f"{topic}~1") == repo.git("rev-parse", "origin/main")
     for path in VERSION_FILES:
         assert repo.version_of(path, topic) == "1.15.0-dev", path
-    assert repo.version_of("crates/tool_parser/Cargo.toml", topic) == "0.6.0"
+    assert repo.version_of("crates/symphony/Cargo.toml", topic) == "0.6.0"
     assert repo.gh_calls()[-1].startswith(f"gh pr create --base main --head {topic}")
 
 
@@ -1148,20 +1217,21 @@ def test_pick_refusals(repo: Sandbox) -> None:
 
 
 def test_pick_conflict_stops_with_the_steps_and_pick_pr_finishes(repo: Sandbox) -> None:
+    path = "model_gateway/src/cli/mod.rs"
     repo.cut()
     repo.git("switch", "--quiet", "release/1.14")
-    repo.put("model_gateway/src/main.rs", 'fn main() {\n    println!("branch only");\n}\n')
+    repo.put(path, 'fn read_args() {\n    println!("branch only");\n}\n')
     repo.git("commit", "--quiet", "-am", "fix(router): branch only")
     repo.land_on_release()
     four = repo.commit_main(
         "fix(router): four (#125)",
-        "model_gateway/src/main.rs",
-        'fn main() {\n    println!("four");\n}\n',
+        path,
+        'fn read_args() {\n    println!("four");\n}\n',
     )
     done = repo.tool("pick", "1.14", four, check=False)
     assert done.returncode == 1
     assert f"the pick of {four[:7]} (fix(router): four (#125)) conflicts on:" in done.stdout
-    assert "    model_gateway/src/main.rs" in done.stdout
+    assert f"    {path}" in done.stdout
     assert "git cherry-pick --continue" in done.stdout
     topic = f"pick/1.14-{four[:7]}"
     assert f"make release-pick-pr RELEASE=1.14 PICK={topic}" in done.stdout
@@ -1170,8 +1240,8 @@ def test_pick_conflict_stops_with_the_steps_and_pick_pr_finishes(repo: Sandbox) 
     )
     assert repo.git("rev-parse", "--abbrev-ref", "HEAD") == topic
     assert "still in progress" in repo.tool("pick-pr", "1.14", check=False).stderr
-    repo.put("model_gateway/src/main.rs", 'fn main() {\n    println!("four");\n}\n')
-    repo.git("add", "model_gateway/src/main.rs")
+    repo.put(path, 'fn read_args() {\n    println!("four");\n}\n')
+    repo.git("add", path)
     repo.git("cherry-pick", "--continue")
     assert f"(cherry picked from commit {four})" in repo.git("log", "-1", "--format=%B")
     # finished from main, the branch named: the pick branch may lack the release targets
@@ -1237,12 +1307,12 @@ def test_status_lists_what_main_has_and_the_branch_does_not(repo: Sandbox) -> No
         'fn main() {\n    println!("three");\n}\n',
     )
     other = repo.commit_main(
-        "feat(tool_parser): x (#124)", "crates/tool_parser/src/lib.rs", "pub fn x() {}\n"
+        "feat(symphony): x (#124)", "crates/symphony/src/lib.rs", "pub fn x() {}\n"
     )
     repo.tool("pick", "1.14", three)
     repo.land_on_release()
     out = repo.tool("status", "1.14").stdout
-    assert f"  {other[:7]} feat(tool_parser): x (#124)" in out
+    assert f"  {other[:7]} feat(symphony): x (#124)" in out
     assert three[:7] not in out.split("== on release/1.14")[0].split("== on origin/main")[1]
     assert "(1 commit(s))" in out
     assert "== versions: 1.14.0-rc.1" in out
@@ -1320,9 +1390,7 @@ def finished_release(repo: Sandbox) -> None:
         "model_gateway/src/main.rs",
         'fn main() {\n    println!("three");\n}\n',
     )
-    repo.commit_main(
-        "feat(tool_parser): x (#124)", "crates/tool_parser/src/lib.rs", "pub fn x() {}\n"
-    )
+    repo.commit_main("feat(symphony): x (#124)", "crates/symphony/src/lib.rs", "pub fn x() {}\n")
     repo.tool("pick", "1.14", three)
     repo.land_on_release()
     repo.tool("bump", "1.14.0")
@@ -1336,8 +1404,8 @@ def next_minor_cut(repo: Sandbox) -> None:
     repo.tool("bump-main", "1.14.0")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")  # the pull request merges
     repo.commit_main(
-        "fix(tool_parser): after the release (#125)",
-        "crates/tool_parser/src/lib.rs",
+        "fix(symphony): after the release (#125)",
+        "crates/symphony/src/lib.rs",
         "pub fn x() {}\npub fn after() {}\n",
     )
     repo.cut("1.15.0-rc.1")
@@ -1353,11 +1421,11 @@ def test_the_next_cut_compares_against_the_previous_final_on_its_own_branch(repo
     )  # the cut left the clone where it was; the test reads the branch
     for path in VERSION_FILES:
         assert repo.version_of(path) == "1.15.0-rc.1", path
-    # Against v1.14.0 (where tool-parser read 0.6.0): a feat and a fix since, so a minor bump.
+    # Against v1.14.0 (where smg-symphony read 0.6.0): a feat and a fix since, so a minor bump.
     # Against v1.13.0 (the newest tag reachable from main), 0.6.0 would read as already bumped
     # and the crate would ship 1.15 at the version crates.io already has.
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.7.0"
-    assert 'tool-parser = { version = "0.7.0"' in repo.read("Cargo.toml")
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.7.0"
+    assert 'smg-symphony = { version = "0.7.0"' in repo.read("Cargo.toml")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/release/1.15")
     tagged = repo.tool("tag", "1.15.0-rc.1", PUSH="1")
     assert "checking the versions at" in tagged.stderr and "against v1.14.0" in tagged.stderr
@@ -1380,8 +1448,8 @@ def test_a_cut_before_the_previous_releases_bump_main_merged_is_refused(repo: Sa
     and nothing would say so."""
     finished_release(repo)  # v1.14.0 on its branch; main still reads 1.13.0
     repo.commit_main(
-        "fix(tool_parser): after the release (#125)",
-        "crates/tool_parser/src/lib.rs",
+        "fix(symphony): after the release (#125)",
+        "crates/symphony/src/lib.rs",
         "pub fn x() {}\npub fn after() {}\n",
     )
     refused = repo.tool("cut", "1.15.0-rc.1", check=False)
@@ -1449,14 +1517,14 @@ def test_a_squash_landed_pick_is_read_as_picked_by_status_and_the_next_notes(rep
     repo.tool("bump-main", "1.14.0")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")  # the pull request merges
     repo.commit_main(
-        "fix(tool_parser): after the release (#125)",
-        "crates/tool_parser/src/lib.rs",
+        "fix(symphony): after the release (#125)",
+        "crates/symphony/src/lib.rs",
         "pub fn after() {}\n",
     )
     repo.cut("1.15.0-rc.1")
     notes = repo.tool("notes", "1.15.0-rc.1").stdout
     assert "fix(router): three" not in notes and "fix(router): four" not in notes
-    assert "- fix(tool_parser): after the release (#125)\n" in notes
+    assert "- fix(symphony): after the release (#125)\n" in notes
 
 
 def test_two_pick_pull_requests_against_one_branch_land_in_turn_without_a_conflict(
@@ -1471,7 +1539,7 @@ def test_two_pick_pull_requests_against_one_branch_land_in_turn_without_a_confli
         'fn main() {\n    println!("three");\n}\n',
     )
     four = repo.commit_main(
-        "fix(tool_parser): four (#126)", "crates/tool_parser/src/lib.rs", "pub fn four() {}\n"
+        "fix(symphony): four (#126)", "crates/symphony/src/lib.rs", "pub fn four() {}\n"
     )
     repo.tool("pick", "1.14", three)
     first = repo.git("rev-parse", "--abbrev-ref", "HEAD")
@@ -1490,7 +1558,7 @@ def test_two_pick_pull_requests_against_one_branch_land_in_turn_without_a_confli
     )
     assert (
         repo.read(f"scripts/release/picks/{four}", "origin/release/1.14")
-        == "fix(tool_parser): four (#126)"
+        == "fix(symphony): four (#126)"
     )
     assert "  (0 commit(s))" in repo.tool("status", "1.14").stdout
 
@@ -1502,8 +1570,8 @@ def test_notes_of_the_next_release_skip_the_fixes_picked_into_the_previous_one(
     out = repo.tool("notes", "1.15.0-rc.1").stdout
     assert "commits since v1.14.0 on `release/1.15`" in out
     assert "fix(router): three (#123)" not in out, "picked into 1.14.0 with -x: not news in 1.15"
-    assert "- feat(tool_parser): x (#124)\n" in out
-    assert "- fix(tool_parser): after the release (#125)\n" in out
+    assert "- feat(symphony): x (#124)\n" in out
+    assert "- fix(symphony): after the release (#125)\n" in out
     assert "fix(router): two" not in out, "shipped in 1.14.0"
 
 
@@ -1513,7 +1581,7 @@ def test_notes_group_the_merged_subjects_and_name_the_release_command(repo: Sand
     out = done.stdout
     assert out.startswith("# Shepherd Model Gateway v1.14.0\n")
     assert "commits since v1.13.0 on `release/1.14`" in out
-    assert "### Features\n\n- feat(tool_parser): more\n" in out
+    assert "### Features\n\n- feat(symphony): more\n" in out
     assert "### Fixes\n\n- fix(router): three (#123)\n- fix(router): two\n" in out
     assert "chore(release): bump versions" not in out
     assert "### Docker images\n\n- stub images for v1.14.0" in out
@@ -1563,8 +1631,8 @@ NOTED_PULLS: tuple[tuple[str, str | None], ...] = (
         " the `smg_kv_event_tail_depth` metric is removed.\n",
     ),
     (
-        "feat(python): Router takes parser (#207)",
-        "## Release note\n\n`Router(...)` takes `parser=`.\n",
+        "feat(python): Router takes a tool-call format (#207)",
+        "## Release note\n\n`Router(...)` takes `tool_call_parser=`.\n",
     ),
     (
         "feat(helm)!: the router runs as UID 65532 (#208)",
@@ -1687,10 +1755,12 @@ def test_notes_render_the_template_seeded_by_the_pull_requests_release_notes(
     assert "- Symphony reads the Llama 3.1 tool syntax. Under its own id. (#203)" in highlights, (
         "the list joined"
     )
-    assert "**Bindings and crates**\n\n- `Router(...)` takes `parser=`. (#207)" in highlights
+    assert (
+        "**Bindings and crates**\n\n- `Router(...)` takes `tool_call_parser=`. (#207)" in highlights
+    )
     assert "**Helm and deploy**\n\n- The chart runs the router as UID 65532. (#208)" in highlights
     assert (
-        "- feat(tool_parser): more <!-- AUTHOR: no pull request number in the subject: write the sentence or drop"
+        "- feat(symphony): more <!-- AUTHOR: no pull request number in the subject: write the sentence or drop"
         in highlights
     )
     assert "#215" not in highlights, "a note that says none seeds nothing"
@@ -1781,7 +1851,7 @@ def test_notes_name_the_packages_and_engines_at_the_tag(repo: Sandbox, tmp_path:
         in packages
     )
     assert (
-        "- The library crates moved to new versions: `tool-parser` 0.6.0 (from 0.5.0). <!-- AUTHOR: name"
+        "- The library crates moved to new versions: `smg-symphony` 0.6.0 (from 0.5.0). <!-- AUTHOR: name"
         in packages
     )
     assert "Building from source" not in packages, "no rust-version in this tree: no line"
@@ -2137,6 +2207,9 @@ def test_notes_refresh_reads_every_body_again_and_a_cut_cache_file_is_read_again
 # --- publish-plan ----------------------------------------------------------------------------
 
 
+GO_MODULE = "github.com/smg-project/smg/bindings/golang"  # what bindings/golang/go.mod declares
+
+
 def plan_items(out: str) -> list[int]:
     """The numbers of a publishing plan's items, in the order printed."""
     return [int(line.split(".", 1)[0]) for line in out.splitlines() if re.match(r"\d+\. ", line)]
@@ -2158,7 +2231,8 @@ def test_publish_plan_prints_the_dispatches_and_runs_nothing(repo: Sandbox) -> N
     assert "gh workflow run release-engine-docker.yml --ref v1.14.0 -f engine=vllm" in out
     assert "gh workflow run release-go.yml --ref v1.14.0 -f version=1.14.0" in out
     assert "smg==1.14.0," in out and "and latest" in out
-    assert "     smg 1.14.0\n" in out and "     tool-parser 0.6.0\n" in out
+    assert "-ol9 appended = the Oracle Linux 9 router for linux/amd64" in out
+    assert "     smg 1.14.0\n" in out and "     smg-symphony 0.6.0\n" in out
     assert "openapi-gen" not in out, (
         "a crate with publish = false is never published: not in the plan"
     )
@@ -2166,7 +2240,7 @@ def test_publish_plan_prints_the_dispatches_and_runs_nothing(repo: Sandbox) -> N
         "a crate with publish = [] is never published either: not in the plan"
     )
     assert "publish = false or publish = [] is never published and not listed" in out
-    assert plan_items(out) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert plan_items(out) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_publish_plan_leaves_pypi_and_crates_io_out_of_a_candidate(repo: Sandbox) -> None:
@@ -2183,9 +2257,31 @@ def test_publish_plan_leaves_pypi_and_crates_io_out_of_a_candidate(repo: Sandbox
     for workflow in ("release-pypi.yml", "release-crates.yml", "release-grpc.yml"):
         assert f"gh workflow run {workflow}" not in out, workflow
     assert "A candidate is never published to PyPI or crates.io" in out
-    assert "smg==" not in out and "tool-parser" not in out
+    assert "smg==" not in out and "smg-symphony" not in out
     assert repo.curl_calls() == [], "no registry is read for a plan that publishes to none"
-    assert plan_items(out) == [1, 2, 3, 4, 5]
+    assert plan_items(out) == [1, 2, 3, 4, 5, 6]
+
+
+def test_publish_plan_leaves_the_bindings_tag_out_where_the_module_path_is_old(
+    repo: Sandbox,
+) -> None:
+    """A patch of a line whose bindings/golang/go.mod still declares another module path: the plan prints no
+    `bindings/golang/v<version>` tag item (the tag would name a go.mod that go get refuses) and says why; the
+    other items count without a gap."""
+    finished_release(repo)
+    repo.tool("bump", "1.14.1")
+    repo.put("bindings/golang/go.mod", "module github.com/lightseek/smg/go-grpc-sdk\n\ngo 1.24.0\n")
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "chore: the older line keeps its module path")
+    repo.land_on_release()
+    out = repo.tool("publish-plan", "1.14.1").stdout
+    assert "git tag bindings/golang/v1.14.1" not in out
+    assert (
+        "no Go bindings module tag: bindings/golang/go.mod at origin/release/1.14 does not declare "
+        f"{GO_MODULE}, so a tag there would not resolve" in out
+    )
+    assert "gh workflow run release-go.yml --ref v1.14.1 -f version=1.14.1" in out
+    assert plan_items(out) == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_publish_plan_prints_one_engine_dispatch_per_release_base(repo: Sandbox) -> None:
@@ -2223,9 +2319,7 @@ def test_check_reads_the_gate_items_and_leaves_the_verifier_lines_to_the_owner(
     repo: Sandbox,
 ) -> None:
     repo.cut()
-    repo.commit_main(
-        "feat(tool_parser): x (#124)", "crates/tool_parser/src/lib.rs", "pub fn x() {}\n"
-    )
+    repo.commit_main("feat(symphony): x (#124)", "crates/symphony/src/lib.rs", "pub fn x() {}\n")
     done = repo.tool("check", "1.14.0-rc.1")
     out = done.stdout
     assert "[ok]   versions: the branch reads 1.14.0-rc.1" in out
@@ -2248,7 +2342,7 @@ def test_check_reports_that_a_candidate_never_reaches_the_registries(repo: Sandb
     assert (
         "[note] publish: a candidate is never published to PyPI or crates.io (release-pypi,"
         " release-crates and release-grpc refuse a ref named -rc.; release.sh publish-plan 1.14.0-rc.1"
-        " leaves them out): its artifacts are the images, the chart, the Go module tag and the GitHub"
+        " leaves them out): its artifacts are the images, the chart, the two Go module tags and the GitHub"
         " pre-release" in out
     )
     repo.tool("bump", "1.14.0")
@@ -2494,7 +2588,7 @@ def test_check_names_every_pending_check_and_reads_a_startup_failure_as_red(repo
 def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox) -> None:
     """A crate or package at a version crates.io or PyPI hold already is skipped by its publish dispatch: with
     changes after that version landed the release would ship none of them, so the gate reads the registries."""
-    repo.cut()  # tool-parser 0.6.0 by the cut's bump, smg 1.14.0-rc.1, smg-grpc-servicer 0.14.0 unchanged
+    repo.cut()  # smg-symphony 0.6.0 by the cut's bump, smg 1.14.0-rc.1, smg-grpc-servicer 0.14.0 unchanged
     done = repo.tool("check", "1.14.0-rc.1")
     assert (
         "[ok]   registry: no crate or package sits at a version crates.io or PyPI hold already"
@@ -2506,7 +2600,7 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
         urls
         == [  # crates.io through the sparse index cargo reads (its path scheme), PyPI's JSON
             "https://index.crates.io/3/s/smg",
-            "https://index.crates.io/to/ol/tool-parser",
+            "https://index.crates.io/sm/g-/smg-symphony",
             "https://pypi.org/pypi/smg-grpc-servicer/json",
         ]
     )
@@ -2514,28 +2608,28 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
     quiet = repo.tool(
         "check",
         "1.14.0-rc.1",
-        CRATES_STUB="tool-parser=0.5.0,0.6.0",
+        CRATES_STUB="smg-symphony=0.5.0,0.6.0",
         PYPI_STUB="smg-grpc-servicer=0.14.0",
     )
     assert "[ok]   registry:" in quiet.stdout
     assert (
         "[note] registry: at a published version with nothing changed after it (the dispatch skips them,"
-        " nothing is lost): smg-grpc-servicer 0.14.0, tool-parser 0.6.0" in quiet.stdout
+        " nothing is lost): smg-grpc-servicer 0.14.0, smg-symphony 0.6.0" in quiet.stdout
     )
     # a change lands on the branch after the bump: the published version would ship without it
     repo.git("switch", "--quiet", "release/1.14")
     repo.put(
-        "crates/tool_parser/src/lib.rs", "pub fn parse() {}\npub fn more() {}\npub fn late() {}\n"
+        "crates/symphony/src/lib.rs", "pub fn parse() {}\npub fn more() {}\npub fn late() {}\n"
     )
-    repo.git("commit", "--quiet", "-am", "fix(tool_parser): late")
+    repo.git("commit", "--quiet", "-am", "fix(symphony): late")
     repo.land_on_release()
     repo.git("switch", "--quiet", "main")
-    held = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="tool-parser=0.6.0")
+    held = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
     assert held.returncode == 1
     assert (
         "[FAIL] registry: at a version crates.io or PyPI hold already, with changes after it (the publish"
         " dispatch skips them and ships none of those changes; a bump pull request against release/1.14"
-        " moves them): tool-parser 0.6.0 (1 commit(s) after its bump; the registry gave no publish time)"
+        " moves them): smg-symphony 0.6.0 (1 commit(s) after its bump; the registry gave no publish time)"
         in held.stdout
     )
     # the registry held 0.6.0 before the candidate was tagged (published on main the older way, or by another
@@ -2543,33 +2637,33 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
     repo.tool("tag", "1.14.0-rc.1", PUSH="1")
     early = "2000-01-01T00:00:00Z"
     since_early = repo.git(
-        "rev-list", "--count", f"--after={early}", "origin/release/1.14", "--", "crates/tool_parser"
+        "rev-list", "--count", f"--after={early}", "origin/release/1.14", "--", "crates/symphony"
     )
-    held = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB=f"tool-parser=0.6.0@{early}")
+    held = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB=f"smg-symphony=0.6.0@{early}")
     assert (
-        f"tool-parser 0.6.0 ({since_early} commit(s) after it was published ({early}))"
+        f"smg-symphony 0.6.0 ({since_early} commit(s) after it was published ({early}))"
         in held.stdout
     )
     # published by the tag's dispatch, after the branch's last commit: nothing is missing...
     published = utc_second_after(repo.git("log", "-1", "--format=%cI", "origin/release/1.14"))
     tagged = repo.tool(
-        "check", "1.14.0-rc.1", check=False, CRATES_STUB=f"tool-parser=0.6.0@{published}"
+        "check", "1.14.0-rc.1", check=False, CRATES_STUB=f"smg-symphony=0.6.0@{published}"
     )
     assert "[ok]   registry:" in tagged.stdout
-    assert "tool-parser 0.6.0" in tagged.stdout.split("[note] registry:")[-1]
+    assert "smg-symphony 0.6.0" in tagged.stdout.split("[note] registry:")[-1]
     # ...until the next change lands, counted from that publish time
     time.sleep(1.1)
     repo.git("switch", "--quiet", "release/1.14")
     repo.put(
-        "crates/tool_parser/src/lib.rs", "pub fn parse() {}\npub fn more() {}\npub fn later() {}\n"
+        "crates/symphony/src/lib.rs", "pub fn parse() {}\npub fn more() {}\npub fn later() {}\n"
     )
-    repo.git("commit", "--quiet", "-am", "fix(tool_parser): later")
+    repo.git("commit", "--quiet", "-am", "fix(symphony): later")
     repo.land_on_release()
     repo.git("switch", "--quiet", "main")
     later = repo.tool(
-        "check", "1.14.0-rc.1", check=False, CRATES_STUB=f"tool-parser=0.6.0@{published}"
+        "check", "1.14.0-rc.1", check=False, CRATES_STUB=f"smg-symphony=0.6.0@{published}"
     )
-    assert f"tool-parser 0.6.0 (1 commit(s) after it was published ({published}))" in later.stdout
+    assert f"smg-symphony 0.6.0 (1 commit(s) after it was published ({published}))" in later.stdout
     # the registries do not answer: the gate says so and does not pass
     down = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="down")
     assert down.returncode == 1
@@ -2583,6 +2677,71 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
     assert len(repo.curl_calls()) == calls, "REGISTRY=0 reads nothing"
 
 
+def test_the_registry_ignores_only_version_changes_in_a_lock(repo: Sandbox) -> None:
+    lock = "crates/symphony/bench/Cargo.lock"
+    original = 'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "0.2.0"\n'
+    repo.commit_main("chore(symphony): a bench lock", lock, original)
+    repo.cut()  # smg-symphony 0.6.0
+    repo.git("switch", "--quiet", "release/1.14")
+    manifest = versioned("openapi-gen", "0.2.1") + "publish = false\n"
+    repo.put("clients/openapi-gen/Cargo.toml", manifest)
+    repo.put(lock, original.replace("0.2.0", "0.2.1"))
+    repo.git("commit", "--quiet", "-am", "chore(openapi-gen): bump, the bench lock follows")
+    repo.land_on_release()
+    refreshed = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    assert "[ok]   registry:" in refreshed.stdout
+    assert "smg-symphony 0.6.0" in refreshed.stdout.split("[note] registry:")[-1]
+
+    repo.git("config", "color.ui", "always")  # a forced colour hides no line of the diff
+    registry = 'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "00"\n'
+    serde = '\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+    repo.put(lock, repo.read(lock) + serde + registry)
+    repo.git("commit", "--quiet", "-am", "chore(symphony): the bench takes serde")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    moved = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    missed = "1 commit(s) after its bump; the registry gave no publish time"
+    assert f"smg-symphony 0.6.0 ({missed})" in moved.stdout
+
+
+@pytest.mark.parametrize(
+    "tool,pattern,status",
+    [
+        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128),
+        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128),
+        ("git", "rev-list *:(glob)crates/symphony/*", 128),
+        ("git", "show *:(glob)crates/symphony/*", 128),
+        ("awk", "*version*", 1),
+        ("awk", "*version*", 2),
+    ],
+)
+def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, status: int) -> None:
+    repo.cut("1.14.0")
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put("crates/symphony/bench/Cargo.lock", harness_lock("0.6.0"))
+    repo.git("add", "crates/symphony")
+    repo.git("commit", "--quiet", "-m", "chore: the bench takes smg-symphony")
+    repo.land_on_release()
+    repo.git("tag", "v1.14.0")
+    stub = repo.bin / tool
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'[[ "$*" == $FAIL_ARGS ]] && exit {status}\n'
+        f'exec {shutil.which(tool)} "$@"\n'
+    )
+    stub.chmod(0o755)
+    env = {"FAIL_ARGS": pattern, "CRATES_STUB": "smg-symphony=0.6.0"}
+    error = "the commits on crates/symphony could not be read"
+    gate = repo.tool("check", "1.14.0", check=False, **env)
+    assert gate.returncode == 1 and error in gate.stderr
+    assert "[FAIL] registry:" in gate.stdout and "the report is short" in gate.stdout
+    plan = repo.tool("publish-plan", "1.14.0", check=False, **env)
+    assert plan.returncode == 1 and error in plan.stderr
+    ship = repo.tool("ship", "1.14.0", "--from", "publish", check=False, **env)
+    assert not [call for call in repo.gh_calls() if call.startswith("gh workflow run ")]
+    assert ship.returncode == 1 and error in ship.stderr and "nothing is dispatched" in ship.stderr
+
+
 def test_check_fails_the_registry_item_when_the_component_list_cannot_be_read(
     repo: Sandbox,
 ) -> None:
@@ -2591,8 +2750,8 @@ def test_check_fails_the_registry_item_when_the_component_list_cannot_be_read(
     repo.cut()
     repo.git("switch", "--quiet", "release/1.14")
     repo.put(
-        "crates/tool_parser/Cargo.toml",
-        '[package]\nname = "tool-parser"\nversion.workspace = true\n',
+        "crates/symphony/Cargo.toml",
+        '[package]\nname = "smg-symphony"\nversion.workspace = true\n',
     )
     repo.git("commit", "--quiet", "-am", "chore: workspace versioning")
     repo.land_on_release()
@@ -2624,15 +2783,15 @@ def test_publish_plan_marks_the_versions_the_registries_hold(repo: Sandbox) -> N
     out = repo.tool(
         "publish-plan",
         "1.14.0",
-        CRATES_STUB="tool-parser=0.6.0",
+        CRATES_STUB="smg-symphony=0.6.0",
         PYPI_STUB="smg-grpc-servicer=0.14.0",
     ).stdout
-    assert "     tool-parser 0.6.0 (on crates.io already: the dispatch skips it)\n" in out
+    assert "     smg-symphony 0.6.0 (on crates.io already: the dispatch skips it)\n" in out
     assert "     smg 1.14.0\n" in out
     assert "smg-grpc-servicer==0.14.0 (on PyPI already: the dispatch skips it)" in out
     plain = repo.tool("publish-plan", "1.14.0", REGISTRY="0").stdout
     assert (
-        "     tool-parser 0.6.0\n" in plain
+        "     smg-symphony 0.6.0\n" in plain
         and "(the registries were not read: REGISTRY=0)" in plain
     )
 
@@ -2731,6 +2890,20 @@ def test_ship_dry_run_lists_every_step_and_writes_nothing(repo: Sandbox) -> None
     assert "would dispatch: gh workflow run release-pypi.yml --ref v1.14.0" in final, (
         "the final's plan carries the registry dispatches a candidate's leaves out"
     )
+
+
+def test_ship_dry_run_names_the_lock_files_the_bump_refreshes_at_the_release_branch(
+    repo: Sandbox,
+) -> None:
+    """The dry run lists the lock files as the bump finds them: at the release branch's head, by its own version
+    checker. One that only the caller's checkout carries is not among them."""
+    lock = 'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "0.2.0"\n'
+    repo.commit_main("chore: the harness lock", HARNESS_LOCK, lock)
+    repo.cut()
+    repo.commit_main("chore: a lock on main alone", "bench/main/Cargo.lock", lock)
+    done = repo.tool("ship", "1.14.0-rc.2", "--dry-run")
+    bump = next(line for line in ship_lines(done.stdout) if line.startswith("would commit "))
+    assert f"cargo update --workspace for {HARNESS_LOCK})" in bump
 
 
 def test_ship_plans_the_bump_by_a_pull_request_when_a_rule_the_caller_cannot_bypass_applies(
@@ -3287,8 +3460,8 @@ def test_bump_main_gives_a_main_still_below_the_release_its_development_version(
     )
     for path in VERSION_FILES:
         assert repo.version_of(path) == "1.15.0-dev", path
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.6.0"
-    assert 'tool-parser = { version = "0.6.0"' in repo.read("Cargo.toml")
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.6.0"
+    assert 'smg-symphony = { version = "0.6.0"' in repo.read("Cargo.toml")
     assert repo.git("log", "-1", "--format=%s") == "chore(release): main's versions follow v1.14.0"
     assert repo.git("log", "-1", "--format=%b").startswith(
         "The gateway reads 1.15.0-dev on main and every crate and package at least the version"
@@ -3301,24 +3474,41 @@ def test_bump_main_gives_a_main_still_below_the_release_its_development_version(
     assert repo.origin_ref("refs/heads/main") == main_head, "main moves by its pull request only"
 
 
+def test_a_move_stops_before_its_first_edit_when_the_lock_files_cannot_be_listed(
+    repo: Sandbox,
+) -> None:
+    """A partial list of locks would leave the instructions for finishing the move by hand incomplete."""
+    finished_release(repo)
+    repo.commit_main("chore: a broken lock", "bench/broken/Cargo.lock", "[[package\n")
+    done = repo.tool("bump-main", "1.14.0", check=False)
+    assert done.returncode == 1
+    assert "bench/broken/Cargo.lock is not TOML: " in done.stderr
+    assert "Traceback" not in done.stderr
+    assert "the lock files to refresh could not be listed" in done.stderr
+    assert "nothing is edited yet" in done.stderr
+    assert "cargo update" not in done.stderr
+    assert repo.git("status", "--porcelain") == ""
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.5.0"
+
+
 def test_bump_main_refuses_a_candidate(repo: Sandbox) -> None:
     repo.cut()
     assert "follows a final release" in repo.tool("bump-main", "1.14.0-rc.1", check=False).stderr
 
 
 def test_bump_main_after_a_patch_of_an_older_line_keeps_mains_higher_version(repo: Sandbox) -> None:
-    """v1.15.0 is out and main reads 1.16.0-dev; a v1.14.1 patch of the older line releases a tool-parser fix.
+    """v1.15.0 is out and main reads 1.16.0-dev; a v1.14.1 patch of the older line releases a smg-symphony fix.
     bump-main for the patch moves that crate alone: main's gateway stays at 1.16.0-dev (the nightly and the next cut
     derive from it) and the next cut is accepted against v1.15.0. Run again once merged, it has nothing to move and
     says so."""
-    repo.cut()  # 1.14.0-rc.1: tool-parser 0.6.0 for the feat on main since v1.13.0
+    repo.cut()  # 1.14.0-rc.1: smg-symphony 0.6.0 for the feat on main since v1.13.0
     repo.tool("tag", "1.14.0-rc.1", PUSH="1")
     repo.tool("bump", "1.14.0")
     repo.land_on_release()
     repo.tool("tag", "1.14.0", PUSH="1")
     repo.tool("bump-main", "1.14.0")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
-    repo.commit_main(  # nothing of tool-parser changes on main before 1.15: it stays 0.6.0 there
+    repo.commit_main(  # nothing of smg-symphony changes on main before 1.15: it stays 0.6.0 there
         "fix(router): gateway only (#130)",
         "model_gateway/src/main.rs",
         'fn main() {\n    println!("five");\n}\n',
@@ -3331,11 +3521,11 @@ def test_bump_main_after_a_patch_of_an_older_line_keeps_mains_higher_version(rep
     repo.tool("bump-main", "1.15.0")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
     assert repo.version_of("model_gateway/Cargo.toml", "origin/main") == "1.16.0-dev"
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "origin/main") == "0.6.0"
-    # The patch of the older line: a tool-parser fix picked into release/1.14, bumped there, released as v1.14.1.
+    assert repo.version_of("crates/symphony/Cargo.toml", "origin/main") == "0.6.0"
+    # The patch of the older line: a smg-symphony fix picked into release/1.14, bumped there, released as v1.14.1.
     fix = repo.commit_main(
-        "fix(tool_parser): patch (#131)",
-        "crates/tool_parser/src/lib.rs",
+        "fix(symphony): patch (#131)",
+        "crates/symphony/src/lib.rs",
         "pub fn x() {}\npub fn patch() {}\n",
     )
     repo.tool("pick", "1.14", fix)
@@ -3343,7 +3533,7 @@ def test_bump_main_after_a_patch_of_an_older_line_keeps_mains_higher_version(rep
     repo.tool("bump", "1.14.1")
     repo.land_on_release("1.14")
     repo.tool("tag", "1.14.1", PUSH="1")
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "v1.14.1") == "0.6.1"
+    assert repo.version_of("crates/symphony/Cargo.toml", "v1.14.1") == "0.6.1"
     done = repo.tool("bump-main", "1.14.1")
     assert (
         "main reads 1.16.0-dev, not below 1.15.0-dev: the gateway and its mirrors keep it"
@@ -3355,8 +3545,8 @@ def test_bump_main_after_a_patch_of_an_older_line_keeps_mains_higher_version(rep
     )
     for path in VERSION_FILES:
         assert repo.version_of(path) == "1.16.0-dev", path
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.6.1"
-    assert 'tool-parser = { version = "0.6.1"' in repo.read("Cargo.toml")
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.6.1"
+    assert 'smg-symphony = { version = "0.6.1"' in repo.read("Cargo.toml")
     assert repo.git("log", "-1", "--format=%b").startswith(
         "The gateway keeps 1.16.0-dev on main (not below 1.15.0-dev)"
     )
@@ -3376,14 +3566,14 @@ def test_bump_main_after_a_patch_of_an_older_line_keeps_mains_higher_version(rep
 def test_a_patch_of_the_older_line_steps_past_the_version_the_newer_line_published(
     repo: Sandbox,
 ) -> None:
-    """Two live lines share tool-parser's versions. 1.15's candidate ships the crate at 0.6.1 (two
+    """Two live lines share smg-symphony's versions. 1.15's candidate ships the crate at 0.6.1 (two
     fixes on main since v1.14.0); one fix picked into release/1.14 afterwards is bumped against
     that line's own tag, where the crate reads 0.6.0. The plain patch, 0.6.1, is on crates.io
     from the candidate: the bump steps past it to 0.6.2 and says so. Then release-bump-main for
-    the patch moves main's tool-parser to 0.6.2, a version published with the other line's
+    the patch moves main's smg-symphony to 0.6.2, a version published with the other line's
     code; the next cut, which finds no change since v1.15.0, bumps it past that too (0.6.3),
     so the 1.16 line never ships main's code under the 1.14 line's number."""
-    repo.cut()  # 1.14.0-rc.1: tool-parser 0.6.0 for the feat on main since v1.13.0
+    repo.cut()  # 1.14.0-rc.1: smg-symphony 0.6.0 for the feat on main since v1.13.0
     repo.tool("tag", "1.14.0-rc.1", PUSH="1")
     repo.tool("bump", "1.14.0")
     repo.land_on_release()
@@ -3391,27 +3581,27 @@ def test_a_patch_of_the_older_line_steps_past_the_version_the_newer_line_publish
     repo.tool("bump-main", "1.14.0")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
     fix = repo.commit_main(
-        "fix(tool_parser): one (#130)",
-        "crates/tool_parser/src/lib.rs",
+        "fix(symphony): one (#130)",
+        "crates/symphony/src/lib.rs",
         "pub fn parse() {}\npub fn more() {}\npub fn one() {}\n",
     )
     repo.commit_main(
-        "fix(tool_parser): three (#131)",
-        "crates/tool_parser/src/lib.rs",
+        "fix(symphony): three (#131)",
+        "crates/symphony/src/lib.rs",
         "pub fn parse() {}\npub fn more() {}\npub fn one() {}\npub fn three() {}\n",
     )
     repo.cut("1.15.0-rc.1")  # the clone stays on main; the branch carries the bump
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "release/1.15") == "0.6.1", (
+    assert repo.version_of("crates/symphony/Cargo.toml", "release/1.15") == "0.6.1", (
         "the fixes since v1.14.0"
     )
     repo.tool("tag", "1.15.0-rc.1", PUSH="1")
     repo.tool("pick", "1.14", fix)
     repo.land_on_release("1.14")
     bumped = repo.tool("bump", "1.14.1")
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.6.2"
-    assert 'tool-parser = { version = "0.6.2"' in repo.read("Cargo.toml")
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.6.2"
+    assert 'smg-symphony = { version = "0.6.2"' in repo.read("Cargo.toml")
     assert (
-        "tool-parser v0.6.0 → v0.6.2 (crates/tool_parser/Cargo.toml; v0.6.1 is v1.15.0-rc.1's)"
+        "smg-symphony v0.6.0 → v0.6.2 (crates/symphony/Cargo.toml; v0.6.1 is v1.15.0-rc.1's)"
         in (bumped.stdout)
     )
     for path in VERSION_FILES:
@@ -3419,28 +3609,28 @@ def test_a_patch_of_the_older_line_steps_past_the_version_the_newer_line_publish
     repo.land_on_release("1.14")
     tagged = repo.tool("tag", "1.14.1", PUSH="1")
     assert "against v1.14.0" in tagged.stderr, "the line's own newest tag"
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "v1.14.1") == "0.6.2"
-    # main follows the patch: tool-parser 0.6.2 there, with main's code (the 1.15 line's)
+    assert repo.version_of("crates/symphony/Cargo.toml", "v1.14.1") == "0.6.2"
+    # main follows the patch: smg-symphony 0.6.2 there, with main's code (the 1.15 line's)
     repo.tool("bump-main", "1.14.1")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "origin/main") == "0.6.2"
+    assert repo.version_of("crates/symphony/Cargo.toml", "origin/main") == "0.6.2"
     repo.tool("bump", "1.15.0")
     repo.land_on_release("1.15")
     repo.tool("tag", "1.15.0", PUSH="1")
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "v1.15.0") == "0.6.1"
+    assert repo.version_of("crates/symphony/Cargo.toml", "v1.15.0") == "0.6.1"
     repo.tool("bump-main", "1.15.0")
     repo.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "origin/main") == "0.6.2", (
+    assert repo.version_of("crates/symphony/Cargo.toml", "origin/main") == "0.6.2", (
         "the sync never lowers a version main already carries"
     )
-    # the next cut: nothing of tool-parser changed since v1.15.0, but 0.6.2 is v1.14.1's, other code
+    # the next cut: nothing of smg-symphony changed since v1.15.0, but 0.6.2 is v1.14.1's, other code
     cut = repo.tool("cut", "1.16.0-rc.1", PUSH="1")
     assert (
-        "tool-parser (crates/tool_parser/) — 1 file(s) changed but version not bumped (v0.6.2, v1.14.1's) [patch]"
+        "smg-symphony (crates/symphony/) — 1 file(s) changed but version not bumped (v0.6.2, v1.14.1's) [patch]"
         in (cut.stdout)
     )
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "release/1.16") == "0.6.3"
-    assert 'tool-parser = { version = "0.6.3"' in repo.read("Cargo.toml", "release/1.16")
+    assert repo.version_of("crates/symphony/Cargo.toml", "release/1.16") == "0.6.3"
+    assert 'smg-symphony = { version = "0.6.3"' in repo.read("Cargo.toml", "release/1.16")
 
 
 def grpc_detect(
@@ -3565,7 +3755,7 @@ def test_the_grpc_release_selects_a_package_until_pypi_holds_both_its_files(tmp_
 # reached anyway.
 REGISTRY_WORKFLOWS = {
     "release-pypi.yml": ("build", "build-sdist"),
-    "release-crates.yml": ("tier1",),
+    "release-crates.yml": ("tier0",),
     "release-grpc.yml": ("detect",),
 }
 CANDIDATE_IF = "${{ !contains(github.ref_name, '-rc.') }}"
@@ -3668,12 +3858,12 @@ def test_the_rule_end_to_end_the_trunk_is_next(repo: Sandbox) -> None:
     assert repo.version_of("model_gateway/Cargo.toml", "origin/main") == "1.15.0-dev"
     repo.tool("tag", "1.14.0-rc.1", PUSH="1")
     fix = repo.commit_main(
-        "fix(tool_parser): x (#124)", "crates/tool_parser/src/lib.rs", "pub fn x() {}\n"
+        "fix(symphony): x (#124)", "crates/symphony/src/lib.rs", "pub fn x() {}\n"
     )
     repo.tool("pick", "1.14", fix)
     repo.land_on_release()
     repo.tool("bump", "1.14.0")
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.6.1", (
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.6.1", (
         "the branch bumps the picked crate"
     )
     repo.land_on_release()
@@ -3690,8 +3880,8 @@ def test_the_rule_end_to_end_the_trunk_is_next(repo: Sandbox) -> None:
     )
     for path in VERSION_FILES:
         assert repo.version_of(path) == "1.15.0-dev", path
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.6.1"
-    assert 'tool-parser = { version = "0.6.1"' in repo.read("Cargo.toml")
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.6.1"
+    assert 'smg-symphony = { version = "0.6.1"' in repo.read("Cargo.toml")
     assert repo.git("log", "-1", "--format=%b").startswith(
         "The gateway keeps 1.15.0-dev on main (not below 1.15.0-dev)"
     )
@@ -3712,7 +3902,7 @@ def test_the_rule_end_to_end_the_trunk_is_next(repo: Sandbox) -> None:
     for path in VERSION_FILES:
         assert repo.version_of(path, "release/1.15") == "1.15.0-rc.1", path
         assert repo.version_of(path, "chore/main-versions-1.16.0-dev") == "1.16.0-dev", path
-    assert repo.version_of("crates/tool_parser/Cargo.toml", "release/1.15") == "0.6.1", (
+    assert repo.version_of("crates/symphony/Cargo.toml", "release/1.15") == "0.6.1", (
         "nothing of it changed since v1.14.0: it keeps the number v1.14.0 published"
     )
 
@@ -3765,9 +3955,9 @@ def test_a_cut_is_refused_while_main_reads_the_development_version_of_a_line_alr
 def test_sync_versions_never_lowers_a_version_main_already_raised(repo: Sandbox) -> None:
     repo.cut()
     repo.commit_main(
-        "chore(tool_parser): 0.7.0 on main",
-        "crates/tool_parser/Cargo.toml",
-        versioned("tool-parser", "0.7.0"),
+        "chore(symphony): 0.7.0 on main",
+        "crates/symphony/Cargo.toml",
+        versioned("smg-symphony", "0.7.0"),
     )
     done = subprocess.run(
         [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
@@ -3777,11 +3967,11 @@ def test_sync_versions_never_lowers_a_version_main_already_raised(repo: Sandbox)
         text=True,
     )
     assert done.returncode == 0, done.stderr
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.7.0"
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.7.0"
     assert repo.version_of("model_gateway/Cargo.toml") == "1.14.0"
     assert repo.version_of("deploy/helm/smg/Chart.yaml") == "1.14.0"
     assert "model_gateway/Cargo.toml: 1.13.0 -> 1.14.0" in done.stdout
-    assert "tool_parser" not in done.stdout
+    assert "symphony" not in done.stdout
     again = subprocess.run(
         [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
         cwd=repo.work,
@@ -3811,12 +4001,12 @@ def test_sync_versions_moves_main_to_the_next_development_version_when_a_release
     assert done.returncode == 0, done.stderr
     for path in VERSION_FILES:
         assert repo.version_of(path) == "1.15.0-dev", path
-    assert repo.version_of("crates/tool_parser/Cargo.toml") == "0.6.0", (
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.6.0", (
         "the branch's number, not above it"
     )
-    assert 'tool-parser = { version = "0.6.0"' in repo.read("Cargo.toml")
+    assert 'smg-symphony = { version = "0.6.0"' in repo.read("Cargo.toml")
     assert "model_gateway/Cargo.toml: 1.13.0 -> 1.15.0-dev" in done.stdout
-    assert "crates/tool_parser/Cargo.toml: 0.5.0 -> 0.6.0" in done.stdout
+    assert "crates/symphony/Cargo.toml: 0.5.0 -> 0.6.0" in done.stdout
     assert repo.git("rev-parse", "origin/main") == main_head, (
         "the files move; main moves by a pull request"
     )
@@ -3844,6 +4034,166 @@ def test_sync_versions_moves_main_to_the_next_development_version_when_a_release
         "the gateway reads 1.15.0-dev, above 1.14.0: it and its mirrors keep that" in again.stdout
     )
     assert repo.version_of("model_gateway/Cargo.toml") == "1.15.0-dev"
+
+
+def test_sync_versions_carries_the_dependency_floors_a_release_raised(repo: Sandbox) -> None:
+    """A release branch raises the floor a package puts on another of ours when it ships fields the
+    code reads (the servicer's floor on the proto package). After the release, main's floor follows
+    the branch's: the whole line, comment included, where the requirement is alone on its line
+    (the comment states the floor's reason), the requirement alone where it sits inline in an
+    extra, the rest of that line staying main's; a floor on a package that is not ours is left to
+    the maintainer; a floor main already raised higher stays; a second run changes nothing."""
+    # main's floor quotes an older floor in its comment and has an entry after it
+    floor = '    "smg-grpc-proto>=0.4.0",  # up from "smg-grpc-proto>=0.3.0"\n'
+    extra = 'mlx = ["smg-grpc-proto>=0.4.0", "mlx>=0.22.0"]\n'
+    # an extra whose first entry is a literal string with a URL fragment: its hash opens no comment
+    frag = "cu = ['wheel @ https://example.org/w.whl#sha256=abc', \"smg-grpc-proto>=0.4.0\"]\n"
+    repo.commit_main(
+        "chore(servicer): the floors",
+        "grpc_servicer/pyproject.toml",
+        '[project]\nname = "smg-grpc-servicer"\nversion = "0.14.0"\n'
+        f'dependencies = [\n{floor}    "grpcio>=1.60",\n]\n\n[project.optional-dependencies]\n{extra}{frag}',
+    )
+    repo.cut()
+    # the branch's bump raised the floors with what it published (by hand, as a cut's review does):
+    # the dependencies entry, last in its array and without a comma there, the extra's inline
+    # requirement, and one that is not ours
+    repo.git("switch", "--quiet", "release/1.14")
+    raised = '    "smg-grpc-proto>=0.5.0"  # 0.5.0 adds the fields the servicer reads\n'
+    repo.put(
+        "grpc_servicer/pyproject.toml",
+        repo.read("grpc_servicer/pyproject.toml")
+        .replace(floor + '    "grpcio>=1.60",\n', '    "grpcio>=1.70",\n' + raised)
+        .replace(extra, 'mlx = ["smg-grpc-proto>=0.5.0", "mlx>=0.23.0"]\n')
+        .replace(frag, frag.replace("0.4.0", "0.5.0")),
+    )
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "chore(release): the servicer's floors")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    done = subprocess.run(
+        [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
+        cwd=repo.work,
+        env=repo.env(),
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    text = repo.read("grpc_servicer/pyproject.toml")
+    # the branch's requirement and comment, main's comma (an entry follows on main): one line
+    followed = '    "smg-grpc-proto>=0.5.0",  # 0.5.0 adds the fields the servicer reads\n'
+    assert followed in text, text
+    assert text.count("smg-grpc-proto>=0.5.0") == 3 and "0.3.0" not in text, text
+    assert 'mlx = ["smg-grpc-proto>=0.5.0", "mlx>=0.22.0"]\n' in text, text
+    assert frag.replace("0.4.0", "0.5.0") in text, text
+    assert tomllib.loads(text)["project"]["dependencies"] == [
+        "smg-grpc-proto>=0.5.0",
+        "grpcio>=1.60",
+    ]
+    assert '"grpcio>=1.60"' in text, "a floor on a package that is not ours is the maintainer's"
+    assert done.stdout.count("grpc_servicer/pyproject.toml smg-grpc-proto>=: 0.4.0 -> 0.5.0") == 3
+    assert "0.4.0 -> 0.5.0 (requirement 3)" in done.stdout, done.stdout
+    again = subprocess.run(
+        [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
+        cwd=repo.work,
+        env=repo.env(),
+        capture_output=True,
+        text=True,
+    )
+    assert again.returncode == 0 and "already follows" in again.stdout, again.stdout
+    # a floor main raised above the branch's stays where main put it
+    higher = text.replace(followed, '    "smg-grpc-proto>=0.6.0",  # main went further\n')
+    assert higher != text
+    repo.put("grpc_servicer/pyproject.toml", higher)
+    kept = subprocess.run(
+        [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
+        cwd=repo.work,
+        env=repo.env(),
+        capture_output=True,
+        text=True,
+    )
+    assert kept.returncode == 0 and "already follows" in kept.stdout, kept.stdout
+    assert repo.read("grpc_servicer/pyproject.toml") == higher
+
+
+def test_sync_versions_refuses_a_floor_it_cannot_pair_by_position(repo: Sandbox) -> None:
+    """A name that occurs a different number of times in main's file and the release's (an extra
+    added on one side since the cut, placed before an older one) cannot be paired by position: the
+    sync names the file, the name and the counts, moves nothing for that name and fails, so the
+    release flow stops for a move by hand rather than writing a floor onto the wrong entry."""
+    floor = '    "smg-grpc-proto>=0.4.0",\n'
+    extra = 'mlx = ["smg-grpc-proto>=0.4.0", "mlx>=0.22.0"]\n'
+    repo.commit_main(
+        "chore(servicer): the floors",
+        "grpc_servicer/pyproject.toml",
+        '[project]\nname = "smg-grpc-servicer"\nversion = "0.14.0"\n'
+        f'dependencies = [\n{floor}    "grpcio>=1.60",\n]\n\n[project.optional-dependencies]\n{extra}',
+    )
+    repo.cut()
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put(
+        "grpc_servicer/pyproject.toml",
+        repo.read("grpc_servicer/pyproject.toml").replace("0.4.0", "0.5.0"),
+    )
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "chore(release): the servicer's floors")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    # main added an extra with its own requirement on the proto package, before the mlx extra
+    repo.put(
+        "grpc_servicer/pyproject.toml",
+        repo.read("grpc_servicer/pyproject.toml").replace(
+            extra, 'tpu = ["smg-grpc-proto>=0.4.0"]\n' + extra
+        ),
+    )
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "feat(servicer): a tpu extra")
+    done = subprocess.run(
+        [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
+        cwd=repo.work,
+        env=repo.env(),
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert (
+        "sync_versions: grpc_servicer/pyproject.toml: smg-grpc-proto>= occurs 3 time(s) here and 2"
+        " in origin/release/1.14: the pairing is ambiguous, not moved (move it by hand)"
+    ) in done.stderr, done.stderr
+    text = repo.read("grpc_servicer/pyproject.toml")
+    assert "0.5.0" not in text and text.count("smg-grpc-proto>=0.4.0") == 3, text
+    # the move by hand the message asks for: main carries the release's floors, the counts still
+    # differ (the release never takes main's new extra), nothing is pending, and the rerun passes
+    repo.put("grpc_servicer/pyproject.toml", text.replace("0.4.0", "0.5.0"))
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "chore(servicer): the floors by hand")
+    again = subprocess.run(
+        [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
+        cwd=repo.work,
+        env=repo.env(),
+        capture_output=True,
+        text=True,
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "ambiguous" not in again.stderr and "already follows" in again.stdout, again.stdout
+    # main dropping its extras is the same case the other way (one occurrence against two)
+    repo.put(
+        "grpc_servicer/pyproject.toml",
+        repo.read("grpc_servicer/pyproject.toml")
+        .replace('tpu = ["smg-grpc-proto>=0.5.0"]\n', "")
+        .replace(extra.replace("0.4.0", "0.5.0"), ""),
+    )
+    assert repo.read("grpc_servicer/pyproject.toml").count("smg-grpc-proto>=") == 1
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "chore(servicer): the extras dropped")
+    dropped = subprocess.run(
+        [sys.executable, str(repo.work / SYNC), "origin/release/1.14", "1.14.0"],
+        cwd=repo.work,
+        env=repo.env(),
+        capture_output=True,
+        text=True,
+    )
+    assert dropped.returncode == 0 and "ambiguous" not in dropped.stderr, dropped.stderr
 
 
 def test_sync_versions_usage_and_version_order() -> None:

@@ -283,9 +283,20 @@ class TestParseServeArgs:
     def test_trtllm_router_args_defaults(self):
         """Router args should have sensible defaults."""
         _, args, _ = parse_serve_args(["--backend", "trtllm"])
-        assert args.router_policy == "cache_aware"
+        # The parser holds no default: the launcher tells an unset policy from
+        # a given one, and builds cache_aware from an unset one.
+        assert args.router_policy is None
         assert args.router_pd_disaggregation is False
         assert args.router_disable_retries is False
+
+    @pytest.mark.parametrize("backend", ["trtllm", "tokenspeed"])
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--print-policy-spec"])
+    def test_a_policy_spec_switch_is_refused_and_reaches_no_worker(self, backend, switch, capsys):
+        # These backends hand unknown tokens to the worker command.
+        with pytest.raises(SystemExit) as refused:
+            parse_serve_args(["--backend", backend, switch])
+        assert refused.value.code == 2
+        assert f"{switch} is taken by smg launch alone" in capsys.readouterr().err
 
     def test_default_backend_is_sglang_exits(self):
         """Default backend (sglang) is not installed, so should exit with error."""
@@ -897,6 +908,93 @@ class TestVllmWorkerLauncher:
         )
         http = argparse.Namespace(model="/tmp/model", connection_mode="http", servicer_impl="rust")
         assert "SMG_VLLM_SERVICER_IMPL" not in launcher.gpu_env(http, 0, dict(inherited))
+
+    @pytest.mark.parametrize(
+        ("mode", "version", "cap", "refused"),
+        [
+            ("zmq", "0.35.0", None, False),
+            ("zmq", "0.35.0", "128", False),
+            ("zmq", "0.35.0", " 1_28 ", False),
+            ("zmq", "0.35.0", "256", True),
+            ("zmq", "0.35.0", "64", True),
+            ("zmq", "0.35.0", "", True),
+            ("zmq", "0.34.1rc0", "64", True),
+            ("zmq", "dev", "64", True),
+            ("zmq", None, "64", True),
+            ("zmq", "0.34.0", "64", False),
+            ("zmq", "0.31.0+cu129", "64", False),
+            ("grpc", "0.35.0", "256", False),
+            ("http", "0.35.0", "256", False),
+        ],
+    )
+    def test_a_direct_zmq_engine_reading_a_stop_id_cap_is_launched_only_at_128(
+        self, monkeypatch, mode, version, cap, refused
+    ):
+        """The gateway's direct ZMQ link holds an engine of a release past 0.34.0, or of
+        none it can read, to 128 stop ids."""
+        import sys
+        import types
+
+        module = None if version is None else types.SimpleNamespace(__version__=version)
+        monkeypatch.setitem(sys.modules, "vllm.version", module)
+        launcher = VllmWorkerLauncher()
+        args = argparse.Namespace(model="/tmp/model", connection_mode=mode)
+        env = {"CUDA_VISIBLE_DEVICES": "0"}
+        if cap is not None:
+            env["VLLM_MAX_STOP_TOKEN_IDS"] = cap
+        if refused:
+            with pytest.raises(ValueError, match="--connection-mode grpc"):
+                launcher.gpu_env(args, 0, env)
+        else:
+            assert launcher.gpu_env(args, 0, env).get("VLLM_MAX_STOP_TOKEN_IDS") == cap
+
+    @pytest.mark.parametrize(
+        ("engine_has_flag", "wire_dtype", "operator_args", "passed", "warned"),
+        [
+            (True, None, [], "--no-mm-device-do-normalize", False),
+            (True, "float32", [], "--no-mm-device-do-normalize", False),
+            (True, "uint8", [], "--mm-device-do-normalize", False),
+            (True, " U8 ", [], "--mm-device-do-normalize", False),
+            (True, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
+            (True, None, ["--mm-device-do-normalize"], "--no-mm-device-do-normalize", True),
+            (True, "uint8", ["--no-mm-device-do-normalize"], "--mm-device-do-normalize", True),
+            (False, None, [], None, False),
+            (False, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
+            (False, "float32", [], None, False),
+            (False, "uint8", [], ValueError, False),
+            (False, "u8", ["--mm-device-do-normalize"], ValueError, False),
+            (None, None, [], None, False),
+            (None, "uint8", [], ValueError, False),
+        ],
+    )
+    def test_a_zmq_engine_normalizes_pixels_on_device_exactly_when_the_gateway_sends_raw_bytes(
+        self, monkeypatch, caplog, engine_has_flag, wire_dtype, operator_args, passed, warned
+    ):
+        """`engine_has_flag` None: vLLM cannot be imported. ValueError: the launch is refused."""
+        import logging
+        import sys
+        import types
+
+        fields = {"mm_device_do_normalize": None} if engine_has_flag else {}
+        engine_args = types.SimpleNamespace(EngineArgs=type("EngineArgs", (), fields))
+        monkeypatch.setitem(
+            sys.modules, "vllm.engine.arg_utils", None if engine_has_flag is None else engine_args
+        )
+        if wire_dtype is None:
+            monkeypatch.delenv("SMG_VLLM_ENCODER_INPUT_DTYPE", raising=False)
+        else:
+            monkeypatch.setenv("SMG_VLLM_ENCODER_INPUT_DTYPE", wire_dtype)
+        args = argparse.Namespace(model="/tmp/model", connection_mode="zmq")
+        backend_args = [*operator_args, "--max-model-len", "2048"]
+        if passed is ValueError:
+            with pytest.raises(ValueError, match="SMG_VLLM_ENCODER_INPUT_DTYPE"):
+                VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+            return
+        with caplog.at_level(logging.WARNING, logger="smg.serve"):
+            cmd = VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+        assert [arg for arg in cmd if "device-do-normalize" in arg] == ([passed] if passed else [])
+        assert cmd[cmd.index("--max-model-len") + 1] == "2048"
+        assert ("Dropping" in caplog.text) == warned
 
     def test_build_zmq_command_defaults_to_single_engine(self):
         launcher = VllmWorkerLauncher()
@@ -1516,7 +1614,7 @@ class TestServeOrchestrator:
             assert result.backend == backend
             assert result.worker_urls == [_zmq_ipc_url(31000)]
 
-    def test_build_router_args_zmq_engine_count_from_engine_dp(self):
+    def test_build_router_args_engine_count_from_engine_dp(self):
         """Engine-level --data-parallel-size groups N engines on one socket set
         for both ZMQ runtimes, so the router must await N engines."""
         from types import SimpleNamespace
@@ -1528,7 +1626,7 @@ class TestServeOrchestrator:
 
             router_args = SimpleNamespace(
                 backend="sglang",
-                zmq_engine_count=None,
+                engine_count=None,
                 disable_retries=True,
                 disable_circuit_breaker=True,
                 policy="passthrough",
@@ -1536,10 +1634,10 @@ class TestServeOrchestrator:
             with patch("smg.serve.RouterArgs.from_cli_args", return_value=router_args):
                 result = orch._build_router_args()
 
-            assert result.zmq_engine_count == 2, backend
+            assert result.engine_count == 2, backend
 
-    def test_build_router_args_zmq_engine_count_unset_without_engine_dp(self):
-        """An ungrouped ZMQ launch leaves zmq_engine_count alone (defaults to 1)."""
+    def test_build_router_args_engine_count_unset_without_engine_dp(self):
+        """An ungrouped ZMQ launch leaves engine_count alone (defaults to 1)."""
         from types import SimpleNamespace
 
         args = _make_args(backend="tokenspeed", data_parallel_size=1, connection_mode="zmq")
@@ -1548,7 +1646,7 @@ class TestServeOrchestrator:
 
         router_args = SimpleNamespace(
             backend="sglang",
-            zmq_engine_count=None,
+            engine_count=None,
             disable_retries=True,
             disable_circuit_breaker=True,
             policy="passthrough",
@@ -1556,7 +1654,7 @@ class TestServeOrchestrator:
         with patch("smg.serve.RouterArgs.from_cli_args", return_value=router_args):
             result = orch._build_router_args()
 
-        assert result.zmq_engine_count is None
+        assert result.engine_count is None
 
     def test_build_router_args_grpc_keeps_router_backend(self):
         """Off the ZMQ path the router backend stays whatever --router-backend

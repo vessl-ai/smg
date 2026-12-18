@@ -5,15 +5,64 @@
 use std::{path::Path, time::Duration};
 
 use engine_zmq_client::{
-    mock_engine::{connect_to_frontend, default_ready_response, MockEngine},
-    protocol::handshake::EngineCoreReadyResponse,
+    mock_engine::{connect_to_frontend, default_ready_response, sglang_ready_response, MockEngine},
+    protocol::{
+        handshake::EngineCoreReadyResponse, vllm::structured_outputs::StructuredOutputBackend,
+    },
     EngineId,
 };
 use openai_protocol::worker::RuntimeType;
 use smg_grpc_client::vllm_proto as vllm;
 use tempfile::TempDir;
 
-use crate::{client::ZmqEngineClient, eos::EosTokenIds, stream::ZmqGenerateStream};
+use crate::{
+    client::ZmqEngineClient,
+    eos::EosTokenIds,
+    stream::ZmqGenerateStream,
+    structured_outputs::{
+        ConstraintKinds, StructuredOutputsBackendConfig, StructuredOutputsSupport,
+    },
+};
+
+/// A JSON answer's schema with its keys out of alphabet order: a wire that
+/// writes them back sorted is caught.
+pub(crate) const ANSWER_SCHEMA: &str = r#"{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"required":["zeta","alpha"]}"#;
+
+/// [`ANSWER_SCHEMA`] as the structural tag a gateway spells for it: the
+/// schema node alone, under a bound on its white space.
+pub(crate) fn answer_tag() -> String {
+    format!(
+        r#"{{"format":{{"type":"json_schema","json_schema":{ANSWER_SCHEMA},"max_whitespace_cnt":32}}}}"#
+    )
+}
+
+/// A forced call's structural tag: one tool, its parameters between the
+/// template's tags.
+pub(crate) fn call_tag() -> String {
+    format!(
+        r#"{{"format":{{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[{{"begin":"<tool_call>","content":{{"type":"json_schema","json_schema":{ANSWER_SCHEMA}}},"end":"</tool_call>"}}],"at_least_one":true}}}}"#
+    )
+}
+
+/// A forced call as a tag by its `structures` and `triggers`, the spelling
+/// the guidance backend reads: one tool, any JSON object between the
+/// template's tags.
+pub(crate) fn structures_call_tag() -> String {
+    serde_json::json!({"type": "structural_tag",
+        "structures": [{"begin": "<tool_call>", "schema": {"type": "object"},
+                        "end": "</tool_call>"}],
+        "triggers": ["<tool_call>"]})
+    .to_string()
+}
+
+/// An engine whose grammar backend is pinned to another name than the one
+/// structural tags are spelled for, compiling every kind.
+pub(crate) fn pinned_other_backend() -> StructuredOutputsSupport {
+    StructuredOutputsSupport::new(
+        StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Guidance),
+        ConstraintKinds::ALL,
+    )
+}
 
 /// A connected client of `runtime`'s dialect and the mock engine behind it,
 /// joined over the three ipc endpoints `hs.sock`, `in.sock` and `out.sock`
@@ -24,16 +73,33 @@ pub(crate) async fn connected_pair_in(
     dir: &Path,
     runtime: RuntimeType,
 ) -> (ZmqEngineClient, MockEngine) {
-    connected_pair_declaring_in(dir, runtime, default_ready_response()).await
+    connected_pair_declaring_in(
+        dir,
+        runtime,
+        default_ready_response(),
+        EosTokenIds::default(),
+    )
+    .await
 }
 
 /// [`connected_pair_in`] with the mock engine answering the handshake with
-/// `ready` (an engine that declares an output layout, a window, ...).
+/// `ready` (an engine that declares an output layout, a window, ...) and the
+/// client holding `eos` from its connect.
 pub(crate) async fn connected_pair_declaring_in(
     dir: &Path,
     runtime: RuntimeType,
-    ready: EngineCoreReadyResponse,
+    mut ready: EngineCoreReadyResponse,
+    eos: EosTokenIds,
 ) -> (ZmqEngineClient, MockEngine) {
+    // An SGLang plugin reports its release and declares the structs it
+    // decodes; the mock's default names neither.
+    if runtime == RuntimeType::Sglang && !ready.vllm_version.starts_with("sglang-") {
+        let plugin = sglang_ready_response();
+        ready.vllm_version = plugin.vllm_version;
+        for (name, fields) in plugin.positional_layouts {
+            ready.positional_layouts.entry(name).or_insert(fields);
+        }
+    }
     let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
     let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
     let (client, engine) = tokio::join!(
@@ -43,7 +109,7 @@ pub(crate) async fn connected_pair_declaring_in(
             &output,
             1,
             "m".to_string(),
-            EosTokenIds::default(),
+            eos,
             runtime,
             Duration::from_secs(10)
         ),
@@ -67,7 +133,8 @@ pub(crate) async fn connected_pair_declaring(
     ready: EngineCoreReadyResponse,
 ) -> (ZmqEngineClient, MockEngine, TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let (client, engine) = connected_pair_declaring_in(dir.path(), runtime, ready).await;
+    let (client, engine) =
+        connected_pair_declaring_in(dir.path(), runtime, ready, EosTokenIds::default()).await;
     (client, engine, dir)
 }
 

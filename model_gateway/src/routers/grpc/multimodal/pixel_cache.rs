@@ -3,14 +3,16 @@
 //! `SMG_MM_PIXEL_CACHE_MB` unset or 0).
 
 use std::{
+    collections::{hash_map::Entry, HashMap},
     io::{self, BufWriter, Write},
     mem::size_of,
+    num::NonZeroUsize,
     sync::{Arc, OnceLock},
 };
 
 use llm_multimodal::{ModelSpecificValue, PreprocessedEncoderInputs};
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde_json::Value;
 
 use crate::observability::metrics::Metrics;
@@ -43,7 +45,10 @@ fn preprocessed_heap_bytes(preprocessed: &PreprocessedEncoderInputs) -> usize {
         .iter()
         .map(|(key, value)| key.len() + model_specific_value_heap_bytes(value))
         .sum();
-    preprocessed.encoder_input.nbytes()
+    preprocessed
+        .encoder_input
+        .shared_allocation()
+        .map_or_else(|| preprocessed.encoder_input.nbytes(), |_| 0)
         + preprocessed.encoder_input.ndim() * size_of::<usize>()
         + preprocessed.feature_token_counts.len() * size_of::<usize>()
         + preprocessed.item_sizes.len() * size_of::<(u32, u32)>()
@@ -75,12 +80,43 @@ const PIXEL_CACHE_KEY_OVERHEAD: usize = 128;
 
 struct PixelCacheInner {
     map: LruCache<PixelCacheKey, Arc<CachedPreprocessedItem>>,
+    recent_large_misses: LruCache<PixelCacheKey, u64>,
+    large_fill_bytes: u64,
+    allocations: HashMap<usize, usize>,
     cur_bytes: usize,
-    max_bytes: usize,
+}
+
+impl PixelCacheInner {
+    /// Charge a shared wire allocation when its first slice enters the cache.
+    fn charge(&mut self, value: &CachedPreprocessedItem) {
+        self.cur_bytes += value.heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD;
+        if let Some((id, capacity)) = value.preprocessed.encoder_input.shared_allocation() {
+            let count = self.allocations.entry(id).or_default();
+            if *count == 0 {
+                self.cur_bytes += capacity;
+            }
+            *count += 1;
+        }
+    }
+
+    /// Release a shared allocation's charge when its last slice leaves.
+    fn uncharge(&mut self, value: &CachedPreprocessedItem) {
+        self.cur_bytes -= value.heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD;
+        if let Some((id, capacity)) = value.preprocessed.encoder_input.shared_allocation() {
+            if let Entry::Occupied(mut count) = self.allocations.entry(id) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                    self.cur_bytes -= capacity;
+                }
+            }
+        }
+    }
 }
 
 /// Thread-safe, byte-budgeted LRU of per-image vision processor outputs.
 pub(crate) struct PixelCache {
+    max_bytes: usize,
     inner: Mutex<PixelCacheInner>,
 }
 
@@ -90,12 +126,22 @@ impl PixelCache {
         // zero, rather than appearing with the first image.
         Metrics::init_mm_pixel_cache_series();
         Self {
+            max_bytes,
             inner: Mutex::new(PixelCacheInner {
                 map: LruCache::unbounded(),
+                recent_large_misses: LruCache::sparse(
+                    NonZeroUsize::new(1024).unwrap_or(NonZeroUsize::MIN),
+                ),
+                large_fill_bytes: 0,
+                allocations: HashMap::new(),
                 cur_bytes: 0,
-                max_bytes,
             }),
         }
+    }
+
+    /// Upper bound for the total size of resident entries.
+    pub(super) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub(crate) fn get(&self, key: &PixelCacheKey) -> Option<Arc<CachedPreprocessedItem>> {
@@ -103,35 +149,130 @@ impl PixelCache {
         inner.map.get(key).cloned()
     }
 
-    pub(crate) fn insert(&self, key: PixelCacheKey, value: Arc<CachedPreprocessedItem>) {
-        let entry_bytes = value.heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD;
+    /// Remember large cold fills without pinning their pixels. Admit when at
+    /// least half the images recurred within one cache budget of intervening fills.
+    pub(super) fn admit_repeated<'a>(
+        &self,
+        keys: impl ExactSizeIterator<Item = &'a PixelCacheKey>,
+        capacity: usize,
+    ) -> bool {
+        let required = keys.len().div_ceil(2);
         let mut inner = self.inner.lock();
-        if entry_bytes > inner.max_bytes {
-            return;
+        let start = inner.large_fill_bytes;
+        let end = start.wrapping_add(capacity as u64);
+        inner.large_fill_bytes = end;
+        keys.filter_map(|key| inner.recent_large_misses.put(key.clone(), end))
+            .filter(|previous| start.wrapping_sub(*previous) < self.max_bytes as u64)
+            .count()
+            >= required
+    }
+
+    pub(crate) fn insert(&self, key: PixelCacheKey, value: Arc<CachedPreprocessedItem>) {
+        self.insert_locked(self.inner.lock(), [(key, value)], true);
+    }
+
+    /// Insert the request's misses that are still absent under the cache lock.
+    pub(super) fn insert_batch(
+        &self,
+        entries: impl IntoIterator<Item = (PixelCacheKey, Arc<CachedPreprocessedItem>)>,
+    ) {
+        self.insert_locked(self.inner.lock(), entries, false);
+    }
+
+    /// Check capacity plus the separately allocated metadata of every slice.
+    pub(super) fn shared_batch_fits<'a>(
+        &self,
+        capacity: usize,
+        entries: impl Iterator<Item = &'a PreprocessedEncoderInputs>,
+    ) -> bool {
+        self.max_bytes
+            .checked_sub(capacity)
+            .is_some_and(|remaining| {
+                entries
+                    .map(|entry| preprocessed_heap_bytes(entry) + PIXEL_CACHE_KEY_OVERHEAD)
+                    .try_fold(remaining, usize::checked_sub)
+                    .is_some()
+            })
+    }
+
+    /// Install a whole shared allocation only if it fits and replacing its
+    /// images releases every older allocation touched by the replacement.
+    pub(super) fn insert_shared_batch(
+        &self,
+        entries: Vec<(PixelCacheKey, Arc<CachedPreprocessedItem>)>,
+        capacity: usize,
+    ) -> bool {
+        if !self.shared_batch_fits(
+            capacity,
+            entries.iter().map(|(_, entry)| &entry.preprocessed),
+        ) {
+            return false;
         }
-        let PixelCacheInner {
-            map,
-            cur_bytes,
-            max_bytes,
-        } = &mut *inner;
-        if let Some(previous) = map.put(key, value) {
-            *cur_bytes = cur_bytes.saturating_sub(previous.heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD);
-        }
-        *cur_bytes += entry_bytes;
-        let mut evicted_entries = 0;
-        while *cur_bytes > *max_bytes {
-            match map.pop_lru() {
-                Some((_, evicted)) => {
-                    *cur_bytes =
-                        cur_bytes.saturating_sub(evicted.heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD);
-                    evicted_entries += 1;
-                }
-                None => break,
+        let mut replaced = HashMap::new();
+        let inner = self.inner.lock();
+        for (key, _) in &entries {
+            if let Some((owner, _)) = inner
+                .map
+                .peek(key)
+                .and_then(|value| value.preprocessed.encoder_input.shared_allocation())
+            {
+                *replaced.entry(owner).or_insert(0) += 1;
             }
         }
-        let (bytes, entries) = (*cur_bytes, map.len());
+        if replaced
+            .iter()
+            .any(|(owner, count)| inner.allocations.get(owner) != Some(count))
+        {
+            return false;
+        }
+        self.insert_locked(inner, entries, true);
+        true
+    }
+
+    /// Keep replacement checks and insertion within the same cache lock.
+    fn insert_locked(
+        &self,
+        mut inner: MutexGuard<'_, PixelCacheInner>,
+        entries: impl IntoIterator<Item = (PixelCacheKey, Arc<CachedPreprocessedItem>)>,
+        replace: bool,
+    ) {
+        let mut released = Vec::new();
+        let mut evicted_entries = 0;
+        let mut inserted = false;
+        for (key, value) in entries {
+            if !replace && inner.map.contains(&key) {
+                continue;
+            }
+            let capacity = value
+                .preprocessed
+                .encoder_input
+                .shared_allocation()
+                .map_or(0, |(_, bytes)| bytes);
+            if value.heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD + capacity > self.max_bytes {
+                continue;
+            }
+            inserted = true;
+            inner.charge(&value);
+            if let Some(previous) = inner.map.put(key, value) {
+                inner.uncharge(&previous);
+                released.push(previous);
+            }
+        }
+        while inner.cur_bytes > self.max_bytes {
+            if let Some((_, evicted)) = inner.map.pop_lru() {
+                inner.uncharge(&evicted);
+                released.push(evicted);
+                evicted_entries += 1;
+            } else {
+                break;
+            }
+        }
+        let (bytes, entries) = (inner.cur_bytes, inner.map.len());
         drop(inner);
-        Metrics::record_mm_pixel_cache_insert(evicted_entries, bytes, entries);
+        if inserted {
+            Metrics::record_mm_pixel_cache_insert(evicted_entries, bytes, entries);
+        }
+        drop(released);
     }
 
     #[cfg(test)]
@@ -230,243 +371,5 @@ fn write_fingerprint_value(writer: &mut impl Write, value: &Value) -> io::Result
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use ndarray::{ArrayD, IxDyn};
-    use serde_json::json;
-
-    use super::*;
-
-    /// Canonicalization ignores nested object order without mutating either input.
-    #[test]
-    fn fingerprint_is_canonical_and_borrowed() {
-        let model = json!({"z": [{"b": 1, "a": 2}], "a": [3, 4]});
-        let config = json!({"z": 1, "a": {"y": true, "x": null}});
-        let before = (model.to_string(), config.to_string());
-        let mut sorted_model = model.clone();
-        let mut sorted_config = config.clone();
-        sorted_model.sort_all_objects();
-        sorted_config.sort_all_objects();
-        assert_eq!(
-            config_fingerprint("tokenizer", &config, &model).unwrap(),
-            config_fingerprint("tokenizer", &sorted_config, &sorted_model).unwrap()
-        );
-        assert_eq!(before, (model.to_string(), config.to_string()));
-    }
-
-    /// Typed framing preserves distinctions that JSON serialization previously made.
-    #[test]
-    fn fingerprint_distinguishes_types_and_boundaries() {
-        let values = [
-            json!(null),
-            json!(false),
-            json!(true),
-            json!(0),
-            json!(0.0),
-            json!(-0.0),
-            json!(1),
-            json!(1.0),
-            json!(f64::from_bits(1)),
-            json!(-1),
-            json!(u64::MAX),
-            json!(""),
-            json!("0"),
-            json!([]),
-            json!({}),
-            json!(["a", "bc"]),
-            json!(["ab", "c"]),
-            json!({"a": "bc"}),
-            json!({"ab": "c"}),
-            json!([1, 2]),
-            json!([2, 1]),
-            json!([1, 23]),
-            json!([12, 3]),
-            json!("\n"),
-            json!("\\n"),
-            json!("α\0β"),
-        ];
-        let mut encodings = std::collections::HashSet::new();
-        for value in values {
-            let mut encoded = Vec::new();
-            write_fingerprint_value(&mut encoded, &value).unwrap();
-            assert!(encodings.insert(encoded), "aliased value: {value}");
-        }
-        assert_ne!(
-            config_fingerprint("a\0b", &json!("c"), &Value::Null).unwrap(),
-            config_fingerprint("a", &json!("b\0c"), &Value::Null).unwrap()
-        );
-    }
-
-    /// Each supplied metadata value, tokenizer, and borrowed model participates in cache identity.
-    #[test]
-    fn fingerprint_keeps_all_cache_identity_fields() {
-        let config = json!({
-            "model_id": "model", "model_type": "minimax_m3_vl",
-            "preprocessor_config": {"patch_size": 14},
-            "image_wire_dtype": "bfloat16", "transparency": "keep_alpha",
-        });
-        let mut model = json!({"vision_config": {"hidden_size": 1024}});
-        let original = config_fingerprint("tokenizer", &config, &model).unwrap();
-        let cache = PixelCache::new(1024 * 1024);
-        let mut key = pixel_cache_key("same-image");
-        key.config_fingerprint = original;
-        cache.insert(key.clone(), pixel_cache_item(1, 8));
-        assert!(cache.get(&key).is_some());
-        for field in config.as_object().unwrap().keys() {
-            let mut changed = config.clone();
-            changed[field] = json!("different");
-            key.config_fingerprint = config_fingerprint("tokenizer", &changed, &model).unwrap();
-            assert!(cache.get(&key).is_none(), "omitted field: {field}");
-        }
-        assert_ne!(
-            original,
-            config_fingerprint("other", &config, &model).unwrap()
-        );
-        model["vision_config"]["hidden_size"] = json!(2048);
-        assert_ne!(
-            original,
-            config_fingerprint("tokenizer", &config, &model).unwrap()
-        );
-    }
-
-    /// The last buffered bytes participate even around buffer boundaries and large writes.
-    #[test]
-    fn fingerprint_includes_long_string_tails() {
-        for length in [4095, 4096, 4097, 512 * 1024] {
-            let mut text = "\nα\0".repeat(length / 4);
-            text.extend(std::iter::repeat_n('x', length - text.len()));
-            let before = config_fingerprint("t", &json!({}), &json!({"text": text})).unwrap();
-            text.pop().unwrap();
-            text.push('y');
-            assert_ne!(
-                before,
-                config_fingerprint("t", &json!({}), &json!({"text": text})).unwrap()
-            );
-        }
-    }
-
-    fn pixel_cache_item(token_count: usize, payload: usize) -> Arc<CachedPreprocessedItem> {
-        Arc::new(CachedPreprocessedItem {
-            preprocessed: PreprocessedEncoderInputs {
-                encoder_input: ArrayD::from_elem(IxDyn(&[1, payload]), token_count as f32).into(),
-                feature_token_counts: vec![token_count],
-                item_sizes: vec![(payload as u32, 1)],
-                model_specific: HashMap::new(),
-            },
-        })
-    }
-
-    fn pixel_cache_key(hash: &str) -> PixelCacheKey {
-        PixelCacheKey {
-            image_hash: hash.to_string(),
-            config_fingerprint: 7,
-        }
-    }
-
-    #[test]
-    fn pixel_cache_hit_returns_shared_arc() {
-        let cache = PixelCache::new(1024 * 1024);
-        let value = pixel_cache_item(10, 64);
-        cache.insert(pixel_cache_key("a"), value.clone());
-        let got = cache.get(&pixel_cache_key("a")).expect("hit");
-        assert_eq!(got.preprocessed.feature_token_counts, vec![10]);
-        assert!(Arc::ptr_eq(&got, &value));
-        assert!(cache.get(&pixel_cache_key("missing")).is_none());
-    }
-
-    #[test]
-    fn pixel_cache_key_distinguishes_fingerprint() {
-        let cache = PixelCache::new(1024 * 1024);
-        let mut k_other_model = pixel_cache_key("a");
-        k_other_model.config_fingerprint = 99;
-        cache.insert(pixel_cache_key("a"), pixel_cache_item(1, 8));
-        cache.insert(k_other_model.clone(), pixel_cache_item(3, 8));
-        assert_eq!(
-            cache
-                .get(&pixel_cache_key("a"))
-                .unwrap()
-                .preprocessed
-                .feature_token_counts,
-            vec![1]
-        );
-        assert_eq!(
-            cache
-                .get(&k_other_model)
-                .unwrap()
-                .preprocessed
-                .feature_token_counts,
-            vec![3]
-        );
-        assert_eq!(cache.len(), 2);
-    }
-
-    #[test]
-    fn pixel_cache_evicts_lru_when_over_budget() {
-        let entry = pixel_cache_item(1, 4096).heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD;
-        let budget = entry * 2 + entry / 2;
-        let cache = PixelCache::new(budget);
-        cache.insert(pixel_cache_key("a"), pixel_cache_item(1, 4096));
-        cache.insert(pixel_cache_key("b"), pixel_cache_item(2, 4096));
-        assert!(cache.get(&pixel_cache_key("a")).is_some());
-        assert!(cache.get(&pixel_cache_key("b")).is_some());
-        assert!(cache.get(&pixel_cache_key("a")).is_some());
-        cache.insert(pixel_cache_key("c"), pixel_cache_item(3, 4096));
-        assert!(cache.get(&pixel_cache_key("a")).is_some());
-        assert!(cache.get(&pixel_cache_key("b")).is_none());
-        assert!(cache.get(&pixel_cache_key("c")).is_some());
-        assert!(cache.current_bytes() <= budget);
-    }
-
-    /// The series a sample is on, as `(bytes, entries, evictions)`; `None`
-    /// until every one of the three families is rendered.
-    fn exported(handle: &metrics_exporter_prometheus::PrometheusHandle) -> Option<(f64, f64, f64)> {
-        let body = handle.render();
-        let sample = |family: &str| -> Option<f64> {
-            body.lines()
-                .find_map(|line| line.strip_prefix(&format!("{family} ")))
-                .and_then(|value| value.trim().parse().ok())
-        };
-        Some((
-            sample("smg_mm_pixel_cache_bytes")?,
-            sample("smg_mm_pixel_cache_entries")?,
-            sample("smg_mm_pixel_cache_evictions_total")?,
-        ))
-    }
-
-    /// What the cache holds and what it has dropped are on `/metrics`: at
-    /// zero from the moment the cache exists, then after every insert.
-    #[test]
-    fn occupancy_and_evictions_are_exported() {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            let entry = (pixel_cache_item(1, 4096).heap_bytes() + PIXEL_CACHE_KEY_OVERHEAD) as f64;
-            let cache = PixelCache::new(entry as usize * 2 + entry as usize / 2);
-            assert_eq!(exported(&handle), Some((0.0, 0.0, 0.0)));
-
-            cache.insert(pixel_cache_key("a"), pixel_cache_item(1, 4096));
-            cache.insert(pixel_cache_key("b"), pixel_cache_item(2, 4096));
-            assert_eq!(exported(&handle), Some((entry * 2.0, 2.0, 0.0)));
-
-            // The third entry pushes the first one out.
-            cache.insert(pixel_cache_key("c"), pixel_cache_item(3, 4096));
-            assert_eq!(exported(&handle), Some((entry * 2.0, 2.0, 1.0)));
-            assert!(cache.get(&pixel_cache_key("a")).is_none());
-
-            // An entry the whole budget cannot hold is bypassed, not counted
-            // as an eviction.
-            cache.insert(pixel_cache_key("huge"), pixel_cache_item(4, 1 << 20));
-            assert_eq!(exported(&handle), Some((entry * 2.0, 2.0, 1.0)));
-        });
-    }
-
-    #[test]
-    fn pixel_cache_oversized_entry_is_bypassed() {
-        let cache = PixelCache::new(32);
-        cache.insert(pixel_cache_key("huge"), pixel_cache_item(1, 1024));
-        assert!(cache.get(&pixel_cache_key("huge")).is_none());
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.current_bytes(), 0);
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/multimodal/pixel_cache/tests.rs"]
+mod tests;

@@ -41,6 +41,10 @@ pub struct Sequence {
     /// `token_ids`, `prefix_index` and `cached_prefix` stay unused.
     incremental: Option<Box<dyn IncrementalDecoder>>,
     eager_stop_matching: bool,
+    /// Whether the sequence began from seed tokens: its window then holds
+    /// only what followed the seed's set-up, and it ends through
+    /// `Decoder::finish_decode`; else through `finish_unseeded_decode`.
+    seeded: bool,
     /// Steps and finishes whose decode no longer started with the emitted text
     /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
     prefix_mismatches: u32,
@@ -81,6 +85,7 @@ impl Sequence {
         Self {
             incremental: tokenizer.incremental_decoder(skip_special_tokens),
             eager_stop_matching: false,
+            seeded: false,
             prefix_mismatches: 0,
             tokenizer,
             token_ids: Vec::new(),
@@ -123,6 +128,7 @@ impl Sequence {
         Self {
             incremental,
             eager_stop_matching: false,
+            seeded: len > 0,
             prefix_mismatches: 0,
             tokenizer,
             token_ids,
@@ -152,6 +158,7 @@ impl Sequence {
         self.prefix_index = 0;
         self.cached_prefix.clear();
         self.prefix_mismatches = 0;
+        self.seeded = false;
         if let Some(decoder) = self.incremental.as_mut() {
             decoder.reset();
         }
@@ -242,17 +249,15 @@ impl Sequence {
 
     /// Finish incremental decoding without inventing an extra token: the
     /// text the decoder still holds (a replacement character waiting for
-    /// text after it, a complete character held with the bytes after it),
-    /// rendered as the full decode renders the end of the same ids; a
-    /// character the end cut short (its first bytes, with no token to finish
-    /// it) is released as nothing, not as the replacement character the full
-    /// decode renders for it. That holds whatever ended the stream, a length
-    /// limit or a stop token the stop decoder matched (the stop token never
-    /// goes through the decoder, and a visible stop's own text follows the
-    /// held text); a token the decoder does see after those bytes closes the
-    /// character at its step, as the reference stream does. A seeded sequence
-    /// that generated nothing releases nothing: what the decoder holds is the
-    /// seed's, and the seed is prompt text.
+    /// text after it or a complete character held with the bytes after it),
+    /// dropping the bytes of a character the end cut short. That holds
+    /// whatever ended the stream, a length limit or a stop token the stop
+    /// decoder matched (the stop token never goes through the decoder, and a
+    /// visible stop's own text follows the held text); a token the decoder
+    /// does see after those bytes closes the character at its step, as the
+    /// reference stream does.
+    /// A seeded sequence that generated nothing releases nothing: what the
+    /// decoder holds is the seed's, and the seed is prompt text.
     pub fn finish(&mut self) -> Result<String> {
         if let Some(decoder) = self.incremental.as_mut() {
             let mut text = String::new();
@@ -265,12 +270,18 @@ impl Sequence {
             }
             return Ok(text);
         }
-        let step = self.tokenizer.finish_decode(
+        let (ids, prefix, index) = (
             &mut self.token_ids,
             &mut self.cached_prefix,
             &mut self.prefix_index,
-            self.skip_special_tokens,
-        )?;
+        );
+        let step = if self.seeded {
+            self.tokenizer
+                .finish_decode(ids, prefix, index, self.skip_special_tokens)?
+        } else {
+            self.tokenizer
+                .finish_unseeded_decode(ids, prefix, index, self.skip_special_tokens)?
+        };
         if step.prefix_mismatch {
             self.prefix_mismatches += 1;
         }
@@ -288,6 +299,44 @@ impl Sequence {
     #[inline]
     pub fn tokenizer(&self) -> &Arc<dyn TokenizerTrait> {
         &self.tokenizer
+    }
+
+    pub(crate) fn token_to_id(&self, text: &str) -> Option<TokenIdType> {
+        self.tokenizer.token_to_id(text)
+    }
+
+    /// Decode one token in isolation under this stream's special-token policy.
+    pub(crate) fn decode_token(&self, id: TokenIdType) -> Result<String> {
+        self.tokenizer.decode(&[id], self.skip_special_tokens)
+    }
+
+    pub(crate) fn preserves_strings(
+        &self,
+        strings: &[String],
+        markers: &[&str],
+        stops_on: impl Fn(TokenIdType) -> bool,
+    ) -> Result<bool> {
+        for &marker in markers {
+            let Some(id) = self.token_to_id(marker) else {
+                return Ok(false);
+            };
+            if self.decode_token(id)? != marker {
+                return Ok(false);
+            }
+        }
+        if self.skip_special_tokens {
+            for text in strings {
+                let encoded = self.tokenizer.encode(text, false)?;
+                let ids = encoded.token_ids();
+                if matches!(ids, [id] if stops_on(*id)) {
+                    continue;
+                }
+                if self.tokenizer.decode(ids, true)? != self.tokenizer.decode(ids, false)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Get the current token ids in the buffer (sliding window, not full history).

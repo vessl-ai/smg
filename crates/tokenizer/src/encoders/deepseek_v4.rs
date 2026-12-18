@@ -25,33 +25,42 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
         find_last_user_index, merge_tool_messages, push_tools_and_response_format,
-        render_v4_tools_template, sort_tool_results_by_call_order, task_sp_token, to_json,
-        tool_schemas, DsmlTags, IncomingBlocks, Turn,
+        render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
+        task_sp_token, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
     },
     RendererProfile,
 };
 use crate::{
-    chat_template::{ThinkingKeyName, ThinkingToggle},
+    chat_template::{ChatTemplateContentFormat, ThinkingKeyName, ThinkingToggle},
     traits::RendererCapabilities,
 };
 
-/// Native effort names the engine's copy of the encoder accepts (the keys of
-/// its effort table).
-const NATIVE_EFFORT_VALUES: &[&str] = &["low", "high", "max"];
+/// The effort names the renderer takes as levels, as DeepSeek's API reads
+/// them: the encoder's own `low`, `high` and `max` (the keys of its effort
+/// table), and the names the API accepts for compatibility, `minimal` as
+/// `low`, `medium` and `xhigh` as `high`
+/// (<https://api-docs.deepseek.com/api/create-chat-completion/>) and `ultra`
+/// as `max` (the API's list of accepted values names it; its prompt is
+/// `max`'s).
+const NATIVE_EFFORT_VALUES: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
-    // No opinion on content parts: the (usually absent) template's format.
-    content_format: None,
+    // One string per message: the encoder reads a message's content as text
+    // and has no reading of a part list (V4.1's flattens one itself), so the
+    // gateway joins a message's text parts before the render, whatever
+    // format a chat template the checkpoint ships would take.
+    content_format: Some(ChatTemplateContentFormat::String),
     // Thinking defaults ON like the engine's own server: `thinking: false`,
     // its `enable_thinking` alias or `reasoning_effort: "none"` turns it off.
     thinking_toggle: ThinkingToggle::DefaultOn,
-    thinking_key_name: ThinkingKeyName::Thinking,
+    thinking_key_name: Some(ThinkingKeyName::Thinking),
     native_effort_values: NATIVE_EFFORT_VALUES,
-    // `reasoning_effort` is read as the engine's own server reads it:
-    // `"none"` is chat mode, every other value (`"minimal"` included, which
-    // the engine maps to the low effort) keeps thinking on. Declaring the
-    // off word keeps the gateway's parser arming on that rule.
+    // `reasoning_effort` is read as DeepSeek's API reads it: `"none"` is chat
+    // mode, every level (`"minimal"` included, which the API maps to `low`)
+    // keeps thinking on. Declaring the off word keeps the gateway's parser
+    // arming on that rule.
     native_effort_off_values: &["none"],
     // `<｜Assistant｜><think>` ends the prompt when thinking is on.
     think_in_prefill: true,
@@ -136,7 +145,7 @@ const REASONING_EFFORT_BEYOND_MAXIMUM: &str = "Reasoning Effort: Beyond maximum 
 
 /// Mirrors V4's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name (`tool_calls`, not `function_calls` like V3.2) and bare tags.
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 
@@ -167,7 +176,7 @@ fn render_message(
     }
 
     match turn.role {
-        "system" => render_system(&mut prompt, &turn),
+        "system" => render_system_message(&mut prompt, &turn, render_tools),
         "developer" => render_developer(&mut prompt, &turn)?,
         "user" => render_user(&mut prompt, turn.msg, turn.content),
         "latest_reminder" => {
@@ -207,18 +216,6 @@ fn render_message(
         last_user_idx,
     )?;
     Ok(prompt)
-}
-
-/// A system message: its content, then the tools and the response format
-/// it carries.
-fn render_system(prompt: &mut String, turn: &Turn<'_>) {
-    prompt.push_str(turn.content);
-    push_tools_and_response_format(
-        prompt,
-        turn.tools.as_deref(),
-        turn.response_format,
-        render_tools,
-    );
 }
 
 /// A developer message: the user token, its content, then the tools and
@@ -444,7 +441,7 @@ pub(crate) fn render_messages(
     // thinking, a user turn otherwise.
     let messages = marks::without_marks(messages);
     // Preprocess: merge tool messages and sort tool results.
-    let merged = merge_tool_messages(&messages, IncomingBlocks::Rebuilt);
+    let merged = merge_tool_messages(messages.into_owned(), IncomingBlocks::Rebuilt);
     let mut full_messages = sort_tool_results_by_call_order(merged);
     let mut prompt = if params.add_default_bos_token {
         BOS.to_string()
@@ -461,7 +458,7 @@ pub(crate) fn render_messages(
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_user_index(&full_messages);
-        full_messages = drop_thinking_messages(&full_messages, last_user_idx);
+        full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
     }
     for idx in 0..full_messages.len() {
         prompt.push_str(&render_message(
@@ -552,7 +549,10 @@ mod tests {
                 "effort {effort:?} outside thinking mode"
             );
         }
-        assert_eq!(PROFILE.native_effort_values, &["low", "high", "max"]);
+        assert_eq!(
+            PROFILE.native_effort_values,
+            &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        );
     }
 
     #[test]
@@ -961,6 +961,49 @@ mod tests {
                      You MUST strictly adhere to the following schema to reply:\n\
                      {{\"type\": \"json_object\"}}{ASSISTANT_SP_TOKEN}{thinking_token}"
                 )
+            );
+        }
+    }
+
+    /// A system message renders its content first, then the tools block and
+    /// the response-format section it carries, each after a blank line, in
+    /// that order, before the user turn; the same in both thinking modes.
+    #[test]
+    fn a_system_message_renders_its_content_then_its_tools_then_its_response_format() {
+        let messages = [
+            json!({
+                "role": "system",
+                "content": "Use the tool.",
+                "tools": [{ "type": "function", "function": { "name": "lookup_weather",
+                    "description": "Look up", "parameters": { "type": "object",
+                    "properties": { "query": { "type": "string" } }, "required": ["query"] } } }],
+                "response_format": { "type": "json_object" },
+            }),
+            user("hello"),
+        ];
+        for (mode, thinking_token) in [
+            (ThinkingMode::Thinking, THINKING_START_TOKEN),
+            (ThinkingMode::Chat, THINKING_END_TOKEN),
+        ] {
+            let out = encode_messages(&messages, mode, &EncodeParams::default()).unwrap();
+            let tools = out.find("## Tools\n").expect("the tools block");
+            let format = out
+                .find("## Response Format:\n\n")
+                .expect("the response-format section");
+            assert!(
+                out.starts_with(&format!(
+                    "{BOS_TOKEN}Use the tool.\n\n## Tools\n\nYou have access"
+                )),
+                "{out}"
+            );
+            assert!(tools < format, "{out}");
+            assert!(
+                out[tools..format].contains(r#""name": "lookup_weather""#)
+                    && out.ends_with(&format!(
+                        "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n\
+                         {{\"type\": \"json_object\"}}{USER_SP_TOKEN}hello{ASSISTANT_SP_TOKEN}{thinking_token}"
+                    )),
+                "{out}"
             );
         }
     }

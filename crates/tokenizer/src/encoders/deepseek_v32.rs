@@ -16,9 +16,9 @@ use serde_json::Value;
 // are different algorithms and texts and stay here.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, find_last_user_index,
-        push_tools_and_response_format, to_json, tool_schemas, Turn, ASSISTANT, BOS, DSML, EOS,
-        THINKING_END, THINKING_START, USER,
+        after_last_user, at_or_after_last_user, drop_thinking_messages, find_last_user_index,
+        push_tools_and_response_format, render_system_message, to_json, tool_schemas, Turn,
+        ASSISTANT, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
     },
     marks, RendererProfile,
 };
@@ -79,7 +79,7 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     content_format: None,
     // Thinking is gated on the `thinking` kwarg, default off.
     thinking_toggle: ThinkingToggle::DefaultOff,
-    thinking_key_name: ThinkingKeyName::Thinking,
+    thinking_key_name: Some(ThinkingKeyName::Thinking),
     // Switches off on the protocol's `none` / `minimal`: no words of its own.
     native_effort_values: &[],
     native_effort_off_values: &[],
@@ -174,6 +174,10 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
             Value::String(s) => ("true", s.clone()),
             other => ("false", to_json(other)),
         };
+        // The parse above makes a mark a client escaped in JSON text (`\ufdd0`) a
+        // character after the request's marks were stripped: strip it here, so that
+        // only the renderer's own marks reach the prompt.
+        let (k, value_str) = (marks::strip(k), marks::strip(&value_str));
         parts.push(format!(
             "<{DSML}parameter name=\"{k}\" string=\"{is_str}\">{value_str}</{DSML}parameter>",
         ));
@@ -181,7 +185,7 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
     Ok(parts.join("\n"))
 }
 
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_tools_template(&tool_schemas(tools))
 }
 
@@ -193,16 +197,17 @@ fn equals_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
 // ---------------------------------------------------------------------------
 // render_message — direct port of the Python function with the same name:
 // the message read into its parts (the family's `Turn`), one function per
-// role for the arms of its `match role`.
+// role for the arms of its `match role`. The last user turn, which the Python
+// finds again for every message, comes from the caller: one scan a render.
 // ---------------------------------------------------------------------------
 
 fn render_message(
     index: usize,
     messages: &[Value],
+    last_user_idx: Option<usize>,
     thinking_mode: ThinkingMode,
 ) -> Result<String, DsEncodingError> {
     let turn = Turn::read(index, messages)?;
-    let last_user_idx = find_last_user_index(messages);
     let mut prompt = String::new();
 
     // The thinking token after a user or developer message opens the thinking
@@ -210,7 +215,7 @@ fn render_message(
     let opens_thinking = equals_last_user(index, last_user_idx) && thinking_mode.is_thinking();
 
     match turn.role {
-        "system" => render_system(&mut prompt, &turn),
+        "system" => render_system_message(&mut prompt, &turn, render_tools),
         "developer" => render_developer(&mut prompt, &turn, opens_thinking)?,
         "user" => render_user(&mut prompt, turn.content, opens_thinking),
         "tool" => {
@@ -242,18 +247,6 @@ fn thinking_token(opens_thinking: bool) -> &'static str {
     } else {
         THINKING_END
     }
-}
-
-/// A system message: its content (`system_msg_template` is "{content}"),
-/// then the tools and the response format it carries.
-fn render_system(prompt: &mut String, turn: &Turn<'_>) {
-    prompt.push_str(turn.content);
-    push_tools_and_response_format(
-        prompt,
-        turn.tools.as_deref(),
-        turn.response_format,
-        render_tools,
-    );
 }
 
 /// A developer message: a user message made of the tools and the response
@@ -425,37 +418,6 @@ fn render_assistant(
 }
 
 // ---------------------------------------------------------------------------
-// drop_thinking_messages
-// ---------------------------------------------------------------------------
-
-fn drop_thinking_messages(messages: &[Value]) -> Vec<Value> {
-    let last_user_idx = find_last_user_index(messages);
-    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
-
-    for (idx, msg) in messages.iter().enumerate() {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        let always_keep =
-            matches!(role, "user" | "system" | "tool") || at_or_after_last_user(idx, last_user_idx);
-
-        if always_keep {
-            out.push(msg.clone());
-            continue;
-        }
-
-        if role == "assistant" {
-            let mut cloned = msg.clone();
-            if let Some(obj) = cloned.as_object_mut() {
-                obj.remove("reasoning_content");
-            }
-            out.push(cloned);
-        }
-        // Other roles before last_user_idx are dropped, matching Python.
-    }
-
-    out
-}
-
-// ---------------------------------------------------------------------------
 // encode_messages — public entry point
 // ---------------------------------------------------------------------------
 
@@ -502,11 +464,20 @@ pub(crate) fn render_messages(
     };
 
     if thinking_mode.is_thinking() && params.drop_thinking {
-        full_messages = drop_thinking_messages(&full_messages);
+        let last_user_idx = find_last_user_index(&full_messages);
+        full_messages =
+            drop_thinking_messages(full_messages, last_user_idx, &["user", "system", "tool"]);
     }
 
+    // Read behind the drop, which can move the last user turn.
+    let last_user_idx = find_last_user_index(&full_messages);
     for idx in 0..full_messages.len() {
-        prompt.push_str(&render_message(idx, &full_messages, thinking_mode)?);
+        prompt.push_str(&render_message(
+            idx,
+            &full_messages,
+            last_user_idx,
+            thinking_mode,
+        )?);
     }
 
     Ok(prompt)
@@ -738,6 +709,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_thinking_opens_at_the_last_user_turn_the_drop_moved() {
+        // The drop takes the developer message out from before the last user
+        // turn, which moves from index 2 to 1: the opener follows that turn,
+        // and the earlier user turn keeps the closer.
+        let msgs = [
+            user("first"),
+            json!({ "role": "developer", "content": "earlier developer note" }),
+            user("now"),
+        ];
+        let out = encode_messages(&msgs, ThinkingMode::Thinking, &EncodeParams::default()).unwrap();
+
+        let expected = format!(
+            "{BOS_TOKEN}{USER_SP_TOKEN}first{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}\
+             {USER_SP_TOKEN}now{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}"
+        );
+        assert_eq!(out, expected);
+    }
+
     /// The engine's renderer hands this encoder a `developer` message as
     /// written (its developer-to-system rewrite is the template path's), so
     /// the encoding's own developer branch renders it: a user turn made of the
@@ -786,6 +776,49 @@ mod tests {
             out,
             "<｜begin▁of▁sentence｜><｜User｜>Colour of the sky?<｜Assistant｜></think><｜User｜>\n\n# The user's message is: Answer in one word.<｜Assistant｜><think>"
         );
+    }
+
+    /// A system message renders its content first, then the tools block and
+    /// the response-format section it carries, each after a blank line, in
+    /// that order, before the user turn; the same in both thinking modes.
+    #[test]
+    fn a_system_message_renders_its_content_then_its_tools_then_its_response_format() {
+        let messages = [
+            json!({
+                "role": "system",
+                "content": "Use the tool.",
+                "tools": [{ "type": "function", "function": { "name": "lookup_weather",
+                    "description": "Look up", "parameters": { "type": "object",
+                    "properties": { "query": { "type": "string" } }, "required": ["query"] } } }],
+                "response_format": { "type": "json_object" },
+            }),
+            user("hello"),
+        ];
+        for (mode, thinking_token) in [
+            (ThinkingMode::Thinking, THINKING_START_TOKEN),
+            (ThinkingMode::Chat, THINKING_END_TOKEN),
+        ] {
+            let out = encode_messages(&messages, mode, &EncodeParams::default()).unwrap();
+            let tools = out.find("## Tools\n").expect("the tools block");
+            let format = out
+                .find("## Response Format:\n\n")
+                .expect("the response-format section");
+            assert!(
+                out.starts_with(&format!(
+                    "{BOS_TOKEN}Use the tool.\n\n## Tools\nYou have access"
+                )),
+                "{out}"
+            );
+            assert!(tools < format, "{out}");
+            assert!(
+                out[tools..format].contains(r#""name": "lookup_weather""#)
+                    && out.ends_with(&format!(
+                        "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n\
+                         {{\"type\": \"json_object\"}}{USER_SP_TOKEN}hello{ASSISTANT_SP_TOKEN}{thinking_token}"
+                    )),
+                "{out}"
+            );
+        }
     }
 
     /// The reference writes the response-format section under `if

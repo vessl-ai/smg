@@ -1,6 +1,6 @@
 [package]
 name = "smg-golang"
-version = "1.15.0"
+version = "1.17.0"
 edition = "2021"
 rust-version.workspace = true
 
@@ -34,10 +34,13 @@ workspace = true
 [dependencies.llm-tokenizer]
 workspace = true
 
-[dependencies.tool-parser]
+[dependencies.smg-symphony]
 workspace = true
 
 [dependencies.smg-grpc-client]
+workspace = true
+
+[dependencies.smg-worker]
 workspace = true
 
 [features]
