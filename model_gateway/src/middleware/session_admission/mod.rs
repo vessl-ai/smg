@@ -109,26 +109,30 @@
 //! members, so a parent header cannot grow one group without bound; a child
 //! past it is handled as a new conversation.
 //!
-//! A turn ends when its response body ends or is dropped. A WASM `OnResponse`
-//! hook reads the whole response and rebuilds it with the original parts,
-//! so behind such a hook the turn rides on the rebuilt body and ends with it
-//! (as the request-level admission permit does). A turn whose response is
-//! not a success (a refusal by the request-level admission, a handler
-//! error), or that ends before its
-//! response head (the client went away while the request waited in the
-//! request-level admission's queue or before the engine answered), does not
-//! count as serving its group: a group that never served a turn leaves at
-//! once when it has a single member and nothing in flight or held, so a
-//! refused or abandoned new conversation does not keep its slot for the idle
-//! timeout (a group already shared by a parent and a child stays until the
-//! idle timeout). A success head alone does not serve either: a turn
-//! serves once the handler's first data frame went out (a keep-alive frame
-//! is not one), or its body reached its end, and then even if the client
-//! leaves mid-body. A turn whose body ends before that frame does not count
-//! as serving: the request-level permit refused it (the priority scheduler
-//! preempted the request after its head, a refusal), the body failed (a
-//! success head, then an error and no answer), or the client dropped the
-//! body (its own timeout before the first token under overload, say).
+//! A turn ends when its response body ends or is dropped. A WASM
+//! `OnResponse` hook reads the whole response and rebuilds it with the
+//! original parts, so behind such a hook the turn rides on the rebuilt body
+//! and ends with it (as the request-level admission permit does). A turn
+//! whose response is not a success (a refusal by the request-level
+//! admission, a handler error, or a success that a layer outside the gate,
+//! a WASM `OnResponse` module, refused or rewrote: the head the client gets
+//! decides), or that ends before its response head reaches the client (the
+//! client went away while the request waited in the request-level
+//! admission's queue, before the engine answered or while a WASM hook read
+//! the body, or the hook answered a 500 of its own for a body it could not
+//! read), does not count as serving its group: a group that never served a
+//! turn leaves at once when it has a single member and nothing in flight or
+//! held, so a refused or abandoned new conversation does not keep its slot
+//! for the idle timeout (a group already shared by a parent and a child
+//! stays until the idle timeout). A success head alone does not serve
+//! either: a turn serves once the handler's first data frame went out (a
+//! keep-alive frame is not one), or its body reached its end, and then even
+//! if the client leaves mid-body. A turn whose body ends before that frame
+//! does not count as serving: the request-level permit refused it (the
+//! priority scheduler preempted the request after its head, a refusal), the
+//! body failed (a success head, then an error and no answer), or the client
+//! dropped the body (its own timeout before the first token under overload,
+//! say).
 //!
 //! A `/v1/responses` request with `background: true` is answered as soon as
 //! the work is queued (the gRPC router's background mode), so its turn ends
@@ -649,7 +653,8 @@ pub(crate) struct Turn {
     /// The turn did not serve its group: set until the response head is
     /// handed on (a turn dropped before it, by a client that went away,
     /// never ran), then kept only if the response is not a success; set
-    /// again if the body ends before its first byte because the
+    /// again if the head the client gets is not a success, if no edge took
+    /// the turn, or if the body ends before its first byte because the
     /// request-level permit refused that byte, the body failed or the
     /// client dropped it.
     failed: bool,
@@ -691,8 +696,9 @@ impl Permit for Turn {
     /// The request-level permit refused the first frame (the priority
     /// scheduler preempted the request), the placed request was put out
     /// ahead of it, or the body failed or was dropped by the client before
-    /// it: the client got a head and no answer, so the turn did not serve
-    /// its group.
+    /// it; or the head the client gets is not a success, or never reached
+    /// the client: the client got no answer, so the turn did not serve its
+    /// group.
     fn ended_before_first_byte(&mut self) {
         self.failed = true;
     }
@@ -1250,8 +1256,8 @@ where
 
 /// The turn on the response: held until the body ends or is dropped. The
 /// head is out: the turn serves its group unless the response is not a
-/// success or its body ends before its first data frame (see the module
-/// docs).
+/// success (here, or as the client gets it at the edge) or its body ends
+/// before its first data frame (see the module docs).
 fn hand_turn(response: &mut Response, mut turn: Turn) {
     turn.failed = !response.status().is_success();
     BodyDuties::hand(response, |duties| {

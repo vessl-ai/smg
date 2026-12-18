@@ -42,11 +42,18 @@ impl Drop for TestPermit {
     }
 }
 
-/// A conversation turn as the gate hands it: what it was told.
+/// A conversation turn as the gate hands it: what it was told, how often.
 #[derive(Clone, Default)]
 struct SessionProbe {
     first_data_frames: Arc<Mutex<usize>>,
-    ended_before_first_byte: Arc<Mutex<bool>>,
+    ended_before_first_byte: Arc<Mutex<usize>>,
+}
+
+impl SessionProbe {
+    /// How often it was told that the client got no answer.
+    fn ended_early(&self) -> usize {
+        *self.ended_before_first_byte.lock().expect("ended early")
+    }
 }
 
 impl Permit for SessionProbe {
@@ -56,7 +63,7 @@ impl Permit for SessionProbe {
     }
 
     fn ended_before_first_byte(&mut self) {
-        *self.ended_before_first_byte.lock().expect("ended early") = true;
+        *self.ended_before_first_byte.lock().expect("ended early") += 1;
     }
 }
 
@@ -260,7 +267,7 @@ async fn a_refused_first_frame_tells_the_turn_it_ended_before_its_first_byte() {
         0,
         "the refused frame is no first byte"
     );
-    assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 1);
     assert!(*released.lock().expect("released"));
 
     // A first frame the permit lets pass is the turn's first byte.
@@ -278,7 +285,7 @@ async fn a_refused_first_frame_tells_the_turn_it_ended_before_its_first_byte() {
     let mut body = response.into_body();
     body.frame().await.expect("a frame").expect("frame ok");
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
-    assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 0);
 }
 
 /// A body that fails before the handler's first data frame tells the
@@ -305,7 +312,7 @@ async fn a_body_failing_before_its_first_frame_tells_the_turn() {
     let mut body = response.into_body();
     assert!(body.frame().await.expect("a frame").is_err());
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
-    assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 1);
     assert!(*released.lock().expect("released"));
     assert_eq!(tracker.len(), 0);
 
@@ -331,7 +338,7 @@ async fn a_body_failing_before_its_first_frame_tells_the_turn() {
     body.frame().await.expect("a frame").expect("frame ok");
     assert!(body.frame().await.expect("a frame").is_err());
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
-    assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 0);
     assert!(*released.lock().expect("released"));
 }
 
@@ -364,7 +371,7 @@ async fn an_empty_data_frame_is_no_first_byte() {
     assert_eq!(frame.data_ref().map(Bytes::len), Some(0));
     assert!(body.frame().await.expect("a frame").is_err());
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
-    assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 1);
     assert!(*released.lock().expect("released"));
     assert_eq!(tracker.len(), 0);
 
@@ -395,7 +402,7 @@ async fn an_empty_data_frame_is_no_first_byte() {
         "the refused frame is not sent"
     );
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
-    assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 1);
     assert!(*released.lock().expect("released"));
 
     // The turn is told of the first non-empty frame, once.
@@ -427,7 +434,7 @@ async fn an_empty_data_frame_is_no_first_byte() {
         .to_bytes();
     assert_eq!(&bytes[..], b"data: x\n\ndata: y\n\n");
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
-    assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 0);
     assert!(*released.lock().expect("released"));
 }
 
@@ -455,7 +462,7 @@ async fn a_body_dropped_before_its_first_frame_tells_the_turn() {
     assert!(body.frame().now_or_never().is_none());
     drop(body);
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
-    assert!(*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 1);
     assert!(*released.lock().expect("released"));
     assert_eq!(tracker.len(), 0);
 
@@ -478,8 +485,102 @@ async fn a_body_dropped_before_its_first_frame_tells_the_turn() {
     body.frame().await.expect("a frame").expect("frame ok");
     drop(body);
     assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
-    assert!(!*session.ended_before_first_byte.lock().expect("ended early"));
+    assert_eq!(session.ended_early(), 0);
     assert!(*released.lock().expect("released"));
+}
+
+/// A head that is not a success (the handler's, or a layer's inside the
+/// edge that refused a success) is no answer: the turn is told once, at the
+/// edge, and not again when the body then fails before its first byte; it
+/// still hears of the first data frame when one goes out.
+#[tokio::test]
+async fn a_head_that_is_not_a_success_tells_the_turn_once() {
+    let tracker = InFlightRequestTracker::new();
+    let session = SessionProbe::default();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+    let response = refused(
+        Body::from_stream(ReceiverStream::new(rx)),
+        session.clone(),
+        tracker.clone(),
+    )
+    .oneshot(request())
+    .await
+    .expect("response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(session.ended_early(), 1);
+    let mut body = response.into_body();
+    tx.send(Err(io::Error::other("engine gone")))
+        .await
+        .expect("send");
+    assert!(body.frame().await.expect("a frame").is_err());
+    assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
+    assert_eq!(session.ended_early(), 1);
+    assert_eq!(tracker.len(), 0);
+
+    let session = SessionProbe::default();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+    tx.send(Ok(Bytes::from_static(b"refused")))
+        .await
+        .expect("send");
+    drop(tx);
+    let response = refused(
+        Body::from_stream(ReceiverStream::new(rx)),
+        session.clone(),
+        tracker.clone(),
+    )
+    .oneshot(request())
+    .await
+    .expect("response");
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(&bytes[..], b"refused");
+    assert_eq!(*session.first_data_frames.lock().expect("first frames"), 1);
+    assert_eq!(session.ended_early(), 1);
+}
+
+/// The edge over `/v1/chat/completions`, which hands out `body` once under
+/// a 403 head with a conversation turn.
+fn refused(body: Body, session: SessionProbe, tracker: Arc<InFlightRequestTracker>) -> Router {
+    let slot = Arc::new(Mutex::new(Some((body, session))));
+    Router::new()
+        .route(
+            "/v1/chat/completions",
+            get(move || {
+                let (body, session) = slot
+                    .lock()
+                    .expect("slot")
+                    .take()
+                    .expect("handler called once");
+                async move {
+                    let mut response = Response::new(body);
+                    *response.status_mut() = StatusCode::FORBIDDEN;
+                    BodyDuties::hand(&mut response, |duties| {
+                        duties.session = Some(Box::new(session));
+                    });
+                    response
+                }
+            }),
+        )
+        .layer(HttpMetricsLayer::new(tracker))
+}
+
+/// Duties no edge took (the response was built again from scratch, or
+/// dropped with the request): the client never got this head, so the turn
+/// is told it got no answer, once.
+#[test]
+fn duties_no_edge_took_tell_the_turn() {
+    let session = SessionProbe::default();
+    let mut response = Response::new(Body::from("never sent"));
+    BodyDuties::hand(&mut response, |duties| {
+        duties.session = Some(Box::new(session.clone()));
+    });
+    drop(response);
+    assert_eq!(session.ended_early(), 1);
+    assert_eq!(*session.first_data_frames.lock().expect("first frames"), 0);
 }
 
 #[tokio::test]

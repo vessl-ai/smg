@@ -16,17 +16,20 @@
 //!
 //! The hand-over rides on the response's extensions, so it holds across the
 //! layers that keep them. A layer between a producer and the edge that
-//! built the response again from scratch (the WASM middleware's reject and
-//! modify phases did, with `Response::builder()`) dropped the duties handed
-//! so far with the old response: the permit, the conversation gate's turn
-//! and the keep-alive ended there, as their in-body wrappers did when such a
-//! layer drained the old body, and the span closed with the head
-//! (`BodyDuties`' drop). A layer that replaces the body but keeps the parts
-//! (the Messages error envelope, the WASM hooks now) keeps them: behind a
-//! WASM `OnResponse` module the request-level permit and the conversation
-//! turn ride on the rebuilt body and end with it. A layer that drops the
-//! parts but keeps a body whose producer carried the cell
-//! (`BodyFailure::carry`) leaves the duties in that cell until the body goes.
+//! builds the response again from scratch (the WASM `OnResponse` hook's 500
+//! for a body it could not read) drops the duties handed so far with the
+//! old response, as does a request whose client went away while such a
+//! layer read the body: the permit and the keep-alive end there, the span
+//! closes with the head, and the conversation gate's turn is told that the
+//! client got no answer from the handler (`BodyDuties`' drop). A layer that
+//! replaces the body but keeps the parts (the Messages error envelope, the
+//! WASM hooks) keeps them: behind a WASM `OnResponse` module the
+//! request-level permit and the conversation turn ride on the rebuilt body
+//! and end with it. The turn is told at the edge when the head the client
+//! gets is not a success (a module's refusal of a success, say), whatever
+//! the handler answered. A layer that drops the parts but keeps a body whose
+//! producer carried the cell (`BodyFailure::carry`) leaves the duties in
+//! that cell until the body goes.
 //!
 //! The duties end as they did. At the body's end (its last frame, the length
 //! the response declared, or an error of the body) the response is counted,
@@ -77,9 +80,11 @@ pub(crate) trait Permit: Send {
 
     /// The body ended before its first data frame went out, because a
     /// permit refused that frame or the placed request was put out ahead of
-    /// it: the client got the response head and no body. The session (not the request-level permit) is also told when
-    /// the body fails, or the client drops it, before the handler's first
-    /// data frame. Called before the permit is released. The default does
+    /// it: the client got the response head and no body. The session (not
+    /// the request-level permit) is also told when the body fails, or the
+    /// client drops it, before the handler's first data frame, when the head
+    /// the client gets is not a success, and when no edge took it; it is
+    /// told once. Called before the permit is released. The default does
     /// nothing.
     fn ended_before_first_byte(&mut self) {}
 }
@@ -97,10 +102,12 @@ pub(crate) struct BodyDuties {
     /// The conversation gate's running turn (`session_admission`): released
     /// with the body, as the permit is; told of the handler's first data
     /// frame (a keep-alive frame or an empty frame does not count) once the
-    /// permit has let it pass, and never refuses it; told when the permit
-    /// refused the first frame instead, the placed request was put out ahead
-    /// of it, or the body failed or was dropped by the client before the
-    /// handler's first data frame, so the body ended without one.
+    /// permit has let it pass, and never refuses it; told, once, that the
+    /// client got no answer when the permit refused the first frame instead,
+    /// the placed request was put out ahead of it, or the body failed or was
+    /// dropped by the client before the handler's first data frame, so the
+    /// body ended without one; when the head the client gets is not a
+    /// success; or when no edge took it (see the module doc).
     pub(crate) session: Option<Box<dyn Permit>>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
@@ -225,11 +232,15 @@ impl Drop for BodyDuties {
         // Duties still here were taken by no edge body: the response left a
         // stack with no metrics layer outside, or a layer between the
         // producer and the edge built the response again without its
-        // extensions (see the module doc). The span then closes with the
-        // response head, and its close line stays unwritten rather than
-        // claiming a client that closed.
+        // extensions or was dropped with it (see the module doc). The span
+        // then closes with the response head, and its close line stays
+        // unwritten rather than claiming a client that closed. The client
+        // never got this head: the session is told it got no answer.
         if let Some(span) = &mut self.span {
             span.unpolled();
+        }
+        if let Some(session) = &mut self.session {
+            session.ended_before_first_byte();
         }
     }
 }
@@ -263,6 +274,8 @@ pub(crate) struct EdgeBody {
     /// The handler's first data frame went out (a keep-alive frame or an
     /// empty frame is not one): the session was told.
     handler_data_out: bool,
+    /// The session was told that the client got no answer from the handler.
+    session_told: bool,
     /// Ended by the wrapper itself, on a permit that refused the first frame
     /// or on a placed request that was put out ahead of it: stays ended, the
     /// inner body is not polled again.
@@ -293,8 +306,15 @@ impl EdgeBody {
             polled: false,
             first_data_out: false,
             handler_data_out: false,
+            session_told: false,
             ended: false,
         };
+        // A head that is not a success is no answer, whatever the handler's
+        // status was: a layer between the gate and the edge (a WASM
+        // `OnResponse` module) refused or rewrote a success.
+        if !body.outcome.head_succeeded() {
+            body.no_answer();
+        }
         // An already-complete body (an empty unary response) may never be
         // polled at all: it is finished now, and counted.
         if body.inner.is_end_stream() {
@@ -347,11 +367,7 @@ impl EdgeBody {
     /// failure before the handler's first data frame is a head with no
     /// answer: the session is told, as for a refused first frame.
     fn failed(&mut self, error: &axum::Error) {
-        if !self.handler_data_out {
-            if let Some(session) = &mut self.session {
-                session.ended_before_first_byte();
-            }
-        }
+        self.no_answer();
         self.release();
         self.outcome.body_failed();
         if let Some(span) = &mut self.span {
@@ -360,6 +376,18 @@ impl EdgeBody {
         self.permit = None;
         self.session = None;
         self.keep_alive = None;
+    }
+
+    /// The client got no answer from the handler: the session is told, once,
+    /// unless the handler's first data frame already went out.
+    fn no_answer(&mut self) {
+        if self.handler_data_out || self.session_told {
+            return;
+        }
+        self.session_told = true;
+        if let Some(session) = &mut self.session {
+            session.ended_before_first_byte();
+        }
     }
 
     /// The placed request's wait, at the body's first data frame (empty or
@@ -397,9 +425,7 @@ impl EdgeBody {
         if let Some(permit) = &mut self.permit {
             permit.ended_before_first_byte();
         }
-        if let Some(session) = &mut self.session {
-            session.ended_before_first_byte();
-        }
+        self.no_answer();
         self.finished();
         Poll::Ready(None)
     }
@@ -513,11 +539,7 @@ impl Drop for EdgeBody {
             // first data frame, the client got a head and no answer: the
             // session is told, as for a body that failed there (a session
             // still held means the body did not end some other way first).
-            if !self.handler_data_out {
-                if let Some(session) = &mut self.session {
-                    session.ended_before_first_byte();
-                }
-            }
+            self.no_answer();
             self.outcome.client_closed();
             if let Some(span) = &mut self.span {
                 span.client_closed(self.progress.sent());

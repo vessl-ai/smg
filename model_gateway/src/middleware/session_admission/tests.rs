@@ -8,7 +8,11 @@
 
 use std::{io, sync::Mutex as StdMutex};
 
-use axum::{routing::post, Router};
+use axum::{
+    middleware::{from_fn, Next},
+    routing::post,
+    Router,
+};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -36,6 +40,8 @@ const REFUSING: &str = "/v1/completions";
 /// A turn route whose handler never answers: a request that waits, say, in
 /// the request-level admission's queue behind the gate.
 const HANGING: &str = "/v1/messages";
+/// A turn route on which a test mounts a handler that answers.
+const ANSWERING: &str = "/v1/responses";
 
 fn config(max_active: usize) -> SessionAdmissionConfig {
     SessionAdmissionConfig {
@@ -1173,6 +1179,127 @@ async fn a_new_conversation_whose_body_fails_before_its_first_byte_gives_its_slo
         .is_err());
     assert_eq!(admission.status().active_groups, 1);
     assert!(admission.core.lock().is_active("b"));
+}
+
+/// What a WASM `OnResponse` module's reject does to the response, between
+/// the gate and the edge: the parts (and the duties in them) kept, the
+/// status changed to a refusal.
+async fn refuse_outside_the_gate(request: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response
+}
+
+/// What the WASM `OnResponse` hook does between the gate and the edge: it
+/// reads the whole body, then hands it on with the original parts, or, when
+/// the body fails, answers a 500 of its own built from scratch, the parts
+/// dropped.
+async fn read_outside_the_gate(request: Request<Body>, next: Next) -> Response {
+    let (parts, body) = next.run(request).await.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => Response::from_parts(parts, Body::from(bytes)),
+        Err(_) => {
+            drop(parts);
+            let mut response = Response::new(Body::from("unreadable"));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+        }
+    }
+}
+
+/// A success that a layer between the gate and the edge refuses is no
+/// answer: the head the client gets decides, so the new conversation never
+/// served a turn and leaves at once, though its body went out.
+#[tokio::test]
+async fn a_new_conversation_whose_success_is_refused_outside_the_gate_gives_its_slot_back() {
+    let admission = gate(&config(1));
+    let app = Router::new()
+        .route(CHAT, echo_route())
+        .layer(SessionAdmissionLayer::new(Arc::clone(&admission)))
+        .layer(from_fn(refuse_outside_the_gate))
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, Some("a"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(!body.is_empty(), "the handler's body rides on the refusal");
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0, "a never served: {status:?}");
+    assert_eq!(status.active_sessions, 0);
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert!(!admission.core.lock().is_active("a"));
+}
+
+/// A response that a layer between the gate and the edge builds again from
+/// scratch (its own 500 for a body that failed before any byte) never
+/// reached the client, nor did one whose client left while that layer read
+/// the body: neither new conversation served a turn, and both leave at
+/// once. A success the layer hands on with its parts serves the turn.
+#[tokio::test]
+async fn a_new_conversation_whose_response_is_built_again_outside_the_gate_gives_its_slot_back() {
+    let admission = gate(&config(3));
+    let (quiet_tx, quiet_rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    let quiet_rx = Arc::new(StdMutex::new(Some(quiet_rx)));
+    let app = Router::new()
+        .route(
+            CHAT,
+            post(|| async {
+                Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::other(
+                    "engine gone",
+                ))]))
+            }),
+        )
+        .route(
+            STREAM,
+            post(move || {
+                let rx = quiet_rx.lock().unwrap().take().expect("one-shot");
+                async move { Body::from_stream(ReceiverStream::new(rx)) }
+            }),
+        )
+        .route(ANSWERING, echo_route())
+        .layer(SessionAdmissionLayer::new(Arc::clone(&admission)))
+        .layer(from_fn(read_outside_the_gate))
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, Some("a"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0, "a never served: {status:?}");
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert!(!admission.core.lock().is_active("a"));
+
+    // The client leaves while the layer still reads a body with no byte yet.
+    let left = tokio::time::timeout(
+        Duration::from_millis(50),
+        app.clone().oneshot(request(STREAM, Some("b"), None)),
+    )
+    .await;
+    assert!(left.is_err(), "the layer still reads the body");
+    let status = admission.status();
+    assert_eq!(status.active_groups, 0, "b never served: {status:?}");
+    assert_eq!(status.pre_first_byte_requests, 0);
+    assert!(!admission.core.lock().is_active("b"));
+    drop(quiet_tx);
+
+    let response = app
+        .clone()
+        .oneshot(request(ANSWERING, Some("c"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert_eq!(admission.status().active_groups, 1);
+    assert!(admission.core.lock().is_active("c"));
 }
 
 /// Feeds `chunks` chunks of a body, one second apart, then ends it.
