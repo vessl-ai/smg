@@ -26,10 +26,11 @@
 //! WASM hooks) keeps them: behind a WASM `OnResponse` module the
 //! request-level permit and the conversation turn ride on the rebuilt body
 //! and end with it. The turn is told at the edge when the head the client
-//! gets is not a success (a module's refusal of a success, say), whatever
-//! the handler answered. A layer that drops the parts but keeps a body whose
-//! producer carried the cell (`BodyFailure::carry`) leaves the duties in
-//! that cell until the body goes.
+//! gets is not a success (a module's refusal of a success, say); a handler
+//! error stays a failure even if a module turns its head into a success. A
+//! layer that drops the parts but keeps a body whose producer carried the
+//! cell (`BodyFailure::carry`) leaves the duties in that cell until the
+//! body goes.
 //!
 //! The duties end as they did. At the body's end (its last frame, the length
 //! the response declared, or an error of the body) the response is counted,

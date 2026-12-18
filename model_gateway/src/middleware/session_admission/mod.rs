@@ -114,25 +114,25 @@
 //! original parts, so behind such a hook the turn rides on the rebuilt body
 //! and ends with it (as the request-level admission permit does). A turn
 //! whose response is not a success (a refusal by the request-level
-//! admission, a handler error, or a success that a layer outside the gate,
-//! a WASM `OnResponse` module, refused or rewrote: the head the client gets
-//! decides), or that ends before its response head reaches the client (the
-//! client went away while the request waited in the request-level
-//! admission's queue, before the engine answered or while a WASM hook read
-//! the body, or the hook answered a 500 of its own for a body it could not
-//! read), does not count as serving its group: a group that never served a
-//! turn leaves at once when it has a single member and nothing in flight or
-//! held, so a refused or abandoned new conversation does not keep its slot
-//! for the idle timeout (a group already shared by a parent and a child
-//! stays until the idle timeout). A success head alone does not serve
-//! either: a turn serves once the handler's first data frame went out (a
-//! keep-alive frame is not one), or its body reached its end, and then even
-//! if the client leaves mid-body. A turn whose body ends before that frame
-//! does not count as serving: the request-level permit refused it (the
-//! priority scheduler preempted the request after its head, a refusal), the
-//! body failed (a success head, then an error and no answer), or the client
-//! dropped the body (its own timeout before the first token under overload,
-//! say).
+//! admission, a handler error, or a success that a layer outside the gate, a
+//! WASM `OnResponse` module, refused or rewrote: a turn serves only when
+//! both the handler's status and the head the client gets are a success), or
+//! that ends before its response head reaches the client (the client went
+//! away while the request waited in the request-level admission's queue,
+//! before the engine answered or while a WASM hook read the body, or the
+//! hook answered a 500 of its own for a body it could not read), does not
+//! count as serving its group: a group that never served a turn leaves at
+//! once when it has a single member and nothing in flight or held, so a
+//! refused or abandoned new conversation does not keep its slot for the idle
+//! timeout (a group already shared by a parent and a child stays until the
+//! idle timeout). A success head alone does not serve either: a turn serves
+//! once the handler's first data frame went out (a keep-alive frame is not
+//! one), or its body reached its end, and then even if the client leaves
+//! mid-body. A turn whose body ends before that frame does not count as
+//! serving: the request-level permit refused it (the priority scheduler
+//! preempted the request after its head, a refusal), the body failed (a
+//! success head, then an error and no answer), or the client dropped the
+//! body (its own timeout before the first token under overload, say).
 //!
 //! A `/v1/responses` request with `background: true` is answered as soon as
 //! the work is queued (the gRPC router's background mode), so its turn ends
