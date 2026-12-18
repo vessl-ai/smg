@@ -1563,6 +1563,106 @@ struct ServingArgs {
     #[arg(long, default_value_t = 1024, help_heading = "Rate Limiting")]
     max_background_responses: usize,
 
+    // ==================== Session Admission ====================
+    /// Most conversation groups in progress at once (a root conversation and
+    /// the subagents that name it as parent count as one). A new
+    /// conversation past the bound waits in a FIFO queue; the next turn of an
+    /// admitted conversation never waits. 0 (default) switches the gate off
+    #[arg(long, default_value_t = 0, help_heading = "Session Admission")]
+    session_admission_max_active: usize,
+
+    /// Request header naming the conversation; a request without it passes
+    /// the gate untouched
+    #[arg(
+        long,
+        default_value = "x-session-id",
+        help_heading = "Session Admission"
+    )]
+    session_admission_key_header: String,
+
+    /// Request header naming the parent conversation: a conversation whose
+    /// parent (or an ancestor) is active joins that group instead of taking a
+    /// slot
+    #[arg(
+        long,
+        default_value = "x-parent-session-id",
+        help_heading = "Session Admission"
+    )]
+    session_admission_parent_header: String,
+
+    /// Seconds a conversation group with no request in flight stays active
+    /// after its last response ended; a conversation that comes back after
+    /// that is active again at once
+    #[arg(long, default_value_t = 330, help_heading = "Session Admission")]
+    session_admission_idle_timeout_secs: u64,
+
+    /// Longest a new conversation's first request waits for a slot before a
+    /// 429 with Retry-After, counted from its arrival. Its body read is
+    /// bounded by --request-timeout-secs instead, so a slow upload is not
+    /// refused with a 408 just for queueing; it keeps its queue place past
+    /// this timeout until the body is in, then gets the 429 if no slot came
+    /// (the clients are assumed behind a trusted front proxy)
+    #[arg(long, default_value_t = 600, help_heading = "Session Admission")]
+    session_admission_queue_timeout_secs: u64,
+
+    /// Most new conversations waiting for a slot at once; one more gets a 429
+    /// with Retry-After at once
+    #[arg(long, default_value_t = 4096, help_heading = "Session Admission")]
+    session_admission_queue_size: usize,
+
+    /// Overload mode: while more groups than the bound are active, hold the
+    /// new requests of the groups admitted after the first
+    /// --session-admission-max-active until their rank falls within the
+    /// bound (running requests are untouched, and a group with a request
+    /// running has its new requests run too; a hold waits for its rank at
+    /// most --session-admission-hold-timeout-secs, then waits in the forced
+    /// FIFO under --session-admission-max-forced-running; at most
+    /// --request-timeout-secs from its arrival in all)
+    #[arg(long, help_heading = "Session Admission")]
+    session_admission_overload_hold: bool,
+
+    /// Longest a held request waits for its rank (capped by
+    /// --request-timeout-secs); then it enters the forced FIFO and runs even
+    /// though its group still ranks past the bound, under
+    /// --session-admission-max-forced-running (a hold is never a refusal).
+    /// One whose body is still arriving then runs at once instead, taking a
+    /// forced place even past that cap. A held request can wait up to
+    /// --request-timeout-secs in all (the hold limit, then the forced FIFO),
+    /// so keep the request timeout below the clients' own timeout, or the
+    /// forced cap large enough for the forced turns to drain
+    #[arg(long, default_value_t = 300, help_heading = "Session Admission")]
+    session_admission_hold_timeout_secs: u64,
+
+    /// Most held requests let through at the hold limit (from the forced
+    /// FIFO, in arrival order) running at once; each one that ends lets the
+    /// next through. Holds of one overload reach the limit together, and let
+    /// through at once they would overload the saturated engine again. A
+    /// request waits there at most --request-timeout-secs from its arrival,
+    /// then runs past the cap. A held request whose body is still arriving
+    /// at the hold limit runs at once and counts as one of them, so they may
+    /// exceed the cap for a while. Unset (default): max(1, ceil(K / 10)) for
+    /// the current --session-admission-max-active K, following run-time
+    /// changes; when set, at least 1
+    #[arg(long, help_heading = "Session Admission")]
+    session_admission_max_forced_running: Option<usize>,
+
+    /// Retry-After seconds on the gate's 429 responses
+    #[arg(long, default_value_t = 2, help_heading = "Session Admission")]
+    session_admission_retry_after_secs: u64,
+
+    /// Most bytes the request bodies of the parked requests (new
+    /// conversations waiting, requests held) hold in memory together. Past
+    /// it a new conversation gets a 429 with Retry-After and a held request
+    /// runs at once. Each chunk is charged its data plus a per-chunk overhead
+    /// of 64 bytes. Default 2 GiB (4x the default --max-payload-size); must
+    /// be at least --max-payload-size
+    #[arg(
+        long,
+        default_value_t = 2_147_483_648,
+        help_heading = "Session Admission"
+    )]
+    session_admission_max_buffered_body_bytes: usize,
+
     // ==================== Priority Scheduler ====================
     /// Enable the priority-aware admission scheduler. When unset (default),
     /// the legacy concurrency-limit middleware stays wired. Refused together
@@ -4037,6 +4137,22 @@ mod tests {
                 "--grouped-dp-sticky {bad:?} should be rejected"
             );
         }
+    }
+
+    /// The forced cap is unset unless given, and a cap of zero is refused.
+    #[test]
+    fn session_admission_forced_cap_flag_flows_into_router_config() {
+        let config = |extra: &[&str]| {
+            let mut args = vec!["--session-admission-max-active", "4"];
+            args.extend_from_slice(extra);
+            cli_args_from(&args).to_router_config(vec![], vec![])
+        };
+        let unset = config(&[]).unwrap();
+        assert_eq!(unset.session_admission.max_forced_running, None);
+        assert_eq!(unset.session_admission.hold_timeout_secs, 300);
+        let set = config(&["--session-admission-max-forced-running", "3"]).unwrap();
+        assert_eq!(set.session_admission.max_forced_running, Some(3));
+        assert!(config(&["--session-admission-max-forced-running", "0"]).is_err());
     }
 
     #[test]

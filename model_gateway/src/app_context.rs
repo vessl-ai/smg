@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
-    middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
+    middleware::{scheduler::SchedulerSettings, AuthConfig, SessionAdmission, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
@@ -250,6 +250,9 @@ pub struct AppContext {
     pub(crate) _spec_file_watch: Option<Arc<SpecFileWatch>>,
     engine_connector: Arc<dyn EngineConnector>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
+    /// The conversation-level gate; `None` while
+    /// `router_config.session_admission` is off.
+    pub session_admission: Option<Arc<SessionAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
     pub gateway: Option<Arc<Gateway>>,
     pub response_storage: Arc<dyn ResponseStorage>,
@@ -830,6 +833,18 @@ impl AppContextBuilder {
             policy_registry.keep_rings_warm(&worker_registry, &runtime);
         }
 
+        let session_admission = SessionAdmission::from_config(
+            &router_config.session_admission,
+            router_config.request_timeout_secs,
+            router_config.stream_body_stall_timeout_secs,
+        )
+        .map_err(AppContextBuildError::InvalidConfig)?;
+        if let Some(admission) = &session_admission {
+            admission
+                .start_sweeper()
+                .map_err(AppContextBuildError::InvalidConfig)?;
+        }
+
         // Create WorkerService from the already-built components
         let worker_service = Arc::new(WorkerService::new(
             worker_registry.clone(),
@@ -887,6 +902,7 @@ impl AppContextBuilder {
             _spec_file_watch: self.spec_file_watch,
             engine_connector: self.engine_connector,
             prefill_admission,
+            session_admission,
             policy_registry,
             gateway: self.gateway,
             response_storage: self
@@ -3568,6 +3584,7 @@ pub(crate) mod testing {
             _spec_file_watch: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
+            session_admission: None,
             policy_registry: Arc::new(
                 PolicyRegistry::with_override(
                     router_config.policy.clone(),

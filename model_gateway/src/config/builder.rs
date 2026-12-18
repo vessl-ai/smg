@@ -11,8 +11,8 @@ use super::{
     DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
     MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
     PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
-    ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig, TraceConfig,
-    WorkerTlsCaSource,
+    ServerClientTlsConfig, SessionAdmissionConfig, TenantApiKeyEntry, TlsClientAuthMode,
+    TokenizerCacheConfig, TraceConfig, WorkerTlsCaSource,
 };
 use crate::worker_tls_reload::combine_client_identity_pem;
 
@@ -587,6 +587,12 @@ impl RouterConfigBuilder {
     /// Most background Responses in flight at once (0 = background mode off).
     pub fn max_background_responses(mut self, max: usize) -> Self {
         self.config.max_background_responses = max;
+        self
+    }
+
+    /// Conversation-level admission (off while `max_active` is 0).
+    pub fn session_admission(mut self, session_admission: SessionAdmissionConfig) -> Self {
+        self.config.session_admission = session_admission;
         self
     }
 
