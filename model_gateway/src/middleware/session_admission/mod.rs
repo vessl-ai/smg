@@ -65,12 +65,12 @@
 //! budget: its own body is complete by then, so the budget never lets it
 //! through by itself), and it leaves when its client goes away. Its wait
 //! in the FIFO is bounded by the request timeout from its arrival: past
-//! it, it runs even if the cap is full (a hold is never a refusal; counted
-//! apart, as `request_timeout`). So a held
-//! request waits at most the request timeout from its arrival in all, and
-//! the cap only holds back what reaches the hold limit before the request
-//! timeout (a hold timeout at or past the request timeout leaves no time
-//! for the cap). So a held turn outlives a client whose own timeout is
+//! it, it runs even if the cap is full (a hold is never a refusal;
+//! counted apart, as `request_timeout`). So a held request waits at
+//! most the request timeout from its arrival in all, and the cap only
+//! holds back what reaches the hold limit before the request timeout
+//! (a hold timeout at or past the request timeout leaves no time for
+//! the cap). So a held turn outlives a client whose own timeout is
 //! below the request timeout whenever the forced FIFO is long: for a hold
 //! never to become a failure, keep the request timeout below the clients'
 //! own timeout, or the forced cap large enough for the forced turns to
@@ -305,12 +305,13 @@ impl SessionAdmission {
     /// The gate for `config`, or `None` when it is off (`max_active` 0).
     /// A held request waits for its rank at most the hold limit, the smaller
     /// of `config.hold_timeout_secs` and `request_timeout_secs`, then in the
-    /// forced FIFO at most until `request_timeout_secs` from its arrival. A parked
-    /// request's body read is bounded by `stream_body_stall_timeout_secs`
-    /// per wait on the client and, overall, by `request_timeout_secs` for a
-    /// queued new conversation; a held request's read ends at the hold
-    /// limit, where it runs at once, as a forced turn past the forced cap if
-    /// need be, with the rest of its body unread.
+    /// forced FIFO at most until `request_timeout_secs` from its arrival. A
+    /// parked request's body read is bounded by
+    /// `stream_body_stall_timeout_secs` per wait on the client and, overall,
+    /// by `request_timeout_secs` for a queued new conversation; a held
+    /// request's read ends at the hold limit, where it runs at once, as a
+    /// forced turn past the forced cap if need be, with the rest of its body
+    /// unread.
     pub fn from_config(
         config: &SessionAdmissionConfig,
         request_timeout_secs: u64,
