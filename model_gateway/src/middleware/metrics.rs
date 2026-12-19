@@ -363,6 +363,13 @@ impl ResponseOutcome {
         self.head = Some((response.status().as_u16(), code));
     }
 
+    /// Whether the response head is a success (2xx); `false` before the head.
+    pub(super) fn head_succeeded(&self) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|(status_code, _)| (200..300).contains(status_code))
+    }
+
     /// The response went out in full: count its head's status.
     pub(super) fn completed(&mut self) {
         if std::mem::replace(&mut self.recorded, true) {

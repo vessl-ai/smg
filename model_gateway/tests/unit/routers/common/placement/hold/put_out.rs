@@ -17,7 +17,7 @@
 use std::{
     convert::Infallible,
     pin::pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use super::*;
-use crate::middleware::edge_body::at_the_edge;
+use crate::middleware::edge_body::{at_the_edge, BodyDuties, Permit};
 
 const UNDER: i32 = -200;
 
@@ -533,5 +533,112 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
     assert_eq!(read.into_data().ok(), Some(next));
     assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
     drop(body);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// A conversation turn on the body, as the gate hands it: what the edge
+/// told it, how often.
+#[derive(Clone, Default)]
+struct TurnProbe {
+    first_data_frames: Arc<AtomicUsize>,
+    ended_before_first_byte: Arc<AtomicUsize>,
+}
+
+impl TurnProbe {
+    fn on(&self, mut head: Response) -> Response {
+        let turn = self.clone();
+        BodyDuties::hand(&mut head, |duties| duties.session = Some(Box::new(turn)));
+        head
+    }
+
+    fn first_data_frames(&self) -> usize {
+        self.first_data_frames.load(Ordering::Acquire)
+    }
+
+    fn ended_before_first_byte(&self) -> usize {
+        self.ended_before_first_byte.load(Ordering::Acquire)
+    }
+}
+
+impl Permit for TurnProbe {
+    fn first_data_frame(&mut self) -> bool {
+        self.first_data_frames.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    fn ended_before_first_byte(&mut self) {
+        self.ended_before_first_byte.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// An empty first data frame (a flush) commits the stream, as any first data
+/// frame does, though it is no first byte of the conversation turn: an
+/// arrival behind it waits, even under `always`.
+#[tokio::test(start_paused = true)]
+async fn an_empty_first_frame_commits_the_stream_without_a_first_byte() {
+    let (registry, policies) = under_always();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        head
+    };
+    let head = watched(&policies, work).await;
+    let worker = worker.expect("the work ran");
+    let turn = TurnProbe::default();
+    let mut body = at_the_edge(turn.on(head)).into_body();
+    worker.send(Ok(Bytes::new())).await.expect("the body reads");
+    let read = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(read.into_data().ok(), Some(Bytes::new()));
+    assert_eq!(turn.first_data_frames(), 0, "no first byte");
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let waits = futures::poll!(&mut turning).is_pending();
+    assert!(waits, "the arrival waits behind the committed stream");
+    let first = Bytes::from_static(b"data: 1\n\n");
+    worker
+        .send(Ok(first.clone()))
+        .await
+        .expect("the body reads on");
+    let read = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(read.into_data().ok(), Some(first));
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+    assert_eq!(turn.first_data_frames(), 1);
+    assert_eq!(turn.ended_before_first_byte(), 0);
+    drop(body);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// A stream put out ahead of an empty first data frame ends there with no
+/// frame, as ahead of any first frame, and the conversation turn is told
+/// once that the body ended before its first byte.
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_ahead_of_an_empty_first_frame_ends_and_tells_the_turn() {
+    let (registry, policies) = under_always();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        head
+    };
+    let head = watched(&policies, work).await;
+    let worker = worker.expect("the work ran");
+    let turn = TurnProbe::default();
+    let mut body = at_the_edge(turn.on(head)).into_body();
+    let turning = arrival(&registry, &policies);
+    worker
+        .send(Ok(Bytes::new()))
+        .await
+        .expect("the body's end stands");
+    let read = body.frame().await;
+    assert!(read.is_none(), "the body ends with no frame");
+    assert_eq!(turn.ended_before_first_byte(), 1);
+    assert_eq!(turn.first_data_frames(), 0);
+    drop(body);
+    assert_eq!(turn.ended_before_first_byte(), 1, "told once");
     placed_at_its_turn(turning, &registry, &policies).await;
 }

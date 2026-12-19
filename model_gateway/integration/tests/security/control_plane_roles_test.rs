@@ -27,6 +27,7 @@ const USER_KEY: &str = "matrix-user-key";
 /// Read-only control-plane routes: the `user` role reaches them.
 const READ_ROUTES: &[(&str, &str)] = &[
     ("GET", "/inflight"),
+    ("GET", "/admission/sessions"),
     ("GET", "/workers"),
     ("GET", "/get_loads"),
     ("GET", "/policy/explain/no-such-request"),
@@ -37,6 +38,7 @@ const READ_ROUTES: &[(&str, &str)] = &[
 /// Mutating control-plane routes: `admin` only.
 const WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "/flush_cache"),
+    ("PUT", "/admission/sessions"),
     ("POST", "/workers"),
     ("DELETE", "/workers/no-such-worker"),
     ("POST", "/v1/tokenizers"),

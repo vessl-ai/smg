@@ -121,6 +121,7 @@ const PLAIN: &[&str] = &[
     "prefill_queue_timeout_secs",
     "rate_limit_tokens_per_second",
     "max_background_responses",
+    "session_admission",
     "priority_scheduler_enabled",
     "priority_scheduler_default_max_class",
     "priority_scheduler_config",
