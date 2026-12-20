@@ -1,0 +1,79 @@
+name: Trivy dependencies
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  trivy:
+    name: Trivy dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base/src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: merge/src
+          persist-credentials: false
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+      - name: Compare base and PR merge using the same vulnerability database
+        run: |
+          trivy fs --download-db-only
+          python3 -I - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          def scan(root):
+              # Trivy reads pinned requirements but not standalone pyproject.toml files.
+              for path in (root / "src").rglob("pyproject.toml"):
+                  if path.is_symlink():
+                      continue
+                  data = tomllib.loads(path.read_text())
+                  project = data.get("project", {})
+                  deps = data.get("build-system", {}).get("requires", []) + project.get("dependencies", [])
+                  for group in project.get("optional-dependencies", {}).values():
+                      deps.extend(group)
+                  pins = [dep for dep in deps if "==" in dep.split(";")[0]]
+                  if pins:
+                      output = root / "pins" / path.relative_to(root / "src") / "requirements.txt"
+                      output.parent.mkdir(parents=True, exist_ok=True)
+                      output.write_text("\n".join(pins) + "\n")
+
+              report = subprocess.check_output([
+                  "trivy", "fs", "--scanners", "vuln", "--severity", "HIGH,CRITICAL",
+                  "--skip-db-update", "--offline-scan", "--ignorefile=", "--list-all-pkgs",
+                  "--format", "json", str(root),
+              ])
+              results = json.loads(report)["Results"]
+              if not any(row.get("Packages") for row in results):
+                  sys.exit(f"No dependencies scanned in {root}")
+              findings = {}
+              for row in results:
+                  for vuln in row.get("Vulnerabilities", []):
+                      if vuln.get("FixedVersion"):
+                          key = (row["Target"], vuln["PkgName"], vuln["VulnerabilityID"])
+                          findings[key] = vuln
+              print(f"{root}: {len(findings)} fixable High/Critical findings")
+              return findings
+
+          base = scan(Path("base"))
+          merge = scan(Path("merge"))
+          added = sorted(merge.keys() - base.keys())
+          for target, package, advisory in added:
+              v = merge[target, package, advisory]
+              print(f"{target!r} {v['Severity']} {advisory} {package} {v['InstalledVersion']} -> {v['FixedVersion']}")
+          if added:
+              sys.exit(f"Found {len(added)} new fixable High/Critical vulnerabilities")
+          PY
