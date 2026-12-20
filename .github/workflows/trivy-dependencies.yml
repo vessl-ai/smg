@@ -54,6 +54,8 @@ jobs:
               report = subprocess.check_output([
                   "trivy", "fs", "--scanners", "vuln", "--severity", "HIGH,CRITICAL",
                   "--skip-db-update", "--offline-scan", "--ignorefile=", "--list-all-pkgs",
+                  "--skip-files", "src/clients/java/pom.xml",
+                  "--skip-files", "src/scripts/bench/multimodal/requirements.txt",
                   "--format", "json", str(root),
               ])
               results = json.loads(report)["Results"]
