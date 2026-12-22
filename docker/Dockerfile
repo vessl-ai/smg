@@ -180,6 +180,10 @@ ARG TARGETARCH
 # files several times faster than the pure-Rust fallback, with the same
 # pixels. The runtime packages only, in one small layer. The upgrade takes
 # Ubuntu's security updates released since the pinned base image.
+#
+# Magma's daily scan sets this to the published image whose Ubuntu packages have
+# fixes. A new value re-runs the upgrade below instead of reusing its cached layer.
+ARG UBUNTU_UPDATES_SINCE=none
 RUN apt update -y \
     && apt upgrade -y --no-install-recommends \
     && apt install -y --no-install-recommends libturbojpeg libwebp7 \
