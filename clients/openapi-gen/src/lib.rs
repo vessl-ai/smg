@@ -607,6 +607,8 @@ fn get_endpoint(op_id: &str, summary: &str, resp_name: &str) -> PathItem {
 
 pub const CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
     ("GET", "/inflight"),
+    ("GET", "/admission/sessions"),
+    ("PUT", "/admission/sessions"),
     ("GET", "/config"),
     ("POST", "/secrets/reload"),
     ("GET", "/rate-limits/tenants"),
@@ -1091,6 +1093,76 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                         "required": ["instance_id", "request_ids"]
                     }),
                 ),
+            )),
+            ..PathItem::default()
+        },
+    );
+
+    // The conversation-level gate's view, and its bound changed at run time.
+    let session_admission_status = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "enabled": {"type": "boolean"},
+            "max_active": {"type": "integer", "minimum": 0},
+            "active_groups": {"type": "integer", "minimum": 0},
+            "active_sessions": {"type": "integer", "minimum": 0},
+            "waiting": {"type": "integer", "minimum": 0},
+            "held": {"type": "integer", "minimum": 0},
+            "forced_waiting": {"type": "integer", "minimum": 0},
+            "forced_running": {"type": "integer", "minimum": 0},
+            "max_forced_running": {"type": "integer", "minimum": 0},
+            "buffered_body_bytes": {"type": "integer", "minimum": 0},
+            "pre_first_byte_requests": {"type": "integer", "minimum": 0},
+            "overload_hold": {"type": "boolean"}
+        },
+        "required": ["enabled"]
+    });
+    let session_admission_refused = |description: &str| Response {
+        description: description.to_string(),
+        content: Some(json_content(&worker_error_name)),
+    };
+    paths.insert(
+        "/admission/sessions".to_string(),
+        PathItem {
+            get: Some(operation(
+                "getSessionAdmission",
+                "The conversation-level gate's bound and counts; only `enabled: false` while the gate is off",
+                None,
+                None,
+                inline_response(
+                    "The gate's bound and counts",
+                    session_admission_status.clone(),
+                ),
+            )),
+            put: Some(operation(
+                "putSessionAdmission",
+                "Change the conversation-level gate's bound at run time: lowering it evicts no active conversation, raising it admits from the queue at once",
+                None,
+                Some(RequestBody {
+                    required: true,
+                    content: inline_content(serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "max_active": {"type": "integer", "minimum": 1}
+                        },
+                        "required": ["max_active"]
+                    })),
+                }),
+                {
+                    let mut responses = inline_response(
+                        "The gate's bound and counts after the change",
+                        session_admission_status,
+                    );
+                    responses.insert(
+                        "400".to_string(),
+                        session_admission_refused("The body is not JSON with max_active, or max_active is 0"),
+                    );
+                    responses.insert(
+                        "409".to_string(),
+                        session_admission_refused("The gate is off (SESSION_ADMISSION_DISABLED); it is switched on at start-up only"),
+                    );
+                    responses
+                },
             )),
             ..PathItem::default()
         },

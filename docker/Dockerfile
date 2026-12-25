@@ -178,8 +178,14 @@ ARG TARGETARCH
 # the pixels an engine that decodes with Pillow sees (without it the pure-Rust
 # decoder's pixels differ by a few levels), and libwebp.so.7 to decode WebP
 # files several times faster than the pure-Rust fallback, with the same
-# pixels. The runtime packages only, in one small layer.
+# pixels. The runtime packages only, in one small layer. The upgrade takes
+# Ubuntu's security updates released since the pinned base image.
+#
+# Magma's daily scan sets this to the published image whose Ubuntu packages have
+# fixes. A new value re-runs the upgrade below instead of reusing its cached layer.
+ARG UBUNTU_UPDATES_SINCE=none
 RUN apt update -y \
+    && apt upgrade -y --no-install-recommends \
     && apt install -y --no-install-recommends libturbojpeg libwebp7 \
     && rm -rf /var/lib/apt/lists/* \
     && apt clean
@@ -200,8 +206,12 @@ RUN uv pip install --force-reinstall dist/*.whl \
          python3 -c 'from smg import smg_rs'; \
        fi
 
-# Clean up unnecessary files to reduce the image size
+# Clean up unnecessary files to reduce the image size. The router installs
+# with uv and runs no pip; pip's vendored setuptools (pkg_resources) would
+# otherwise ship in both the venv and the uv-managed interpreter.
 RUN rm -rf /root/.cache dist/ \
+    && uv pip uninstall pip \
+    && rm -rf /opt/uv/python/*/lib/python*/site-packages/pip /opt/uv/python/*/lib/python*/site-packages/pip-*.dist-info \
     && apt purge -y --auto-remove curl
 
 # Run as non-root user (SMG only binds to unprivileged ports 30000/29000)

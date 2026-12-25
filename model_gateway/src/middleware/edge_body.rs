@@ -1,6 +1,7 @@
 //! The one body wrapper of the HTTP edge; inner layers hand it their duties through the response's
 //! extensions (`BodyDuties`). A layer that rebuilds a response without its extensions drops them:
-//! the permit and keep-alive end with the head, and the span closes unpolled.
+//! the permit and keep-alive end with the head, the span closes unpolled, and the conversation
+//! gate's turn is told that the client got no answer.
 
 use std::{
     pin::Pin,
@@ -30,15 +31,23 @@ use crate::observability::{
 
 pub(crate) trait Permit: Send {
     /// `false` ends the body here without the frame: the priority scheduler preempted the request
-    /// before its first byte.
+    /// before its first byte. Not asked for an empty data frame, which carries no byte.
     fn first_data_frame(&mut self) -> bool {
         true
     }
+
+    /// The client got no answer (see `BodyDuties::session`). Called before the permit is released.
+    fn ended_before_first_byte(&mut self) {}
 }
 
 #[derive(Default)]
 pub(crate) struct BodyDuties {
     pub(crate) permit: Option<Box<dyn Permit>>,
+    /// The conversation gate's running turn (`session_admission`), released with the body. Told
+    /// once of the handler's first non-empty data frame (a keep-alive is not one), or that the
+    /// client got no answer: a head that is not a success, a refused first frame, a body that
+    /// failed or was dropped before that frame, or duties no edge took.
+    pub(crate) session: Option<Box<dyn Permit>>,
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
     pub(crate) span: Option<SpanDuty>,
@@ -131,6 +140,9 @@ impl Drop for BodyDuties {
         if let Some(span) = &mut self.span {
             span.unpolled();
         }
+        if let Some(session) = &mut self.session {
+            session.ended_before_first_byte();
+        }
     }
 }
 
@@ -142,12 +154,17 @@ pub(crate) struct EdgeBody {
     progress: BodyProgress,
     span: Option<SpanDuty>,
     permit: Option<Box<dyn Permit>>,
+    session: Option<Box<dyn Permit>>,
     keep_alive: Option<KeepAlive>,
     failure: Option<BodyFailure>,
     /// Whether a frame was ever asked for. A body dropped before any poll was never meant to
     /// be sent (the answer to a HEAD request), not cut short by the client.
     polled: bool,
     first_data_out: bool,
+    /// The handler's first non-empty data frame went out (a keep-alive is not one).
+    handler_data_out: bool,
+    /// The session was told that the client got no answer from the handler.
+    session_told: bool,
     ended: bool,
 }
 
@@ -168,12 +185,20 @@ impl EdgeBody {
             progress,
             span: duties.span.take(),
             permit: duties.permit.take(),
+            session: duties.session.take(),
             keep_alive: duties.keep_alive.take(),
             failure: duties.failure.take(),
             polled: false,
             first_data_out: false,
+            handler_data_out: false,
+            session_told: false,
             ended: false,
         };
+        // A layer between the gate and the edge (a WASM `OnResponse` module) may have refused or
+        // rewritten a success: the head the client gets decides.
+        if !body.outcome.head_succeeded() {
+            body.no_answer();
+        }
         // An already-complete body (an empty unary response) may never be polled: finish it now.
         if body.inner.is_end_stream() {
             body.finished_unpolled();
@@ -200,6 +225,7 @@ impl EdgeBody {
             span.ended(self.progress.sent());
         }
         self.permit = None;
+        self.session = None;
         self.keep_alive = None;
     }
 
@@ -214,17 +240,32 @@ impl EdgeBody {
             span.unpolled();
         }
         self.permit = None;
+        self.session = None;
         self.keep_alive = None;
     }
 
     fn failed(&mut self, error: &axum::Error) {
+        self.no_answer();
         self.release();
         self.outcome.body_failed();
         if let Some(span) = &mut self.span {
             span.failed(error, self.progress.sent());
         }
         self.permit = None;
+        self.session = None;
         self.keep_alive = None;
+    }
+
+    /// The client got no answer from the handler: the session is told, once, unless the handler's
+    /// first data frame already went out.
+    fn no_answer(&mut self) {
+        if self.handler_data_out || self.session_told {
+            return;
+        }
+        self.session_told = true;
+        if let Some(session) = &mut self.session {
+            session.ended_before_first_byte();
+        }
     }
 
     fn data_frame_allowed(&mut self) -> bool {
@@ -239,6 +280,10 @@ impl EdgeBody {
 
     fn end_before_first_byte(&mut self) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         self.ended = true;
+        if let Some(permit) = &mut self.permit {
+            permit.ended_before_first_byte();
+        }
+        self.no_answer();
         self.finished();
         Poll::Ready(None)
     }
@@ -262,8 +307,20 @@ impl HttpBody for EdgeBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    if !this.data_frame_allowed() {
-                        return this.end_before_first_byte();
+                    // An empty data frame (a flush) is the first byte of neither duty.
+                    if !data.is_empty() {
+                        if !this.data_frame_allowed() {
+                            return this.end_before_first_byte();
+                        }
+                        // The preemption watch may have put a keep-alive ahead of the body
+                        // (`placement::await_first_frame`): it is no answer of the handler.
+                        let ping = |keep_alive: &KeepAlive| keep_alive.is_ping(data);
+                        if !this.handler_data_out && !this.keep_alive.as_ref().is_some_and(ping) {
+                            this.handler_data_out = true;
+                            if let Some(session) = &mut this.session {
+                                session.first_data_frame();
+                            }
+                        }
                     }
                     if let Some(keep_alive) = &mut this.keep_alive {
                         keep_alive.frame_out(data);
@@ -314,6 +371,7 @@ impl Drop for EdgeBody {
     fn drop(&mut self) {
         self.release();
         if self.polled {
+            self.no_answer();
             self.outcome.client_closed();
             if let Some(span) = &mut self.span {
                 span.client_closed(self.progress.sent());

@@ -472,6 +472,46 @@ class Router:
         rate_limit_tokens_per_second: Sustained admission rate (requests per
             second), bursting up to max_concurrent_requests, which keeps bounding
             standing concurrency. Unset or 0 = no rate limit. Default: None
+        session_admission_max_active: Most conversation groups in progress at once
+            (a root conversation with its subagents); 0 switches the gate off.
+            Default: 0
+        session_admission_key_header: Request header naming the conversation.
+            Default: 'x-session-id'
+        session_admission_parent_header: Request header naming the parent
+            conversation. Default: 'x-parent-session-id'
+        session_admission_idle_timeout_secs: Seconds an idle conversation group stays
+            active after its last response. Default: 330
+        session_admission_queue_timeout_secs: Longest a new conversation waits for a
+            slot before a 429. Default: 600
+        session_admission_queue_size: Most new conversations waiting at once.
+            Default: 4096
+        session_admission_overload_hold: Hold the new requests of the groups ranked
+            past the bound while more groups than it are active. Default: False
+        session_admission_hold_timeout_secs: Longest a held request waits for its
+            rank (capped by request_timeout_secs) before it enters the forced FIFO
+            and runs anyway, under session_admission_max_forced_running (one whose
+            body is still arriving runs at once instead, taking a forced place
+            even past that cap). A held request can wait up to
+            request_timeout_secs in all (the hold limit, then the forced FIFO), so
+            keep the request timeout below the clients' own timeout, or the forced
+            cap large enough for the forced turns to drain.
+            Default: 300
+        session_admission_max_forced_running: Most held requests let through at
+            the hold limit running at once (the forced FIFO lets the next through,
+            in arrival order, as each ends), so holds that reach the limit
+            together do not overload the saturated engine again. A request waits
+            there at most request_timeout_secs from its arrival, then runs past
+            the cap. A held request whose body is still arriving at the hold
+            limit runs at once and counts as one of them, so they may exceed the
+            cap for a while. None follows the bound: max(1, ceil(max_active / 10)), also
+            after a change at run time; when set, at least 1. Default: None
+        session_admission_retry_after_secs: Retry-After seconds on the gate's 429s.
+            Default: 2
+        session_admission_max_buffered_body_bytes: Most bytes the bodies of the
+            parked requests (new conversations waiting, requests held) hold in
+            memory together; past it a new conversation gets a 429 and a held
+            request runs at once. Each chunk is charged its data plus a
+            per-chunk overhead of 64 bytes. Default: 2147483648 (2 GiB)
         cors_allowed_origins: Exact origins a browser may call the gateway from, or
             ['*'] alone for any origin. An empty list sends no CORS headers (no
             cross-origin allowance). Default: []

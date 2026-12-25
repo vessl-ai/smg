@@ -541,6 +541,10 @@ pub struct RouterConfig {
     /// requests then run in the foreground, as every other request does.
     #[serde(default = "default_max_background_responses")]
     pub max_background_responses: usize,
+    /// Conversation-level admission: a bound on the conversations in
+    /// progress (`middleware::session_admission`). Off by default.
+    #[serde(default)]
+    pub session_admission: SessionAdmissionConfig,
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
     /// change for existing deployments. Refused where Grand Central places
@@ -831,6 +835,98 @@ pub struct PdReadinessConfig {
 pub struct TenantResolutionConfig {
     pub trust_tenant_header: bool,
     pub tenant_header_name: String,
+}
+
+/// Conversation-level admission (`middleware::session_admission`): at most
+/// `max_active` conversation groups in progress; a new conversation waits in
+/// a FIFO queue, while the next turn of an admitted one never waits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionAdmissionConfig {
+    /// Most active conversation groups (a root conversation with its
+    /// subagents). 0 switches the gate off.
+    pub max_active: usize,
+    /// The request header naming the conversation.
+    pub key_header: String,
+    /// The request header naming the parent conversation: a conversation
+    /// whose parent (or any ancestor) is active joins its group.
+    pub parent_header: String,
+    /// A group with no request in flight leaves the active set after this
+    /// many seconds since its last response ended.
+    pub idle_timeout_secs: u64,
+    /// Longest a new conversation's first request waits for a slot before a
+    /// 429, counted from its arrival. Its body read is bounded by
+    /// `request_timeout_secs` instead, so a slow upload is not refused with
+    /// a 408 just for queueing; it keeps its queue place past this timeout
+    /// until the body is in, then gets the 429 if no slot came (the clients
+    /// are assumed behind a trusted front proxy).
+    pub queue_timeout_secs: u64,
+    /// Most new conversations waiting at once; one more gets a 429 at once.
+    pub queue_size: usize,
+    /// While more groups than `max_active` are active, hold the new requests
+    /// of the groups admitted after the first `max_active` until their rank
+    /// falls within the bound (at most `hold_timeout_secs` for its rank, then
+    /// in the forced FIFO under `max_forced_running`; at most
+    /// `request_timeout_secs` from its arrival in all). A group with a request
+    /// running has its new requests run instead.
+    pub overload_hold: bool,
+    /// Longest a held request waits for its rank (capped by
+    /// `request_timeout_secs`); then it enters the forced FIFO, which lets
+    /// it run even though its group still ranks past the bound, under
+    /// `max_forced_running`; one whose body is still arriving runs at once
+    /// instead, taking a forced place even past that cap. A held request
+    /// can wait up to `request_timeout_secs` in all (the hold limit, then
+    /// the forced FIFO), so keep the request timeout below the clients' own
+    /// timeout, or the forced cap large enough for the forced turns to drain.
+    pub hold_timeout_secs: u64,
+    /// Most turns let through from the forced FIFO (held requests past the
+    /// hold limit) running at once; each forced turn that ends lets the
+    /// next through, in arrival order. Holds of one stretch of overload
+    /// reach the hold limit together, and let through all at once they
+    /// would overload the saturated engine again. A request waits in the
+    /// forced FIFO at most until `request_timeout_secs` from its arrival,
+    /// then runs past the cap. A held request whose body is still arriving
+    /// at the hold limit runs at once and counts as one of them, so they may
+    /// exceed the cap for a while. `None` (unset) follows `max_active`:
+    /// `max(1, ceil(max_active / 10))`, also after a change at run time.
+    /// When set, at least 1.
+    pub max_forced_running: Option<usize>,
+    /// The `Retry-After` seconds on the gate's 429s.
+    pub retry_after_secs: u64,
+    /// Most bytes the bodies of the parked requests (new conversations
+    /// waiting, requests held) hold in memory together; at least
+    /// `max_payload_size`. Past it a new conversation gets a 429 and a held
+    /// request runs at once. Each chunk of a body is charged its data plus a
+    /// fixed per-chunk overhead (64 bytes). A body leaves this budget when
+    /// its wait ends but may still wait, in memory, in the request-level
+    /// admission queue: the bodies held are bounded by this budget plus that
+    /// queue's size times `max_payload_size`.
+    pub max_buffered_body_bytes: usize,
+}
+
+impl Default for SessionAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            max_active: 0,
+            key_header: String::from("x-session-id"),
+            parent_header: String::from("x-parent-session-id"),
+            idle_timeout_secs: 330,
+            queue_timeout_secs: 600,
+            queue_size: 4096,
+            overload_hold: false,
+            hold_timeout_secs: 300,
+            max_forced_running: None,
+            retry_after_secs: 2,
+            max_buffered_body_bytes: 2 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl SessionAdmissionConfig {
+    /// Whether the gate is on.
+    pub fn enabled(&self) -> bool {
+        self.max_active > 0
+    }
 }
 
 /// A single tenant-scoped API key for serving-path authentication.
@@ -2204,6 +2300,7 @@ impl Default for RouterConfig {
             prefill_queue_timeout_secs: None,
             rate_limit_tokens_per_second: None,
             max_background_responses: default_max_background_responses(),
+            session_admission: SessionAdmissionConfig::default(),
             priority_scheduler_enabled: false,
             priority_scheduler_default_max_class: default_priority_scheduler_max_class(),
             priority_scheduler_config: None,

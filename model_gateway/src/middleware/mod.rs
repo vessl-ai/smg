@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod request_id;
 pub mod request_start;
 pub mod scheduler;
+pub mod session_admission;
 pub mod shutdown_notice;
 pub mod sse_keepalive;
 pub mod storage_context;
@@ -41,6 +42,7 @@ pub use messages_errors::{
 pub use metrics::{HttpMetricsLayer, HttpMetricsMiddleware};
 pub use request_id::{RequestId, RequestIdLayer, RequestIdMiddleware};
 pub use request_start::RequestStarted;
+pub use session_admission::{SessionAdmission, SessionAdmissionLayer, SessionAdmissionStatus};
 pub use sse_keepalive::{SseKeepAlive, SseKeepAliveLayer};
 pub use storage_context::storage_context_middleware;
 pub use tenant_resolution::{

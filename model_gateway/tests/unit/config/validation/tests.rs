@@ -3484,3 +3484,53 @@ fn parser_flags_accept_native_tables_and_refuse_unknown_names_at_config_validati
         );
     }
 }
+
+/// With session admission on, the parked bodies' budget holds at least
+/// one body of the payload limit; with it off, the budget is not read.
+#[test]
+fn a_parked_body_budget_below_the_payload_limit_is_refused() {
+    let mut config = RouterConfig::new(
+        RoutingMode::Regular {
+            worker_urls: vec!["http://worker1:8000".to_string()],
+        },
+        PolicyConfig::Random,
+    );
+    config.max_payload_size = 1024;
+    config.session_admission.max_active = 4;
+    config.session_admission.max_buffered_body_bytes = 1023;
+    assert!(matches!(
+        ConfigValidator::validate(&config),
+        Err(ConfigError::InvalidValue { ref field, .. })
+            if field == "session_admission.max_buffered_body_bytes"
+    ));
+    config.session_admission.max_buffered_body_bytes = 1024;
+    assert!(ConfigValidator::validate(&config).is_ok());
+    config.session_admission.max_active = 0;
+    config.session_admission.max_buffered_body_bytes = 1;
+    assert!(ConfigValidator::validate(&config).is_ok());
+}
+
+#[test]
+fn a_forced_cap_of_zero_is_refused() {
+    let mut config = RouterConfig::new(
+        RoutingMode::Regular {
+            worker_urls: vec!["http://worker1:8000".to_string()],
+        },
+        PolicyConfig::Random,
+    );
+    config.session_admission.max_active = 4;
+    assert_eq!(config.session_admission.max_forced_running, None);
+    assert!(ConfigValidator::validate(&config).is_ok());
+    config.session_admission.max_forced_running = Some(0);
+    assert!(matches!(
+        ConfigValidator::validate(&config),
+        Err(ConfigError::InvalidValue { ref field, .. })
+            if field == "session_admission.max_forced_running"
+    ));
+    config.session_admission.max_forced_running = Some(1);
+    assert!(ConfigValidator::validate(&config).is_ok());
+    // With the gate off the knob is not checked.
+    config.session_admission.max_active = 0;
+    config.session_admission.max_forced_running = Some(0);
+    assert!(ConfigValidator::validate(&config).is_ok());
+}

@@ -5,7 +5,7 @@ use std::{
     cell::RefCell,
     convert::Infallible,
     pin::pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use super::*;
-use crate::middleware::edge_body::at_the_edge;
+use crate::middleware::edge_body::{at_the_edge, BodyDuties, Permit};
 
 const UNDER: i32 = -200;
 
@@ -2293,4 +2293,129 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
         .collect();
     assert_eq!(durations.len(), 1, "{durations:?}\n{page}");
     assert!(durations[0].ends_with(" 1"), "{durations:?}");
+}
+
+/// A conversation turn on the body, as the gate hands it: what the edge
+/// told it, how often.
+#[derive(Clone, Default)]
+struct TurnProbe {
+    first_data_frames: Arc<AtomicUsize>,
+    ended_before_first_byte: Arc<AtomicUsize>,
+}
+
+impl TurnProbe {
+    fn on(&self, mut head: Response) -> Response {
+        let turn = self.clone();
+        BodyDuties::hand(&mut head, |duties| duties.session = Some(Box::new(turn)));
+        head
+    }
+
+    fn first_data_frames(&self) -> usize {
+        self.first_data_frames.load(Ordering::Acquire)
+    }
+
+    fn ended_before_first_byte(&self) -> usize {
+        self.ended_before_first_byte.load(Ordering::Acquire)
+    }
+}
+
+impl Permit for TurnProbe {
+    fn first_data_frame(&mut self) -> bool {
+        self.first_data_frames.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    fn ended_before_first_byte(&mut self) {
+        self.ended_before_first_byte.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// A stream put out behind an empty first frame answers 503, and the conversation turn on it is
+/// told once that the client got no answer.
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_behind_an_empty_frame_tells_the_turn_it_got_no_answer() {
+    let (registry, policies) = with_the_right();
+    let worker = RefCell::new(None);
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        *worker.borrow_mut() = Some(frames);
+        head
+    };
+    let mut victim = pin!(watched(&policies, work));
+    assert!(poll_noting(victim.as_mut()).0.is_pending());
+    let worker = worker.borrow_mut().take().expect("the work ran");
+    worker.send(Ok(Bytes::new())).await.expect("the body reads");
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "an empty frame commits no head");
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let refusal = victim.await;
+    assert_put_out(&refusal);
+    let turn = TurnProbe::default();
+    let body = at_the_edge(turn.on(refusal)).into_body();
+    body.collect().await.expect("the refusal reads");
+    assert_eq!(turn.ended_before_first_byte(), 1, "told once");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// The keep-alive that releases a silent stream's head is no answer to the conversation turn: the
+/// worker's own first frame is, and a body that fails ahead of it tells the turn so.
+#[tokio::test(start_paused = true)]
+async fn a_keep_alive_that_commits_the_head_is_no_first_byte_of_the_turn() {
+    use axum::{http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    use crate::middleware::SseKeepAlive;
+
+    for answers in [true, false] {
+        let (registry, policies) = with_the_right();
+        let policies = Arc::new(policies);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let rx = Arc::new(parking_lot::Mutex::new(Some(rx)));
+        let app = Router::new()
+            .route(
+                "/stream",
+                get(move || async move {
+                    let work = async {
+                        let hold = RequestHold::default();
+                        let placed = ask_as(&registry, &policies, ("", UNDER), &hold)
+                            .expect("the load limit has room");
+                        let rx = rx.lock().take().expect("called once");
+                        let frames = ReceiverStream::new(rx).map(move |frame| {
+                            let _kept: &Placed = &placed;
+                            frame
+                        });
+                        Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(frames))
+                            .expect("response")
+                    };
+                    watched(&policies, work).await
+                }),
+            )
+            .route_layer(SseKeepAlive::every_secs(5).layer());
+        let request = Request::builder().uri("/stream").body(Body::empty());
+        let head = app.oneshot(request.expect("request")).await.expect("head");
+        assert_eq!(head.status(), StatusCode::OK);
+        let turn = TurnProbe::default();
+        let mut body = at_the_edge(turn.on(head)).into_body();
+        let ping = body.frame().await.expect("a frame").expect("no error");
+        assert_eq!(
+            ping.into_data().ok(),
+            Some(Bytes::from_static(b": ping\n\n"))
+        );
+        assert_eq!(turn.first_data_frames(), 0, "a keep-alive is no answer");
+        let next = if answers {
+            Ok(Bytes::from_static(b"data: 1\n\n"))
+        } else {
+            Err(std::io::Error::other("engine gone"))
+        };
+        tx.send(next).await.expect("the body reads on");
+        let read = body.frame().await.expect("a frame");
+        assert_eq!(read.is_ok(), answers);
+        assert_eq!(turn.first_data_frames(), usize::from(answers));
+        assert_eq!(turn.ended_before_first_byte(), usize::from(!answers));
+    }
 }

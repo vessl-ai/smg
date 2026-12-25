@@ -21,6 +21,7 @@ const USER_KEY: &str = "matrix-user-key";
 
 const READ_ROUTES: &[(&str, &str)] = &[
     ("GET", "/inflight"),
+    ("GET", "/admission/sessions"),
     ("GET", "/workers"),
     ("GET", "/get_loads"),
     ("GET", "/policy/explain/no-such-request"),
@@ -30,6 +31,7 @@ const READ_ROUTES: &[(&str, &str)] = &[
 
 const WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "/flush_cache"),
+    ("PUT", "/admission/sessions"),
     ("POST", "/workers"),
     ("DELETE", "/workers/no-such-worker"),
     ("POST", "/v1/tokenizers"),

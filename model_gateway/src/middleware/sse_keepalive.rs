@@ -202,6 +202,11 @@ impl KeepAlive {
         }
     }
 
+    /// Whether `data` is this keep-alive's own frame.
+    pub(crate) fn is_ping(&self, data: &Bytes) -> bool {
+        self.frame == data
+    }
+
     pub(crate) fn frame_out(&mut self, data: &[u8]) {
         note_sent(&mut self.tail, data);
         self.sent_since = true;
