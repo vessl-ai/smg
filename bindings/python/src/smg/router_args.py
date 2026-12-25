@@ -518,6 +518,8 @@ class RouterArgs:
     grand_central_address: str | None = None
     grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
+    grand_central_client_cert_path: str | None = None
+    grand_central_client_key_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -872,7 +874,7 @@ class RouterArgs:
     zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     # Seconds any one stage of a ZMQ engine's startup handshake may stay silent;
     # it alone covers the engine's init between its HELLO and its READY
-    zmq_startup_timeout_secs: int = 3600
+    zmq_startup_timeout_secs: int | None = None
 
     @staticmethod
     def add_cli_args(
@@ -1149,7 +1151,8 @@ class RouterArgs:
                 " an admission of the policy spec holds waits on a ticket where no answer"
                 " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
-                " refused beside worker URLs, a discovery provider or a mesh."
+                " refused beside worker URLs, ZMQ settings, a discovery provider"
+                " or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -1166,11 +1169,27 @@ class RouterArgs:
             help=(
                 "Dial that controller under TLS: the PEM file of the root that proves the"
                 " controller's certificate. The gateway trusts that root alone for the dial,"
-                " holds the certificate to the address's host, and presents no certificate of"
-                " its own. With no file the dial is plain. A file that cannot be read, that"
-                " holds a block that does not decode, or that holds no certificate, refuses"
-                f" the start. Needs --{prefix}grand-central-address."
+                " holds the certificate to the address's host, and optionally presents a"
+                " client certificate. With no file the dial is plain. A file that cannot be"
+                " read, that holds a block that does not decode, or that holds no certificate,"
+                f" refuses the start. Needs --{prefix}grand-central-address."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_cert_path,
+            help=(
+                "Client certificate (PEM) for controller mTLS; requires client key and CA."
+                " Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)"
+                " becomes the gateway name, so use one certificate subject per gateway."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-key-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_key_path,
+            help="Client private key (PEM) for controller mTLS; requires client cert and CA.",
         )
         routing_group.add_argument(
             f"--{prefix}policy-spec",
@@ -1183,7 +1202,11 @@ class RouterArgs:
                 f" pairing settings, --{prefix}routing-key-override,"
                 f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
                 " are each refused beside it by name where not at the default. The"
-                " document states its own load limits."
+                " document states its own load limits. The gateway's own Prefill admission"
+                f" (--{prefix}prefill-max-inflight-requests-per-worker and its two queue"
+                " options) is refused beside it too: the document writes that wait as a"
+                " queue, and that cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`."
             ),
         )
         if not use_router_prefix:
@@ -1881,6 +1904,11 @@ class RouterArgs:
             help=(
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
+                f" Refused beside --{prefix}policy-spec, as the two Prefill queue options are:"
+                " a policy spec writes the cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`, and holds the wait in a queue of that admission's"
+                " scheduler. Requests that arrive at the same instant can pass that limit"
+                f" together: where none may, keep this option and state no --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1890,6 +1918,7 @@ class RouterArgs:
             help=(
                 "Maximum number of requests waiting for Prefill admission."
                 " Defaults to 100 when Prefill admission is enabled; 0 disables waiting."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1899,6 +1928,7 @@ class RouterArgs:
             help=(
                 "Maximum time in seconds a request may wait for Prefill admission."
                 " Defaults to 60 when Prefill admission is enabled."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         parser.add_argument(
@@ -3016,8 +3046,9 @@ class RouterArgs:
             type=int,
             default=RouterArgs.health_success_threshold,
             help=(
-                "Number of consecutive health check successes before marking worker healthy"
-                " (at least 1)"
+                "Number of consecutive health check successes before a taken-out or"
+                " failed worker returns to rotation (at least 1; a pending worker"
+                " enters on its first passing check)"
             ),
         )
         health_group.add_argument(
@@ -3220,7 +3251,7 @@ class RouterArgs:
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
             type=int,
-            default=RouterArgs.zmq_startup_timeout_secs,
+            default=argparse.SUPPRESS,
             help=(
                 "Seconds any one stage of a ZMQ engine's startup handshake (its HELLO, "
                 "its READY, its input registration) may stay silent before the router "
@@ -3228,7 +3259,8 @@ class RouterArgs:
                 "engine and sees nothing from it beside the wire, so this alone must "
                 "cover the engine's whole init between its HELLO and its READY; an "
                 "engine says HELLO once and READY once, so a bound shorter than its "
-                "init strands it (default: 3600)"
+                "init strands it (default: 3600). "
+                f"Refused beside --{prefix}grand-central-address."
             ),
         )
         backend_group.add_argument(
@@ -3753,7 +3785,8 @@ class RouterArgs:
             help=(
                 "Explicit async runtime worker-thread count, at least 1. Leave unset to"
                 " use the runtime's default (the available parallelism, which honors the"
-                " cgroup CPU quota and is therefore container-aware)"
+                " cgroup CPU quota and is therefore container-aware). The rayon pool starts"
+                " with that count, at most the CPUs, unless RAYON_NUM_THREADS sets one"
             ),
         )
 
