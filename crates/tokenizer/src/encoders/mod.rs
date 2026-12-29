@@ -3,7 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, fmt, ops::Deref};
 
 use serde_json::Value;
 
@@ -15,6 +15,11 @@ use crate::{
 };
 
 mod deepseek_common;
+#[cfg(test)]
+pub(crate) use deepseek_common::SMALL_OBJECT_MAX;
+pub(crate) use deepseek_common::{
+    field, has_tools, render_request_tools_schemas, InvalidToolMessagesDisplay,
+};
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
@@ -23,6 +28,52 @@ pub mod inkling2;
 pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
+pub mod mistral_v15;
+
+/// Owned or `'static` text payload of a [`PromptSegment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentText(Cow<'static, str>);
+
+impl SegmentText {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        matches!(self.0, Cow::Borrowed(_))
+    }
+}
+
+impl Deref for SegmentText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SegmentText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
+impl PartialEq<&str> for SegmentText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl From<String> for SegmentText {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self(Cow::Owned(s))
+    }
+}
 
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
@@ -31,7 +82,7 @@ pub(crate) mod marks;
 /// Hugging Face backend for the DeepSeek renderers (see `marks`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptSegment {
-    pub(crate) text: String,
+    pub(crate) text: SegmentText,
     /// `true`: special-token strings map to their control ids (structural
     /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
     /// marker string inside message text stays text.
@@ -41,14 +92,38 @@ pub(crate) struct PromptSegment {
 impl PromptSegment {
     pub(crate) fn control(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: SegmentText(Cow::Owned(text.into())),
             allow_special: true,
         }
     }
 
     pub(crate) fn text(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: SegmentText(Cow::Owned(text.into())),
+            allow_special: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn static_control(text: &'static str) -> Self {
+        Self {
+            text: SegmentText(Cow::Borrowed(text)),
+            allow_special: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn static_text(text: &'static str) -> Self {
+        Self {
+            text: SegmentText(Cow::Borrowed(text)),
+            allow_special: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cow_text(text: Cow<'static, str>) -> Self {
+        Self {
+            text: SegmentText(text),
             allow_special: false,
         }
     }
@@ -56,7 +131,12 @@ impl PromptSegment {
 
 /// The flat prompt string: segment texts concatenated in order.
 pub(crate) fn join_segments(segments: &[PromptSegment]) -> String {
-    segments.iter().map(|s| s.text.as_str()).collect()
+    let total: usize = segments.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total);
+    for segment in segments {
+        out.push_str(segment.text.as_str());
+    }
+    out
 }
 
 /// Python's truthiness of a JSON value, the test the reference encoders and
@@ -283,6 +363,34 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
     header(deepseek_common::THINKING_START) || header(deepseek_common::THINKING_END)
 }
 
+/// Span counterpart of [`ends_with_generation_header`]: checks that the last
+/// contiguous control spans at `text.len()` are `ASSISTANT` + think opener/closer
+/// (optionally followed by the `"action"` task token).
+pub(crate) fn ends_with_generation_header_spans(
+    text: &str,
+    controls: &[std::ops::Range<usize>],
+) -> bool {
+    let Some(last) = controls.last().filter(|span| span.end == text.len()) else {
+        return false;
+    };
+    let action = deepseek_common::task_sp_token("action").map(marks::unmark);
+    let (rest_end, rest) = if action.is_some_and(|a| &text[last.clone()] == a) {
+        (last.start, &controls[..controls.len() - 1])
+    } else {
+        (text.len(), controls)
+    };
+    let [.., prev, think] = rest else {
+        return false;
+    };
+    think.end == rest_end
+        && prev.end == think.start
+        && &text[prev.clone()] == deepseek_common::ASSISTANT_SP_TOKEN
+        && matches!(
+            &text[think.clone()],
+            deepseek_common::THINKING_START_TOKEN | deepseek_common::THINKING_END_TOKEN
+        )
+}
+
 /// Where the DeepSeek V4 and V4.1 renderers write the tool results of a
 /// request: [`crate::traits::Tokenizer::rendered_tool_result_order`] for
 /// both. The runs are those of `deepseek_common::merge_tool_messages` and the
@@ -322,4 +430,58 @@ pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
         }
     }
     moved.then_some(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ends_with_generation_header_spans_requires_contiguous_trailing_controls() {
+        let a = deepseek_common::ASSISTANT_SP_TOKEN;
+        let t = deepseek_common::THINKING_START_TOKEN;
+        let e = deepseek_common::THINKING_END_TOKEN;
+        let act = marks::unmark(deepseek_common::task_sp_token("action").expect("action"));
+
+        let valid = format!("{a}{t}");
+        assert!(ends_with_generation_header_spans(
+            &valid,
+            &[0..a.len(), a.len()..valid.len()]
+        ));
+        let valid_end = format!("{a}{e}");
+        assert!(ends_with_generation_header_spans(
+            &valid_end,
+            &[0..a.len(), a.len()..valid_end.len()]
+        ));
+        let valid_act = format!("{a}{t}{act}");
+        assert!(ends_with_generation_header_spans(
+            &valid_act,
+            &[
+                0..a.len(),
+                a.len()..a.len() + t.len(),
+                a.len() + t.len()..valid_act.len()
+            ]
+        ));
+
+        let gap_think = format!("{a}x{t}");
+        assert!(!ends_with_generation_header_spans(
+            &gap_think,
+            &[0..a.len(), a.len() + 1..gap_think.len()]
+        ));
+        let gap_act = format!("{a}{t}x{act}");
+        assert!(!ends_with_generation_header_spans(
+            &gap_act,
+            &[
+                0..a.len(),
+                a.len()..a.len() + t.len(),
+                a.len() + t.len() + 1..gap_act.len()
+            ]
+        ));
+        let trailing_text = format!("{a}{t}x");
+        assert!(!ends_with_generation_header_spans(
+            &trailing_text,
+            &[0..a.len(), a.len()..a.len() + t.len()]
+        ));
+        assert!(!ends_with_generation_header_spans(&valid, &[]));
+    }
 }

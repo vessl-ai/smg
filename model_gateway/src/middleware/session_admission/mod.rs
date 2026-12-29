@@ -694,9 +694,9 @@ impl Permit for Turn {
     }
 
     /// The request-level permit refused the first frame (the priority
-    /// scheduler preempted the request), the placed request was put out
-    /// ahead of it, or the body failed or was dropped by the client before
-    /// it; or the head the client gets is not a success, or never reached
+    /// scheduler preempted the request), or the body failed or was dropped
+    /// by the client before it; or the head the client gets is not a success
+    /// (a placed request put out answers 503), or never reached
     /// the client: the client got no answer, so the turn did not serve its
     /// group.
     fn ended_before_first_byte(&mut self) {
